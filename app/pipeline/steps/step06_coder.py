@@ -10,12 +10,12 @@ import json
 from pathlib import Path
 from typing import Optional
 
-from app.config import settings
 from app.models import CoderOutput, LogLevel, StepStatus
 from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
     extract_json,
+    is_simulated,
     resolve_system_prompt,
     run_agent,
 )
@@ -79,8 +79,8 @@ def _run_coder_real(ctx: RunContext, plan: dict) -> tuple[list[dict], str, int]:
         + cb_section
         + "\nImplemente os arquivos e testes conforme sua base cognitiva."
     )
-    result = run_agent(ctx.task_input.model, system, user, max_tokens=8192,
-                       api_key=getattr(ctx, "_api_key_override", ""))
+    result = run_agent(ctx.task_input.model, system, user,
+                       effort=ctx.task_input.effort, max_tokens=8192)
     data = extract_json(result.text) or {}
     files = data.get("files", [])
     for f in files:
@@ -113,7 +113,7 @@ async def codar(ctx: RunContext) -> Optional[str]:
 
     plan = ctx.run.outputs.get("plan_output.json", {"steps": []})
 
-    if settings.simulated:
+    if is_simulated():
         files, pr = _simulate_coder(ctx, plan)
         tokens = estimate_tokens(json.dumps(plan), *[f["content"] for f in files])
     else:
