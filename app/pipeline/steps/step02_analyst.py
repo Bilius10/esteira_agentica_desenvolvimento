@@ -18,7 +18,9 @@ from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
     extract_json,
+    is_simulated,
     load_cognitive_base,
+    resolve_system_prompt,
     run_agent,
 )
 from app.pipeline.engine import CONTINUE, RunContext, register
@@ -74,13 +76,20 @@ def _simulate_analyst(ctx: RunContext) -> dict:
 
 def _run_analyst_real(ctx: RunContext) -> tuple[dict, int]:
     ti = ctx.task_input
-    system = load_cognitive_base(AGENT)
+    system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
+    cognitive_base = getattr(ctx, "_cognitive_base", "")
+    cb_section = (
+        "\n\n## Contexto do projeto (base cognitiva)\n\n" + cognitive_base
+        if cognitive_base else ""
+    )
     user = (
         "task_input.json:\n```json\n"
         + json.dumps(json.loads(ti.model_dump_json()), indent=2, ensure_ascii=False)
-        + "\n```\nProduza o analyst_output.json conforme sua base cognitiva."
+        + "\n```"
+        + cb_section
+        + "\nProduza o analyst_output.json conforme sua base cognitiva."
     )
-    result = run_agent(ti.model, system, user)
+    result = run_agent(ti.model, system, user, api_key=getattr(ctx, "_api_key_override", ""))
     data = extract_json(result.text) or {}
     data.setdefault("task_id", ti.task_id)
     data.setdefault("task_ref", ti.task_id)
@@ -93,8 +102,11 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
     ti = ctx.task_input
     ctx.set_status("s2", StepStatus.RUNNING)
     ctx.log("s2", LogLevel.INFO, f'Lendo tarefa: "{ti.title}"')
+    if getattr(ctx, "_cognitive_base", ""):
+        ctx.log("s2", LogLevel.INFO, "Base cognitiva disponível — contexto do projeto injetado no prompt")
 
-    if settings.simulated:
+    _api_key = getattr(ctx, "_api_key_override", "")
+    if is_simulated(_api_key):
         data = _simulate_analyst(ctx)
         tokens = estimate_tokens(ti.title, ti.description, json.dumps(data))
     else:
@@ -126,9 +138,13 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
 @register("s3")
 async def ler_base_cognitiva(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s3", StepStatus.RUNNING)
-    ctx.log("s3", LogLevel.INFO, f'Lendo <span class="file">{cognitive_base_path(AGENT)}</span>')
+    custom = bool((getattr(ctx, "_agent_prompts", None) or {}).get(AGENT, "").strip())
+    if custom:
+        ctx.log("s3", LogLevel.INFO, "Skill customizada pelo usuário em uso (ignora o CLAUDE.md default)")
+    else:
+        ctx.log("s3", LogLevel.INFO, f'Lendo <span class="file">{cognitive_base_path(AGENT)}</span>')
 
-    base = load_cognitive_base(AGENT)
+    base = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
     headings = [h.strip("# ").strip() for h in base.splitlines() if h.startswith("## ")]
     if headings:
         ctx.log("s3", LogLevel.INFO, f"Padrão encontrado: {headings[0]}")
