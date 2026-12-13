@@ -32,6 +32,15 @@ def _simulate_tests(ctx: RunContext) -> TestResult:
     coder = ctx.run.outputs.get("coder_output.json", {})
     n_tests = max(3, len(coder.get("tests_written", [])) * 4)
     name = _guess_toolchain_name(ctx)
+    attempt = getattr(ctx, "attempt", 1)
+    # Demo de retry: as primeiras `force_fail` tentativas falham.
+    if settings.force_fail and attempt <= settings.force_fail:
+        return TestResult(
+            task_id=ctx.run.task_id, status="fail", build_ok=True,
+            tests_run=n_tests, tests_passed=n_tests - 1, tests_failed=1,
+            coverage=71.0, errors=[f"[simulado] 1 teste falhou (tentativa {attempt})"],
+            toolchain=name, raw_output=f"[simulado] {name}: 1 falha na tentativa {attempt}",
+        )
     return TestResult(
         task_id=ctx.run.task_id, status="pass", build_ok=True,
         tests_run=n_tests, tests_passed=n_tests, tests_failed=0,
