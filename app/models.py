@@ -1,0 +1,106 @@
+"""Modelos de dados da esteira.
+
+Inclui o contrato de entrada (``task_input.json``, produzido pela task-01) e os
+modelos de estado de execução/etapa usados pela UI de acompanhamento.
+
+Os contratos de handoff entre agentes (analyst_output, plan_output, ...) são
+adicionados nos módulos de cada etapa à medida que a esteira é construída.
+"""
+from __future__ import annotations
+
+import time
+import uuid
+from enum import Enum
+from typing import Any, Optional
+
+from pydantic import BaseModel, Field
+
+
+# ──────────────────────────── enums ────────────────────────────
+class StepStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    ERROR = "error"
+    SKIPPED = "skipped"
+
+
+class RunStatus(str, Enum):
+    IDLE = "idle"
+    RUNNING = "running"
+    WAITING = "waiting"   # pausado em um checkpoint, aguardando o usuário
+    DONE = "done"
+    ERROR = "error"
+
+
+class LogLevel(str, Enum):
+    INFO = "INFO"
+    OK = "OK"
+    WARN = "WARN"
+    ERR = "ERR"
+
+
+# ──────────────────────── entrada (task-01) ────────────────────────
+class TaskSettings(BaseModel):
+    checkpoint_enabled: bool = True
+    lint_enabled: bool = True
+    retry_max: int = Field(default=3, ge=0, le=10)
+
+
+class TaskInputRequest(BaseModel):
+    """Corpo recebido da UI ao clicar em 'Iniciar execução'."""
+
+    title: str = Field(..., min_length=1)
+    description: str = Field(..., min_length=1)
+    attachments: list[str] = Field(default_factory=list)
+    repo_url: str = Field(..., min_length=1)
+    base_branch: str = "main"
+    model: str = "claude-sonnet-4-5"
+    settings: TaskSettings = Field(default_factory=TaskSettings)
+
+
+class TaskInput(TaskInputRequest):
+    """``task_input.json`` — contrato de saída da task-01."""
+
+    task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+
+
+# ──────────────────────── estado de execução ────────────────────────
+class LogLine(BaseModel):
+    ts: str
+    level: LogLevel
+    msg: str
+
+
+class StepState(BaseModel):
+    id: str                      # s1..s11
+    num: str                     # ①..⑪
+    title: str
+    desc: str
+    type: str                    # agent | process | ui
+    status: StepStatus = StepStatus.PENDING
+    logs: list[LogLine] = Field(default_factory=list)
+    started_at: Optional[float] = None
+    ended_at: Optional[float] = None
+    attempt: int = 1             # usado nos retries do Coder/Reviewer
+    extra: dict[str, Any] = Field(default_factory=dict)  # checkpoint card, gaps, etc.
+
+
+class RunState(BaseModel):
+    task_id: str
+    title: str
+    status: RunStatus = RunStatus.IDLE
+    steps: list[StepState] = Field(default_factory=list)
+    tokens: int = 0
+    started_at: float = Field(default_factory=time.time)
+    ended_at: Optional[float] = None
+    model: str = "claude-sonnet-4-5"
+    repo_url: str = ""
+    base_branch: str = "main"
+    outputs: dict[str, Any] = Field(default_factory=dict)  # artefatos JSON de handoff
+
+    def step(self, step_id: str) -> Optional[StepState]:
+        for s in self.steps:
+            if s.id == step_id:
+                return s
+        return None

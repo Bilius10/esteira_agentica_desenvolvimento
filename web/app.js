@@ -1,0 +1,444 @@
+/* Esteira Agêntica Local — cliente da UI de acompanhamento.
+ * Coleta a tarefa (task-01), dispara a esteira e acompanha via SSE. */
+'use strict';
+
+const BADGE = {
+  agent:   { cls: 'badge-agent',   label: '🤖 Agente' },
+  process: { cls: 'badge-process', label: '⚙️ Processo' },
+  ui:      { cls: 'badge-ui',      label: '🖥️ UI' },
+};
+const STATUS_ICON = { pending: '', running: '●', waiting: '⏸', done: '✓', error: '✕', skipped: '—' };
+const PILL = {
+  idle:    { cls: 'idle',    html: '– Aguardando' },
+  running: { cls: 'running', html: '<div class="pulse"></div><span>Executando</span>' },
+  waiting: { cls: 'waiting', html: '<span>⏸ Aguardando usuário</span>' },
+  done:    { cls: 'done',    html: '✓ <span>Concluído</span>' },
+  error:   { cls: 'error',   html: '✕ <span>Erro</span>' },
+};
+
+const state = {
+  taskId: null,
+  steps: [],              // [{id,num,title,desc,type,status,attempt,extra}]
+  logs: {},               // step_id -> [{ts,level,msg}]
+  openSteps: new Set(),
+  es: null,
+  running: false,
+  timer: null,
+  startMs: null,
+  ci: null,
+  diff: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+/* ───────────────────────── form / toggles ───────────────────────── */
+function setupToggles() {
+  ['toggleCheckpoint', 'toggleLint', 'toggleRetry'].forEach((id) => {
+    $(id).addEventListener('click', () => {
+      if ($(id).classList.contains('disabled')) return;
+      $(id).classList.toggle('on');
+    });
+  });
+}
+
+let attachments = [];
+function setupUpload() {
+  const zone = $('uploadZone'), input = $('fileInput');
+  zone.addEventListener('click', () => input.click());
+  input.addEventListener('change', async () => {
+    attachments = [];
+    for (const f of input.files) {
+      const text = await f.text();
+      attachments.push(`### ${f.name}\n${text}`);
+    }
+    if (attachments.length) {
+      zone.classList.add('has');
+      zone.textContent = `📎 ${attachments.length} arquivo(s) anexado(s)`;
+    } else {
+      zone.classList.remove('has');
+      zone.textContent = '📎 Anexar arquivos .md ou .txt com contexto extra';
+    }
+  });
+}
+
+function collectInput() {
+  return {
+    title: $('title').value.trim(),
+    description: $('description').value.trim(),
+    attachments,
+    repo_url: $('repoUrl').value.trim(),
+    base_branch: $('baseBranch').value.trim() || 'main',
+    model: $('model').value,
+    settings: {
+      checkpoint_enabled: $('toggleCheckpoint').classList.contains('on'),
+      lint_enabled: $('toggleLint').classList.contains('on'),
+      retry_max: 3,
+    },
+  };
+}
+
+function validate(input) {
+  const missing = [];
+  if (!input.title) missing.push('título');
+  if (!input.description) missing.push('descrição');
+  if (!input.repo_url) missing.push('URL do repositório');
+  ['title', 'description', 'repoUrl'].forEach((id) => $(id).classList.remove('invalid'));
+  if (!input.title) $('title').classList.add('invalid');
+  if (!input.description) $('description').classList.add('invalid');
+  if (!input.repo_url) $('repoUrl').classList.add('invalid');
+  return missing;
+}
+
+function setFormEnabled(enabled) {
+  ['repoUrl', 'baseBranch', 'model', 'title', 'description'].forEach((id) => { $(id).disabled = !enabled; });
+  ['toggleCheckpoint', 'toggleLint', 'toggleRetry'].forEach((id) => $(id).classList.toggle('disabled', !enabled));
+  $('uploadZone').style.pointerEvents = enabled ? 'auto' : 'none';
+}
+
+/* ───────────────────────── run lifecycle ───────────────────────── */
+async function startRun() {
+  const input = collectInput();
+  const missing = validate(input);
+  if (missing.length) { $('formError').textContent = 'Preencha: ' + missing.join(', '); return; }
+  $('formError').textContent = '';
+
+  let res;
+  try {
+    res = await fetch('/api/runs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+  } catch (e) { $('formError').textContent = 'Falha ao contatar o servidor.'; return; }
+  if (!res.ok) { $('formError').textContent = 'Erro ao iniciar: ' + res.status; return; }
+
+  const data = await res.json();
+  state.taskId = data.task_id;
+  $('topTaskName').textContent = input.title;
+  setFormEnabled(false);
+  setRunning(true);
+
+  // Snapshot inicial (11 etapas pending) + stream de eventos.
+  const snap = await (await fetch('/api/runs/' + state.taskId)).json();
+  state.steps = snap.steps;
+  state.logs = {};
+  snap.steps.forEach((s) => { state.logs[s.id] = s.logs || []; });
+  renderSteps();
+  updateStats();
+  openEventStream();
+}
+
+function setRunning(running) {
+  state.running = running;
+  const btn = $('runBtn');
+  if (running) {
+    btn.textContent = '⏹ Parar execução';
+    btn.classList.add('stop');
+    state.startMs = Date.now();
+    state.timer = setInterval(tickTimer, 1000);
+  } else {
+    btn.textContent = '▶ Iniciar execução';
+    btn.classList.remove('stop');
+    if (state.timer) clearInterval(state.timer);
+    state.timer = null;
+  }
+}
+
+async function stopRun() {
+  if (!state.taskId) return;
+  try { await fetch('/api/runs/' + state.taskId + '/stop', { method: 'POST' }); } catch (e) {}
+}
+
+function tickTimer() {
+  if (!state.startMs) return;
+  const s = Math.floor((Date.now() - state.startMs) / 1000);
+  $('statTime').textContent =
+    String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+}
+
+function openEventStream() {
+  if (state.es) state.es.close();
+  const es = new EventSource('/api/runs/' + state.taskId + '/events');
+  state.es = es;
+  es.onmessage = (ev) => {
+    let event; try { event = JSON.parse(ev.data); } catch (e) { return; }
+    handleEvent(event);
+  };
+  es.onerror = () => { /* reconecta automaticamente */ };
+}
+
+/* ───────────────────────── event handling ───────────────────────── */
+function handleEvent(ev) {
+  switch (ev.type) {
+    case 'run':  applyRun(ev.run); break;
+    case 'step': applyStep(ev.step); break;
+    case 'log':  applyLog(ev.step_id, ev.line); break;
+    case 'ci':   state.ci = ev.ci; renderCI(); break;
+    case 'diff': state.diff = ev.diff; renderDiff(); break;
+    case 'end':  if (state.es) state.es.close(); break;
+  }
+}
+
+function applyRun(run) {
+  const pill = $('topStatus');
+  const p = PILL[run.status] || PILL.idle;
+  pill.className = 'status-pill ' + p.cls;
+  pill.innerHTML = p.html;
+  if (run.title) $('topTaskName').textContent = run.title;
+  $('statTokens').textContent = formatTokens(run.tokens || 0);
+
+  if (['done', 'error'].includes(run.status)) {
+    setRunning(false);
+    if (run.ended_at && run.started_at) {
+      const s = Math.round(run.ended_at - run.started_at);
+      $('statTime').textContent =
+        String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+    }
+    if (run.status === 'done') toast('✅ Esteira concluída', false);
+    if (run.status === 'error') toast('❌ Esteira interrompida com erro', true);
+    setFormEnabled(true);
+  }
+}
+
+function applyStep(step) {
+  const idx = state.steps.findIndex((s) => s.id === step.id);
+  if (idx >= 0) state.steps[idx] = { ...state.steps[idx], ...step };
+  else state.steps.push(step);
+  if (step.status === 'running' || step.status === 'waiting' || step.status === 'error') {
+    state.openSteps.add(step.id);
+  }
+  renderSteps();
+  updateStats();
+}
+
+function applyLog(stepId, line) {
+  (state.logs[stepId] = state.logs[stepId] || []).push(line);
+  renderSteps();
+  renderFullLogs();
+  const el = $('body-' + stepId);
+  if (el) { const lv = el.querySelector('.log-view'); if (lv) lv.scrollTop = lv.scrollHeight; }
+}
+
+/* ───────────────────────── rendering ───────────────────────── */
+function logLineHtml(l) {
+  return `<div class="log-line"><span class="log-ts">${l.ts}</span>` +
+    `<span class="log-lvl-${l.level}">${l.level.padEnd(4)}</span>` +
+    `<span class="log-msg">${l.msg}</span></div>`;
+}
+
+function renderLog(stepId) {
+  const lines = state.logs[stepId] || [];
+  if (!lines.length) return '';
+  return '<div class="log-view">' + lines.map(logLineHtml).join('') + '</div>';
+}
+
+function renderSteps() {
+  const c = $('stepsContainer');
+  c.innerHTML = '';
+  state.steps.forEach((step) => {
+    const st = step.status || 'pending';
+    const open = state.openSteps.has(step.id);
+    const b = BADGE[step.type] || BADGE.process;
+    const hasBody = (state.logs[step.id] || []).length > 0 || (step.extra && step.extra.checkpoint);
+    const time = stepTime(step);
+
+    let flag = '';
+    if (step.extra && step.extra.retry_badge) flag = `<div class="step-flag flag-retry">RETRY #${step.extra.retry_badge}</div>`;
+    if (step.extra && step.extra.fail_badge) flag = `<div class="step-flag flag-fail">FALHA</div>`;
+    if (st === 'running' && step.attempt > 1) flag = `<div class="step-flag flag-retry">attempt ${step.attempt}</div>`;
+
+    const card = document.createElement('div');
+    card.className = 'step-card ' + st;
+    card.innerHTML = `
+      <div class="step-header" data-step="${step.id}">
+        <div class="step-status ${st}">${STATUS_ICON[st] || ''}</div>
+        <div class="step-info">
+          <div class="step-title ${st === 'pending' ? 'pending' : ''}">${step.num} ${step.title}</div>
+          <div class="step-desc">${step.desc}</div>
+        </div>
+        ${flag}
+        <div class="step-badge ${b.cls}">${b.label}</div>
+        <div class="step-time">${time}</div>
+        ${hasBody ? `<div class="step-chevron ${open ? 'open' : ''}">▶</div>` : '<div style="width:16px"></div>'}
+      </div>
+      <div class="step-body ${open ? 'open' : ''}" id="body-${step.id}">${renderBody(step)}</div>`;
+    c.appendChild(card);
+  });
+  c.querySelectorAll('.step-header').forEach((h) => {
+    h.addEventListener('click', () => {
+      const id = h.getAttribute('data-step');
+      if (state.openSteps.has(id)) state.openSteps.delete(id); else state.openSteps.add(id);
+      renderSteps();
+    });
+  });
+}
+
+function renderBody(step) {
+  if (step.extra && step.extra.checkpoint) return renderCheckpoint(step);
+  if (step.extra && step.extra.escalation) return renderEscalation(step);
+  let html = renderLog(step.id);
+  if (step.extra && step.extra.retry_banner) html += renderRetryBanner(step.extra.retry_banner);
+  return html;
+}
+
+function renderCheckpoint(step) {
+  const plan = (step.extra.checkpoint && step.extra.checkpoint.steps) || [];
+  const items = plan.map((p) =>
+    `<div class="plan-item"><span class="plan-num">${p.order}.</span><span>${escapeHtml(p.action)} ` +
+    `<code style="color:var(--green)">${escapeHtml(p.file || '')}</code></span></div>`).join('');
+  return `
+    ${renderLog(step.id)}
+    <div class="checkpoint-card">
+      <div class="cp-header">🔎 <span>⑤ APROVAÇÃO DO PLANO — aguardando sua decisão</span></div>
+      <div class="cp-body">${items}
+        <div style="margin-top:8px; font-size:11px; color:var(--dim)">branch: ${escapeHtml(step.extra.checkpoint.branch_name || '')}</div>
+      </div>
+      <textarea class="cp-feedback" id="cpFeedback" placeholder="(opcional) feedback para o Planner ao rejeitar..."></textarea>
+      <div class="cp-actions">
+        <button class="cp-btn approve" data-cp="approve">✓ Aprovar e executar</button>
+        <button class="cp-btn reject" data-cp="reject">✎ Rejeitar com feedback</button>
+      </div>
+    </div>`;
+}
+
+function renderRetryBanner(b) {
+  const gaps = (b.gaps || []).map((g) => `<li>${escapeHtml(g)}</li>`).join('');
+  return `<div class="banner retry"><strong>Tentativa ${b.attempt} de ${b.max} — gaps identificados</strong><ul>${gaps}</ul>
+    <div style="margin-top:6px; color:var(--muted)">↩ Relançando o Coder (sessão nova) com delta_task.json</div></div>`;
+}
+
+function renderEscalation(step) {
+  const gaps = (step.extra.escalation.gaps || []).map((g) => `<li>${escapeHtml(g)}</li>`).join('');
+  return `${renderLog(step.id)}<div class="banner fail"><strong>❌ Máximo de tentativas atingido</strong>
+    <ul>${gaps}</ul></div>`;
+}
+
+function renderFullLogs() {
+  const all = [];
+  state.steps.forEach((s) => (state.logs[s.id] || []).forEach((l) =>
+    all.push({ ...l, msg: `[${s.num} ${s.title}] ${l.msg}` })));
+  $('fullLogs').innerHTML = all.map(logLineHtml).join('');
+  $('fullLogs').scrollTop = $('fullLogs').scrollHeight;
+}
+
+function renderCI() {
+  const el = $('ciContainer');
+  if (!state.ci) { el.innerHTML = '<div class="placeholder">Aguardando abertura do Pull Request...</div>'; return; }
+  const ci = state.ci;
+  const jobs = (ci.jobs || []).map((j) =>
+    `<div class="ci-job"><div class="ci-job-status ${j.status}"></div><div class="ci-job-name">${escapeHtml(j.name)}</div>` +
+    `<div class="ci-job-dur">${j.duration_s ? j.duration_s + 's' : '—'}</div></div>`).join('');
+  el.innerHTML = `
+    ${ci.pr_url ? `<div style="margin-bottom:10px"><span style="color:var(--muted)">PR aberto — aguardando CI...</span></div>` : ''}
+    <div class="ci-panel">
+      <div class="ci-header">
+        <div class="ci-title">${escapeHtml(ci.branch_name || '')}</div>
+        ${ci.pr_url ? `<a class="ci-link" href="${ci.pr_url}" target="_blank" rel="noopener">Ver no GitHub ↗</a>` : ''}
+      </div>
+      <div class="ci-jobs">${jobs || '<div class="placeholder" style="padding:8px">sem jobs</div>'}</div>
+    </div>`;
+}
+
+function renderDiff() {
+  const el = $('diffContainer');
+  if (!state.diff) { el.innerHTML = '<div class="placeholder">Diff disponível após a etapa de codificação.</div>'; return; }
+  el.innerHTML = '<div class="diff-view">' + renderUnifiedDiff(state.diff) + '</div>';
+}
+
+function renderUnifiedDiff(text) {
+  const lines = text.split('\n');
+  let html = '';
+  lines.forEach((ln) => {
+    let cls = '';
+    if (ln.startsWith('+') && !ln.startsWith('+++')) cls = 'add';
+    else if (ln.startsWith('-') && !ln.startsWith('---')) cls = 'del';
+    else if (ln.startsWith('@@')) cls = 'hunk';
+    else if (ln.startsWith('diff ') || ln.startsWith('+++') || ln.startsWith('---')) {
+      html += `<div class="diff-file-head">${escapeHtml(ln)}</div>`; return;
+    }
+    html += `<span class="diff-line ${cls}">${escapeHtml(ln) || '&nbsp;'}</span>`;
+  });
+  return html;
+}
+
+/* ───────────────────────── stats ───────────────────────── */
+function updateStats() {
+  let done = 0, running = 0, pending = 0;
+  state.steps.forEach((s) => {
+    const st = s.status || 'pending';
+    if (st === 'done' || st === 'skipped' || st === 'error') done++;
+    else if (st === 'running' || st === 'waiting') running++;
+    else pending++;
+  });
+  $('statDone').textContent = done;
+  $('statRunning').textContent = running;
+  $('statPending').textContent = pending;
+}
+
+function stepTime(step) {
+  if (!step.started_at) return '—';
+  const end = step.ended_at || (Date.now() / 1000);
+  const s = Math.max(0, Math.round(end - step.started_at));
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+
+function formatTokens(n) {
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+  return String(n);
+}
+
+/* ───────────────────────── checkpoint actions ───────────────────────── */
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-cp]');
+  if (!btn || !state.taskId) return;
+  const decision = btn.getAttribute('data-cp');
+  const feedback = ($('cpFeedback') && $('cpFeedback').value.trim()) || '';
+  try {
+    await fetch('/api/runs/' + state.taskId + '/checkpoint', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision, feedback }),
+    });
+  } catch (err) {}
+});
+
+/* ───────────────────────── misc ───────────────────────── */
+function escapeHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function toast(msg, isError) {
+  const t = document.createElement('div');
+  t.className = 'toast' + (isError ? ' error' : '');
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 5000);
+}
+
+function setupTabs() {
+  document.querySelectorAll('.tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
+      document.querySelectorAll('.tab-content').forEach((t) => t.classList.remove('active'));
+      tab.classList.add('active');
+      $('tab-' + tab.getAttribute('data-tab')).classList.add('active');
+    });
+  });
+}
+
+async function checkSimMode() {
+  try {
+    const h = await (await fetch('/api/health')).json();
+    if (h.simulated) $('simBadge').style.display = '';
+  } catch (e) {}
+}
+
+function init() {
+  setupToggles();
+  setupUpload();
+  setupTabs();
+  checkSimMode();
+  $('runBtn').addEventListener('click', () => { state.running ? stopRun() : startRun(); });
+}
+document.addEventListener('DOMContentLoaded', init);

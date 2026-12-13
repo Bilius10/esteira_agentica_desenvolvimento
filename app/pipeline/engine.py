@@ -1,0 +1,231 @@
+"""Engine da esteira: estado da execução, registro de etapas e laço de execução.
+
+A engine percorre as 11 etapas na ordem. Cada etapa é um *handler* assíncrono
+registrado por seu módulo (``app/pipeline/steps/stepNN_*.py``). Etapas ainda não
+implementadas simplesmente não têm handler — a engine encerra ao atingir a
+fronteira implementada. Isso mantém cada branch (task) coeso e incremental.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional
+
+from app.config import RUNS_DIR, ensure_dirs
+from app.events import EventBus, now_ts
+from app.models import (
+    LogLevel,
+    LogLine,
+    RunState,
+    RunStatus,
+    StepState,
+    StepStatus,
+    TaskInput,
+)
+
+# Definição estática das 11 etapas (espelha o diagrama/mockup).
+STEP_DEFS: list[dict[str, str]] = [
+    {"id": "s1", "num": "①", "title": "Receber tarefa", "desc": "Feature de UI", "type": "ui"},
+    {"id": "s2", "num": "②", "title": "Leitura e análise da tarefa", "desc": "Agent 1: Analyst", "type": "agent"},
+    {"id": "s3", "num": "③", "title": "Leitura da base cognitiva", "desc": "Agent 1: Analyst", "type": "agent"},
+    {"id": "s4", "num": "④", "title": "Planejamento", "desc": "Agent 2: Planner", "type": "agent"},
+    {"id": "s5", "num": "⑤", "title": "Checkpoint: aprovação do plano", "desc": "Feature de UI", "type": "ui"},
+    {"id": "s6", "num": "⑥", "title": "Criar feature branch", "desc": "Processo — git checkout", "type": "process"},
+    {"id": "s7", "num": "⑦", "title": "Codar + testes unitários", "desc": "Agent 3: Coder", "type": "agent"},
+    {"id": "s8", "num": "⑧", "title": "Rodar testes + compilar", "desc": "Processo — detecta toolchain", "type": "process"},
+    {"id": "s9", "num": "⑨", "title": "Analisar completude", "desc": "Agent 4: Reviewer", "type": "agent"},
+    {"id": "s10", "num": "⑩", "title": "Lint + format", "desc": "Processo — best-effort", "type": "process"},
+    {"id": "s11", "num": "⑪", "title": "Push + criar Pull Request", "desc": "Processo — git push + gh pr", "type": "process"},
+]
+
+# Sinais de controle que um handler pode retornar para a engine.
+CONTINUE = "continue"
+STOP = "stop"            # encerra o pipeline com erro/escalada
+GOTO_PREFIX = "goto:"    # ex.: "goto:s7" reinicia a partir da etapa s7 (retry)
+
+
+StepHandler = Callable[["RunContext"], Awaitable[Optional[str]]]
+HANDLERS: dict[str, StepHandler] = {}
+
+
+def register(step_id: str) -> Callable[[StepHandler], StepHandler]:
+    """Decorator para um módulo de etapa registrar seu handler."""
+
+    def deco(fn: StepHandler) -> StepHandler:
+        HANDLERS[step_id] = fn
+        return fn
+
+    return deco
+
+
+class RunContext:
+    """Estado vivo de uma execução + utilitários de emissão de eventos."""
+
+    def __init__(self, task_input: TaskInput) -> None:
+        self.task_input = task_input
+        self.bus = EventBus()
+        self.workspace: Optional[Path] = None   # repo clonado (definido na task-05+)
+        self.task: Optional[asyncio.Task] = None  # handle da engine em background
+        self.stopped = False
+        self._checkpoint: Optional[asyncio.Future] = None
+        self.run = RunState(
+            task_id=task_input.task_id,
+            title=task_input.title,
+            model=task_input.model,
+            repo_url=task_input.repo_url,
+            base_branch=task_input.base_branch,
+            steps=[
+                StepState(
+                    id=d["id"], num=d["num"], title=d["title"],
+                    desc=d["desc"], type=d["type"],
+                )
+                for d in STEP_DEFS
+            ],
+        )
+
+    # ---- emissão de eventos ----
+    def emit_run(self) -> None:
+        self.bus.publish({"type": "run", "run": self._run_summary()})
+
+    def emit_step(self, step: StepState) -> None:
+        self.bus.publish({"type": "step", "step": json.loads(step.model_dump_json())})
+
+    def _run_summary(self) -> dict[str, Any]:
+        r = self.run
+        return {
+            "task_id": r.task_id, "title": r.title, "status": r.status.value,
+            "tokens": r.tokens, "started_at": r.started_at, "ended_at": r.ended_at,
+            "model": r.model, "repo_url": r.repo_url, "base_branch": r.base_branch,
+        }
+
+    def log(self, step_id: str, level: LogLevel | str, msg: str) -> None:
+        step = self.run.step(step_id)
+        if step is None:
+            return
+        line = LogLine(ts=now_ts(), level=LogLevel(level), msg=msg)
+        step.logs.append(line)
+        self.bus.publish({
+            "type": "log", "step_id": step_id,
+            "line": json.loads(line.model_dump_json()),
+        })
+
+    def set_status(self, step_id: str, status: StepStatus) -> None:
+        step = self.run.step(step_id)
+        if step is None:
+            return
+        step.status = status
+        if status == StepStatus.RUNNING and step.started_at is None:
+            step.started_at = time.time()
+        if status in (StepStatus.DONE, StepStatus.ERROR, StepStatus.SKIPPED):
+            step.ended_at = time.time()
+        self.emit_step(step)
+
+    def add_tokens(self, n: int) -> None:
+        self.run.tokens += max(0, int(n))
+        self.emit_run()
+
+    # ---- checkpoint (task-04) ----
+    def open_checkpoint(self) -> asyncio.Future:
+        loop = asyncio.get_event_loop()
+        self._checkpoint = loop.create_future()
+        return self._checkpoint
+
+    def resolve_checkpoint(self, result: dict[str, Any]) -> bool:
+        if self._checkpoint and not self._checkpoint.done():
+            self._checkpoint.set_result(result)
+            return True
+        return False
+
+    # ---- parada manual (botão 'Parar execução') ----
+    def request_stop(self) -> None:
+        self.stopped = True
+        if self._checkpoint and not self._checkpoint.done():
+            self._checkpoint.set_result({"decision": "stop"})
+
+    # ---- persistência de artefatos de handoff ----
+    def save_output(self, name: str, data: dict[str, Any]) -> Path:
+        ensure_dirs()
+        run_dir = RUNS_DIR / self.run.task_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        path = run_dir / name
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.run.outputs[name] = data
+        return path
+
+
+class PipelineEngine:
+    """Executa as etapas registradas, em ordem, para um ``RunContext``."""
+
+    async def run(self, ctx: RunContext) -> None:
+        ctx.run.status = RunStatus.RUNNING
+        ctx.emit_run()
+
+        order = [d["id"] for d in STEP_DEFS]
+        i = 0
+        max_hops = 100  # proteção contra laços de retry
+        hops = 0
+        try:
+            while i < len(order) and hops < max_hops:
+                hops += 1
+                if ctx.stopped:
+                    cur = ctx.run.step(order[min(i, len(order) - 1)])
+                    if cur and cur.status == StepStatus.RUNNING:
+                        ctx.set_status(cur.id, StepStatus.ERROR)
+                    ctx.log(order[min(i, len(order) - 1)], LogLevel.WARN, "Execução interrompida pelo usuário")
+                    ctx.run.status = RunStatus.ERROR
+                    ctx.run.ended_at = time.time()
+                    ctx.emit_run()
+                    return
+                step_id = order[i]
+                handler = HANDLERS.get(step_id)
+                if handler is None:
+                    # Fronteira implementada atingida: encerra o que há.
+                    break
+                signal = await handler(ctx)
+                if signal and signal.startswith(GOTO_PREFIX):
+                    target = signal[len(GOTO_PREFIX):]
+                    if target in order:
+                        i = order.index(target)
+                        continue
+                if signal == STOP:
+                    ctx.run.status = RunStatus.ERROR
+                    ctx.run.ended_at = time.time()
+                    ctx.emit_run()
+                    return
+                i += 1
+
+            if ctx.run.status == RunStatus.RUNNING:
+                ctx.run.status = RunStatus.DONE
+                ctx.run.ended_at = time.time()
+                ctx.emit_run()
+        except Exception as exc:  # pragma: no cover - salvaguarda
+            ctx.run.status = RunStatus.ERROR
+            ctx.run.ended_at = time.time()
+            if ctx.run.steps:
+                ctx.log(order[min(i, len(order) - 1)], LogLevel.ERR, f"Erro inesperado: {exc}")
+            ctx.emit_run()
+        finally:
+            ctx.bus.close()
+
+
+# ──────────────────────── registro de execuções ────────────────────────
+RUNS: dict[str, RunContext] = {}
+
+
+def create_run(task_input: TaskInput) -> RunContext:
+    ctx = RunContext(task_input)
+    RUNS[task_input.task_id] = ctx
+    ctx.save_output("task_input.json", json.loads(task_input.model_dump_json()))
+    return ctx
+
+
+def get_run(task_id: str) -> Optional[RunContext]:
+    return RUNS.get(task_id)
+
+
+async def start_pipeline(ctx: RunContext) -> None:
+    """Dispara a engine em background (task asyncio)."""
+    engine = PipelineEngine()
+    await engine.run(ctx)

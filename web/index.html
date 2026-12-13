@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Esteira Agêntica Local</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<!-- TOP BAR -->
+<div class="topbar">
+  <div class="logo">esteira<span>.</span>ai</div>
+  <div class="sep">/</div>
+  <div class="task-name" id="topTaskName">Nenhuma tarefa em execução</div>
+  <div class="spacer"></div>
+  <div class="badge-sim" id="simBadge" style="display:none">modo simulado</div>
+  <div class="status-pill idle" id="topStatus"><span>– Aguardando</span></div>
+</div>
+
+<div class="layout">
+
+  <!-- SIDEBAR (formulário de entrada — task-01) -->
+  <div class="sidebar">
+    <div class="sidebar-scroll">
+
+      <div>
+        <div class="section-label">Repositório</div>
+        <div class="field-group">
+          <div>
+            <label>URL do GitHub</label>
+            <input class="input-field" id="repoUrl" type="text" placeholder="github.com/owner/repo" value="https://github.com/Bilius10/esteira_agentica_desenvolvimento">
+          </div>
+          <div>
+            <label>Branch base</label>
+            <input class="input-field" id="baseBranch" type="text" value="main">
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-label">Modelo</div>
+        <select class="input-field" id="model">
+          <option value="claude-sonnet-4-5" selected>claude-sonnet-4-5</option>
+          <option value="claude-opus-4">claude-opus-4</option>
+          <option value="claude-haiku-4-5">claude-haiku-4-5</option>
+        </select>
+      </div>
+
+      <div>
+        <div class="section-label">Tarefa</div>
+        <div class="field-group">
+          <div>
+            <label>Título</label>
+            <input class="input-field" id="title" type="text" placeholder="Ex: Adicionar autenticação JWT ao /api/users">
+          </div>
+          <div>
+            <label>Descrição / critérios de aceite</label>
+            <textarea class="task-textarea" id="description" placeholder="O que fazer, critérios de aceite, restrições..."></textarea>
+          </div>
+          <div class="upload-zone" id="uploadZone">📎 Anexar arquivos .md ou .txt com contexto extra</div>
+          <input type="file" id="fileInput" accept=".md,.txt" multiple style="display:none">
+        </div>
+      </div>
+
+      <div>
+        <div class="section-label">Configurações</div>
+        <div class="field-group">
+          <div class="toggle-row">
+            <span>Checkpoint de aprovação</span>
+            <div class="toggle on" id="toggleCheckpoint"></div>
+          </div>
+          <div class="toggle-row">
+            <span>Lint automático</span>
+            <div class="toggle on" id="toggleLint"></div>
+          </div>
+          <div class="toggle-row">
+            <span>Retry automático (máx 3x)</span>
+            <div class="toggle on" id="toggleRetry"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-error" id="formError"></div>
+      <button class="btn-run" id="runBtn">▶ Iniciar execução</button>
+
+    </div>
+  </div>
+
+  <!-- MAIN -->
+  <div class="main">
+
+    <div class="stats-bar">
+      <div class="stat"><div class="stat-val" style="color:var(--green)" id="statDone">0</div><div class="stat-lbl">Concluídos</div></div>
+      <div class="stat"><div class="stat-val" style="color:var(--yellow)" id="statRunning">0</div><div class="stat-lbl">Em execução</div></div>
+      <div class="stat"><div class="stat-val" style="color:var(--dim)" id="statPending">11</div><div class="stat-lbl">Aguardando</div></div>
+      <div class="stat"><div class="stat-val" style="color:var(--dim)" id="statTime">00:00</div><div class="stat-lbl">Tempo</div></div>
+      <div class="stat"><div class="stat-val" style="color:var(--purple)" id="statTokens">0</div><div class="stat-lbl">Tokens</div></div>
+    </div>
+
+    <div class="tabs">
+      <div class="tab active" data-tab="pipeline">Pipeline</div>
+      <div class="tab" data-tab="logs">Logs completos</div>
+      <div class="tab" data-tab="ci">CI / GitHub</div>
+      <div class="tab" data-tab="diff">Diff</div>
+    </div>
+
+    <div class="tab-content active" id="tab-pipeline"><div class="steps" id="stepsContainer"></div></div>
+    <div class="tab-content" id="tab-logs"><div class="log-view" style="max-height:none; height:100%;" id="fullLogs"></div></div>
+    <div class="tab-content" id="tab-ci"><div id="ciContainer"><div class="placeholder">Aguardando abertura do Pull Request para monitorar o CI...</div></div></div>
+    <div class="tab-content" id="tab-diff"><div id="diffContainer"><div class="placeholder">Diff disponível após a etapa de codificação.</div></div></div>
+
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>
