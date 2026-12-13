@@ -9,12 +9,12 @@ import json
 import re
 from typing import Optional
 
-from app.config import settings
 from app.models import LogLevel, PlanOutput, PlanStep, StepStatus
 from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
     extract_json,
+    is_simulated,
     resolve_system_prompt,
     run_agent,
 )
@@ -102,7 +102,7 @@ def _run_plan_real(ctx: RunContext, analyst: dict) -> tuple[dict, int]:
         + cb_section
         + "\nProduza o plan_output.json conforme sua base cognitiva."
     )
-    result = run_agent(ti.model, system, user, api_key=getattr(ctx, "_api_key_override", ""))
+    result = run_agent(ti.model, system, user, effort=ti.effort)
     data = extract_json(result.text) or {}
     data.setdefault("task_id", ti.task_id)
     data.setdefault("task_ref", ti.task_id)
@@ -120,7 +120,7 @@ async def planejar(ctx: RunContext) -> Optional[str]:
 
     analyst = ctx.run.outputs.get("analyst_output.json", {"impacted_files": [], "scope": ti.title})
 
-    if settings.simulated:
+    if is_simulated():
         data = _simulate_plan(ctx, analyst)
         tokens = estimate_tokens(json.dumps(analyst), json.dumps(data))
     else:
