@@ -27,6 +27,7 @@ const state = {
   startMs: null,
   ci: null,
   diff: null,
+  skillDefaults: {},      // {agente: system_prompt_default} vindo do backend
 };
 
 const $ = (id) => document.getElementById(id);
@@ -61,7 +62,45 @@ function setupUpload() {
   });
 }
 
+/* ───────────────────────── skills dos agentes ───────────────────────── */
+async function loadAgentSkills() {
+  let skills;
+  try {
+    skills = await (await fetch('/api/agents/skills')).json();
+  } catch (e) { return; }
+  state.skillDefaults = skills || {};
+  const box = $('agentSkills');
+  box.innerHTML = '';
+  Object.keys(skills).forEach((agent) => {
+    const item = document.createElement('div');
+    item.className = 'skill-item';
+    item.innerHTML =
+      `<label>${agent} <span class="badge-custom">● customizada</span></label>` +
+      `<textarea class="skill-textarea" data-agent="${agent}" spellcheck="false"></textarea>`;
+    const ta = item.querySelector('textarea');
+    ta.value = skills[agent];
+    ta.addEventListener('input', () => {
+      item.classList.toggle('changed', ta.value !== state.skillDefaults[agent]);
+    });
+    box.appendChild(item);
+  });
+}
+
+function collectAgentPrompts() {
+  const out = {};
+  document.querySelectorAll('#agentSkills textarea').forEach((ta) => {
+    const agent = ta.dataset.agent;
+    const val = ta.value;
+    // só envia se o usuário alterou o default
+    if (val.trim() && val !== state.skillDefaults[agent]) out[agent] = val;
+  });
+  return out;
+}
+
 function collectInput() {
+  const apiKey = $('apiKey').value.trim();
+  const cognitiveBaseUrl = $('cognitiveBaseUrl').value.trim();
+  const agentPrompts = collectAgentPrompts();
   return {
     title: $('title').value.trim(),
     description: $('description').value.trim(),
@@ -69,6 +108,9 @@ function collectInput() {
     repo_url: $('repoUrl').value.trim(),
     base_branch: $('baseBranch').value.trim() || 'main',
     model: $('model').value,
+    ...(apiKey ? { api_key: apiKey } : {}),
+    ...(cognitiveBaseUrl ? { cognitive_base_url: cognitiveBaseUrl } : {}),
+    ...(Object.keys(agentPrompts).length ? { agent_prompts: agentPrompts } : {}),
     settings: {
       checkpoint_enabled: $('toggleCheckpoint').classList.contains('on'),
       lint_enabled: $('toggleLint').classList.contains('on'),
@@ -90,7 +132,8 @@ function validate(input) {
 }
 
 function setFormEnabled(enabled) {
-  ['repoUrl', 'baseBranch', 'model', 'title', 'description'].forEach((id) => { $(id).disabled = !enabled; });
+  ['repoUrl', 'baseBranch', 'model', 'title', 'description', 'apiKey', 'cognitiveBaseUrl'].forEach((id) => { $(id).disabled = !enabled; });
+  document.querySelectorAll('#agentSkills textarea').forEach((ta) => { ta.disabled = !enabled; });
   ['toggleCheckpoint', 'toggleLint', 'toggleRetry'].forEach((id) => $(id).classList.toggle('disabled', !enabled));
   $('uploadZone').style.pointerEvents = enabled ? 'auto' : 'none';
 }
@@ -101,6 +144,7 @@ async function startRun() {
   const missing = validate(input);
   if (missing.length) { $('formError').textContent = 'Preencha: ' + missing.join(', '); return; }
   $('formError').textContent = '';
+  if (!input.cognitive_base_url) $('warnCognitive').style.display = '';
 
   let res;
   try {
@@ -439,6 +483,11 @@ function setupTabs() {
   });
 }
 
+function updateSimBadge() {
+  const hasKey = $('apiKey').value.trim().length > 0;
+  $('simBadge').style.display = hasKey ? 'none' : '';
+}
+
 async function checkSimMode() {
   try {
     const h = await (await fetch('/api/health')).json();
@@ -451,6 +500,11 @@ function init() {
   setupUpload();
   setupTabs();
   checkSimMode();
+  loadAgentSkills();
+  $('apiKey').addEventListener('input', updateSimBadge);
+  $('cognitiveBaseUrl').addEventListener('input', () => {
+    $('warnCognitive').style.display = $('cognitiveBaseUrl').value.trim() ? 'none' : '';
+  });
   $('runBtn').addEventListener('click', () => { state.running ? stopRun() : startRun(); });
 }
 document.addEventListener('DOMContentLoaded', init);
