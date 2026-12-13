@@ -28,6 +28,7 @@ const state = {
   ci: null,
   diff: null,
   skillDefaults: {},      // {agente: system_prompt_default} vindo do backend
+  cpActive: false,        // modal de checkpoint aberto?
 };
 
 const $ = (id) => document.getElementById(id);
@@ -325,8 +326,15 @@ function applyStep(step) {
   const idx = state.steps.findIndex((s) => s.id === step.id);
   if (idx >= 0) state.steps[idx] = { ...state.steps[idx], ...step };
   else state.steps.push(step);
+  const merged = state.steps[state.steps.findIndex((s) => s.id === step.id)];
   if (step.status === 'running' || step.status === 'waiting' || step.status === 'error') {
     state.openSteps.add(step.id);
+  }
+  // Checkpoint: abre o modal quando o passo pausa aguardando aprovação; fecha quando sai desse estado.
+  if (merged.status === 'waiting' && merged.extra && merged.extra.checkpoint) {
+    if (!state.cpActive) openCheckpointModal(merged);
+  } else if (state.cpActive && (!merged.extra || !merged.extra.checkpoint)) {
+    closeCheckpointModal();
   }
   renderSteps();
   updateStats();
@@ -403,22 +411,12 @@ function renderBody(step) {
 }
 
 function renderCheckpoint(step) {
-  const plan = (step.extra.checkpoint && step.extra.checkpoint.steps) || [];
-  const items = plan.map((p) =>
-    `<div class="plan-item"><span class="plan-num">${p.order}.</span><span>${escapeHtml(p.action)} ` +
-    `<code style="color:var(--green)">${escapeHtml(p.file || '')}</code></span></div>`).join('');
+  // O plano aparece no modal (popup). Aqui fica só o log + um atalho para reabri-lo.
   return `
     ${renderLog(step.id)}
-    <div class="checkpoint-card">
-      <div class="cp-header">🔎 <span>⑤ APROVAÇÃO DO PLANO — aguardando sua decisão</span></div>
-      <div class="cp-body">${items}
-        <div style="margin-top:8px; font-size:11px; color:var(--dim)">branch: ${escapeHtml(step.extra.checkpoint.branch_name || '')}</div>
-      </div>
-      <textarea class="cp-feedback" id="cpFeedback" placeholder="(opcional) feedback para o Planner ao rejeitar..."></textarea>
-      <div class="cp-actions">
-        <button class="cp-btn approve" data-cp="approve">✓ Aprovar e executar</button>
-        <button class="cp-btn reject" data-cp="reject">✎ Rejeitar com feedback</button>
-      </div>
+    <div class="cp-inline">
+      <span>⏸ Plano aguardando sua aprovação</span>
+      <button type="button" data-cp-reopen="${step.id}">Abrir aprovação</button>
     </div>`;
 }
 
@@ -508,20 +506,66 @@ function formatTokens(n) {
   return String(n);
 }
 
-/* ───────────────────────── checkpoint actions ───────────────────────── */
-document.addEventListener('click', async (e) => {
-  const btn = e.target.closest('[data-cp]');
-  if (!btn || !state.taskId) return;
-  const decision = btn.getAttribute('data-cp');
-  const feedback = ($('cpFeedback') && $('cpFeedback').value.trim()) || '';
+/* ───────────────────────── checkpoint (modal de aprovação) ───────────────────────── */
+function openCheckpointModal(step) {
+  const cp = (step.extra && step.extra.checkpoint) || {};
+  const plan = cp.steps || [];
+  $('cpPlan').innerHTML = plan.map((p) =>
+    `<div class="plan-item"><span class="plan-num">${p.order}.</span>` +
+    `<span>${escapeHtml(p.action)} <code>${escapeHtml(p.file || '')}</code></span></div>`).join('')
+    || '<div style="color:var(--muted);font-size:12px">O Planner não detalhou passos.</div>';
+  $('cpBranch').innerHTML = cp.branch_name
+    ? `Branch planejada: <code>${escapeHtml(cp.branch_name)}</code>` : '';
+  setCheckpointAdjust(false);
+  $('cpFeedback').value = '';
+  $('checkpointModal').classList.remove('hidden');
+  state.cpActive = true;
+}
+
+function closeCheckpointModal() {
+  $('checkpointModal').classList.add('hidden');
+  state.cpActive = false;
+}
+
+// Alterna entre a visão "Aprovar/Ajustar" e a visão de escrever o ajuste.
+function setCheckpointAdjust(on) {
+  $('cpAdjustBox').classList.toggle('hidden', !on);
+  $('cpApprove').classList.toggle('hidden', on);
+  $('cpAdjust').classList.toggle('hidden', on);
+  $('cpSendAdjust').classList.toggle('hidden', !on);
+  $('cpCancelAdjust').classList.toggle('hidden', !on);
+  if (on) setTimeout(() => $('cpFeedback').focus(), 50);
+}
+
+async function sendCheckpoint(decision, feedback) {
+  if (!state.taskId) return;
+  closeCheckpointModal();
   try {
     await fetch('/api/runs/' + state.taskId + '/checkpoint', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ decision, feedback }),
+      body: JSON.stringify({ decision, feedback: feedback || '' }),
     });
   } catch (err) {}
-});
+}
+
+function setupCheckpointModal() {
+  $('cpApprove').addEventListener('click', () => sendCheckpoint('approve'));
+  $('cpAdjust').addEventListener('click', () => setCheckpointAdjust(true));
+  $('cpCancelAdjust').addEventListener('click', () => setCheckpointAdjust(false));
+  $('cpSendAdjust').addEventListener('click', () => {
+    const fb = $('cpFeedback').value.trim();
+    if (!fb) { $('cpFeedback').focus(); return; }
+    sendCheckpoint('reject', fb);
+  });
+  // Reabrir o modal a partir do aviso inline dentro do passo.
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-cp-reopen]');
+    if (!btn) return;
+    const step = state.steps.find((s) => s.id === btn.getAttribute('data-cp-reopen'));
+    if (step && step.extra && step.extra.checkpoint) openCheckpointModal(step);
+  });
+}
 
 /* ───────────────────────── misc ───────────────────────── */
 function escapeHtml(s) {
@@ -557,6 +601,7 @@ function init() {
   setupToggles();
   setupUpload();
   setupTabs();
+  setupCheckpointModal();
   updateSimBadge();
   loadAgentSkills();
   $('openAgents').addEventListener('click', openAgentsPage);
