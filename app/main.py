@@ -34,11 +34,23 @@ async def health() -> dict:
     return {"ok": True, "simulated": settings.simulated, "default_model": settings.default_model}
 
 
+@app.get("/api/agents/skills")
+async def agent_skills() -> JSONResponse:
+    """Skills (system prompts) default de cada agente desta branch, para a UI
+    pré-preencher os campos editáveis."""
+    from app.pipeline.agents.base import default_skills
+    return JSONResponse(default_skills())
+
+
 @app.post("/api/runs")
 async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
     """Task-01: recebe a tarefa, monta task_input.json e inicia a esteira."""
     task_input = TaskInput(**req.model_dump())
     ctx = create_run(task_input)
+    if req.api_key:
+        ctx._api_key_override = req.api_key  # usado pelo run_agent via ctx
+    if req.agent_prompts:
+        ctx._agent_prompts = req.agent_prompts  # skills customizadas por agente
     # Dispara a engine em background; a UI acompanha via SSE.
     ctx.task = asyncio.create_task(start_pipeline(ctx))
     return JSONResponse({
