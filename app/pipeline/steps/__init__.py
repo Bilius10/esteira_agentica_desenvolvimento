@@ -9,3 +9,4 @@ from app.pipeline.steps import step03_planner  # noqa: F401
 from app.pipeline.steps import step04_checkpoint  # noqa: F401
 from app.pipeline.steps import step05_branch  # noqa: F401
 from app.pipeline.steps import step06_coder  # noqa: F401
+from app.pipeline.steps import step07_tests  # noqa: F401
