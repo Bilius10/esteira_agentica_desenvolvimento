@@ -39,8 +39,8 @@ _load_dotenv(ROOT_DIR / ".env")
 class Settings:
     """Configurações resolvidas a partir do ambiente."""
 
-    anthropic_api_key: str = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     default_model: str = os.environ.get("ESTEIRA_DEFAULT_MODEL", "claude-sonnet-4-5").strip()
+    default_effort: str = os.environ.get("ESTEIRA_DEFAULT_EFFORT", "medium").strip()
     github_token: str = os.environ.get("GITHUB_TOKEN", "").strip()
     port: int = int(os.environ.get("ESTEIRA_PORT", "8000"))
 
@@ -51,11 +51,6 @@ class Settings:
     # Demo: nº de tentativas iniciais que "falham" nos testes simulados, para
     # exercitar o laço de retry do Reviewer na UI. 0 = sempre passa.
     force_fail: int = int(os.environ.get("ESTEIRA_FORCE_FAIL", "0") or "0")
-
-    @property
-    def simulated(self) -> bool:
-        """Quando não há chave da Anthropic, os agentes rodam em modo simulado."""
-        return not self.anthropic_api_key
 
 
 settings = Settings()
