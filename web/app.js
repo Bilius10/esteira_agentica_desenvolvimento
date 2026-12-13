@@ -27,6 +27,7 @@ const state = {
   startMs: null,
   ci: null,
   diff: null,
+  skillDefaults: {},      // {agente: system_prompt_default} vindo do backend
 };
 
 const $ = (id) => document.getElementById(id);
@@ -61,7 +62,120 @@ function setupUpload() {
   });
 }
 
+/* ───────────────────────── skills dos agentes ───────────────────────── */
+const AGENT_AV = { analyst: 'av-a', planner: 'av-p', coder: 'av-c', reviewer: 'av-r' };
+const agentInitial = (name) => (name[0] || '?').toUpperCase();
+const agentAvClass = (name) => AGENT_AV[name.toLowerCase()] || 'av-a';
+
+async function loadAgentSkills() {
+  let skills;
+  try {
+    skills = await (await fetch('/api/agents/skills')).json();
+  } catch (e) { return; }
+  state.skillDefaults = skills || {};
+  const nav = $('agentNav');
+  const box = $('agentSkills');
+  nav.innerHTML = '';
+  box.innerHTML = '';
+  const agents = Object.keys(skills);
+  agents.forEach((agent, i) => {
+    const item = document.createElement('div');
+    item.className = 'agent-nav-item' + (i === 0 ? ' active' : '');
+    item.dataset.navAgent = agent;
+    item.innerHTML =
+      `<div class="agent-status" data-dot="${agent}"></div>` +
+      `<div><div class="agent-name">${agent}</div>` +
+      `<div class="agent-label" data-label="${agent}">padrão</div></div>`;
+    item.addEventListener('click', () => selectAgent(agent));
+    nav.appendChild(item);
+
+    const ta = document.createElement('textarea');
+    ta.dataset.agent = agent;
+    ta.spellcheck = false;
+    ta.value = skills[agent];
+    ta.style.display = i === 0 ? '' : 'none';
+    ta.addEventListener('input', () => {
+      updateAgentState(agent, ta.value !== state.skillDefaults[agent]);
+      if (agent === state.activeAgent) updateAgentFooter(agent, ta);
+    });
+    box.appendChild(ta);
+  });
+  if (agents.length) selectAgent(agents[0]);
+  updateAgentsCount();
+}
+
+function selectAgent(agent) {
+  state.activeAgent = agent;
+  document.querySelectorAll('.agent-nav-item').forEach((n) =>
+    n.classList.toggle('active', n.dataset.navAgent === agent));
+  document.querySelectorAll('#agentSkills textarea').forEach((ta) => {
+    ta.style.display = ta.dataset.agent === agent ? '' : 'none';
+  });
+  const av = $('agentAvatar');
+  av.className = 'agent-avatar ' + agentAvClass(agent);
+  av.textContent = agentInitial(agent);
+  $('agentEditorTitle').textContent = agent;
+  $('agentPath').textContent = `agents/${agent}/CLAUDE.md`;
+  const ta = document.querySelector(`#agentSkills textarea[data-agent="${agent}"]`);
+  if (ta) updateAgentFooter(agent, ta);
+}
+
+function updateAgentFooter(agent, ta) {
+  const changed = ta.value !== state.skillDefaults[agent];
+  const lbl = $('agentCustomLabel');
+  lbl.textContent = changed ? '● customizado' : '○ padrão (CLAUDE.md)';
+  lbl.classList.toggle('custom', changed);
+  $('agentCharCount').textContent = `${ta.value.length} caracteres · agents/${agent}/CLAUDE.md`;
+}
+
+function updateAgentState(agent, changed) {
+  const dot = document.querySelector(`.agent-status[data-dot="${agent}"]`);
+  const lbl = document.querySelector(`.agent-label[data-label="${agent}"]`);
+  if (dot) dot.classList.toggle('custom', changed);
+  if (lbl) lbl.textContent = changed ? 'customizado' : 'padrão';
+  updateAgentsCount();
+}
+
+function updateAgentsCount() {
+  const tas = [...document.querySelectorAll('#agentSkills textarea')];
+  const custom = tas.filter((ta) => ta.value !== state.skillDefaults[ta.dataset.agent]).length;
+  const el = $('agentsCount');
+  if (!el) return;
+  el.textContent = custom
+    ? `${custom} customizado${custom > 1 ? 's' : ''} · ${tas.length - custom} padrão`
+    : 'system prompt por agente';
+}
+
+function restoreActiveAgent() {
+  const agent = state.activeAgent;
+  const ta = document.querySelector(`#agentSkills textarea[data-agent="${agent}"]`);
+  if (!ta) return;
+  ta.value = state.skillDefaults[agent] || '';
+  updateAgentState(agent, false);
+  updateAgentFooter(agent, ta);
+}
+
+/* ───────────────────────── overlays (página + drawer) ───────────────────────── */
+function openAgentsPage() { $('agentsPage').classList.remove('hidden'); }
+function closeAgentsPage() { $('agentsPage').classList.add('hidden'); }
+function openSettingsDrawer() { $('settingsDrawer').classList.remove('hidden'); }
+function closeSettingsDrawer() { $('settingsDrawer').classList.add('hidden'); }
+
+function collectAgentPrompts() {
+  const out = {};
+  document.querySelectorAll('#agentSkills textarea').forEach((ta) => {
+    const agent = ta.dataset.agent;
+    const val = ta.value;
+    // só envia se o usuário alterou o default
+    if (val.trim() && val !== state.skillDefaults[agent]) out[agent] = val;
+  });
+  return out;
+}
+
 function collectInput() {
+  const apiKey = $('apiKey').value.trim();
+  const cognitiveBaseUrl = $('cognitiveBaseUrl').value.trim();
+  const agentPrompts = collectAgentPrompts();
   return {
     title: $('title').value.trim(),
     description: $('description').value.trim(),
@@ -69,6 +183,9 @@ function collectInput() {
     repo_url: $('repoUrl').value.trim(),
     base_branch: $('baseBranch').value.trim() || 'main',
     model: $('model').value,
+    ...(apiKey ? { api_key: apiKey } : {}),
+    ...(cognitiveBaseUrl ? { cognitive_base_url: cognitiveBaseUrl } : {}),
+    ...(Object.keys(agentPrompts).length ? { agent_prompts: agentPrompts } : {}),
     settings: {
       checkpoint_enabled: $('toggleCheckpoint').classList.contains('on'),
       lint_enabled: $('toggleLint').classList.contains('on'),
@@ -82,15 +199,18 @@ function validate(input) {
   if (!input.title) missing.push('título');
   if (!input.description) missing.push('descrição');
   if (!input.repo_url) missing.push('URL do repositório');
-  ['title', 'description', 'repoUrl'].forEach((id) => $(id).classList.remove('invalid'));
+  if (!input.api_key) missing.push('chave de acesso Claude');
+  ['title', 'description', 'repoUrl', 'apiKey'].forEach((id) => $(id).classList.remove('invalid'));
   if (!input.title) $('title').classList.add('invalid');
   if (!input.description) $('description').classList.add('invalid');
   if (!input.repo_url) $('repoUrl').classList.add('invalid');
+  if (!input.api_key) $('apiKey').classList.add('invalid');
   return missing;
 }
 
 function setFormEnabled(enabled) {
-  ['repoUrl', 'baseBranch', 'model', 'title', 'description'].forEach((id) => { $(id).disabled = !enabled; });
+  ['repoUrl', 'baseBranch', 'model', 'title', 'description', 'apiKey', 'cognitiveBaseUrl'].forEach((id) => { $(id).disabled = !enabled; });
+  document.querySelectorAll('#agentSkills textarea').forEach((ta) => { ta.disabled = !enabled; });
   ['toggleCheckpoint', 'toggleLint', 'toggleRetry'].forEach((id) => $(id).classList.toggle('disabled', !enabled));
   $('uploadZone').style.pointerEvents = enabled ? 'auto' : 'none';
 }
@@ -101,6 +221,7 @@ async function startRun() {
   const missing = validate(input);
   if (missing.length) { $('formError').textContent = 'Preencha: ' + missing.join(', '); return; }
   $('formError').textContent = '';
+  if (!input.cognitive_base_url) $('warnCognitive').style.display = '';
 
   let res;
   try {
@@ -427,18 +548,32 @@ function setupTabs() {
   });
 }
 
-async function checkSimMode() {
-  try {
-    const h = await (await fetch('/api/health')).json();
-    if (h.simulated) $('simBadge').style.display = '';
-  } catch (e) {}
+function updateSimBadge() {
+  // Modo simulado desativado na interface: a execução exige chave de acesso.
+  $('simBadge').style.display = 'none';
 }
 
 function init() {
   setupToggles();
   setupUpload();
   setupTabs();
-  checkSimMode();
+  updateSimBadge();
+  loadAgentSkills();
+  $('openAgents').addEventListener('click', openAgentsPage);
+  $('closeAgents').addEventListener('click', closeAgentsPage);
+  $('restoreAgent').addEventListener('click', restoreActiveAgent);
+  $('openSettings').addEventListener('click', openSettingsDrawer);
+  $('closeSettings').addEventListener('click', closeSettingsDrawer);
+  $('settingsDrawer').addEventListener('click', (e) => { if (e.target === $('settingsDrawer')) closeSettingsDrawer(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    closeSettingsDrawer();
+    closeAgentsPage();
+  });
+  $('apiKey').addEventListener('input', updateSimBadge);
+  $('cognitiveBaseUrl').addEventListener('input', () => {
+    $('warnCognitive').style.display = $('cognitiveBaseUrl').value.trim() ? 'none' : '';
+  });
   $('runBtn').addEventListener('click', () => { state.running ? stopRun() : startRun(); });
 }
 document.addEventListener('DOMContentLoaded', init);

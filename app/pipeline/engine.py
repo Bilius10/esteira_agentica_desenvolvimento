@@ -29,7 +29,7 @@ from app.models import (
 STEP_DEFS: list[dict[str, str]] = [
     {"id": "s1", "num": "①", "title": "Receber tarefa", "desc": "Feature de UI", "type": "ui"},
     {"id": "s2", "num": "②", "title": "Leitura e análise da tarefa", "desc": "Agent 1: Analyst", "type": "agent"},
-    {"id": "s3", "num": "③", "title": "Leitura da base cognitiva", "desc": "Agent 1: Analyst", "type": "agent"},
+    {"id": "s3", "num": "③", "title": "Leitura da skill do agente", "desc": "Agent 1: Analyst", "type": "agent"},
     {"id": "s4", "num": "④", "title": "Planejamento", "desc": "Agent 2: Planner", "type": "agent"},
     {"id": "s5", "num": "⑤", "title": "Checkpoint: aprovação do plano", "desc": "Feature de UI", "type": "ui"},
     {"id": "s6", "num": "⑥", "title": "Criar feature branch", "desc": "Processo — git checkout", "type": "process"},
@@ -70,6 +70,9 @@ class RunContext:
         self.task: Optional[asyncio.Task] = None  # handle da engine em background
         self.stopped = False
         self._checkpoint: Optional[asyncio.Future] = None
+        self._api_key_override: str = ""  # preenchido pelo endpoint se a UI enviou chave
+        self._cognitive_base: str = ""   # conteúdo buscado da URL de base cognitiva (s1)
+        self._agent_prompts: dict = {}   # skills customizadas por agente (UI)
         self.run = RunState(
             task_id=task_input.task_id,
             title=task_input.title,

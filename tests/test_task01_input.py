@@ -32,9 +32,8 @@ def test_step01_runs_and_marks_done():
     s1 = ctx.run.step("s1")
     assert s1 is not None
     assert s1.status == StepStatus.DONE
-    # Nenhum handler além de s1 nesta branch → demais etapas ficam pending.
-    assert ctx.run.step("s2").status == StepStatus.PENDING
-    # Run encerra como DONE (fronteira implementada atingida).
+    assert len(s1.logs) > 0
+    # Run encerra como DONE ao atingir a fronteira de etapas implementadas.
     assert ctx.run.status == RunStatus.DONE
 
 

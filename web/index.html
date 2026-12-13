@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Esteira Agêntica Local</title>
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/styles.css?v=2">
 </head>
 <body>
 
@@ -15,40 +15,18 @@
   <div class="task-name" id="topTaskName">Nenhuma tarefa em execução</div>
   <div class="spacer"></div>
   <div class="badge-sim" id="simBadge" style="display:none">modo simulado</div>
+  <button class="topbar-settings" id="openSettings" title="Configurações">⚙ Configurações</button>
   <div class="status-pill idle" id="topStatus"><span>– Aguardando</span></div>
 </div>
 
 <div class="layout">
 
-  <!-- SIDEBAR (formulário de entrada — task-01) -->
+  <!-- SIDEBAR (formulário de entrada) -->
   <div class="sidebar">
     <div class="sidebar-scroll">
 
-      <div>
-        <div class="section-label">Repositório</div>
-        <div class="field-group">
-          <div>
-            <label>URL do GitHub</label>
-            <input class="input-field" id="repoUrl" type="text" placeholder="github.com/owner/repo" value="https://github.com/Bilius10/esteira_agentica_desenvolvimento">
-          </div>
-          <div>
-            <label>Branch base</label>
-            <input class="input-field" id="baseBranch" type="text" value="main">
-          </div>
-        </div>
-      </div>
-
-      <div>
-        <div class="section-label">Modelo</div>
-        <select class="input-field" id="model">
-          <option value="claude-sonnet-4-5" selected>claude-sonnet-4-5</option>
-          <option value="claude-opus-4">claude-opus-4</option>
-          <option value="claude-haiku-4-5">claude-haiku-4-5</option>
-        </select>
-      </div>
-
-      <div>
-        <div class="section-label">Tarefa</div>
+      <details class="accordion" open>
+        <summary>Tarefa</summary>
         <div class="field-group">
           <div>
             <label>Título</label>
@@ -61,25 +39,68 @@
           <div class="upload-zone" id="uploadZone">📎 Anexar arquivos .md ou .txt com contexto extra</div>
           <input type="file" id="fileInput" accept=".md,.txt" multiple style="display:none">
         </div>
-      </div>
+      </details>
 
-      <div>
-        <div class="section-label">Configurações</div>
+      <details class="accordion" open>
+        <summary>Repositório</summary>
         <div class="field-group">
-          <div class="toggle-row">
-            <span>Checkpoint de aprovação</span>
-            <div class="toggle on" id="toggleCheckpoint"></div>
+          <div>
+            <label>URL do GitHub</label>
+            <input class="input-field" id="repoUrl" type="text" placeholder="github.com/owner/repo" value="https://github.com/Bilius10/esteira_agentica_desenvolvimento">
           </div>
-          <div class="toggle-row">
-            <span>Lint automático</span>
-            <div class="toggle on" id="toggleLint"></div>
-          </div>
-          <div class="toggle-row">
-            <span>Retry automático (máx 3x)</span>
-            <div class="toggle on" id="toggleRetry"></div>
+          <div>
+            <label>Branch base</label>
+            <input class="input-field" id="baseBranch" type="text" value="main">
           </div>
         </div>
-      </div>
+      </details>
+
+      <details class="accordion">
+        <summary>Modelo &amp; Acesso</summary>
+        <div class="field-group">
+          <div>
+            <label>Modelo</label>
+            <select class="input-field" id="model">
+              <option value="claude-sonnet-4-5" selected>claude-sonnet-4-5</option>
+              <option value="claude-opus-4">claude-opus-4</option>
+              <option value="claude-haiku-4-5">claude-haiku-4-5</option>
+            </select>
+          </div>
+          <div>
+            <label>Chave de acesso Claude (CLI)</label>
+            <input class="input-field" id="apiKey" type="password" placeholder="sk-ant-…  (obrigatório)">
+          </div>
+        </div>
+      </details>
+
+      <details class="accordion">
+        <summary>Base Cognitiva <span class="opt">opcional</span></summary>
+        <div class="field-group">
+          <div>
+            <label>URL do repositório de contexto</label>
+            <input class="input-field" id="cognitiveBaseUrl" type="text" placeholder="github.com/owner/repo-docs  ou  doc público">
+          </div>
+          <div class="warn-cognitive" id="warnCognitive" style="display:none">
+            ⚠️ Sem base cognitiva, os agentes trabalham só com a descrição da tarefa — o desempenho pode ser inferior.
+          </div>
+        </div>
+      </details>
+
+      <button class="nav-agents-btn" id="openAgents" type="button">
+        <div class="nav-agents-left">
+          <div class="agent-avatars">
+            <div class="av av-a">A</div>
+            <div class="av av-p">P</div>
+            <div class="av av-c">C</div>
+            <div class="av av-r">R</div>
+          </div>
+          <div class="nav-agents-text">
+            <div class="nav-agents-title">Skills dos agentes</div>
+            <div class="nav-agents-hint" id="agentsCount">system prompt por agente</div>
+          </div>
+        </div>
+        <span class="nav-agents-badge">Editar →</span>
+      </button>
 
       <div class="form-error" id="formError"></div>
       <button class="btn-run" id="runBtn">▶ Iniciar execução</button>
@@ -113,6 +134,76 @@
   </div>
 </div>
 
-<script src="/app.js"></script>
+<!-- PÁGINA DEDICADA: Skills dos agentes -->
+<div class="overlay-page hidden" id="agentsPage">
+  <div class="page-topbar">
+    <button class="page-back" id="closeAgents" type="button">← Voltar</button>
+    <div class="page-sep"></div>
+    <span class="page-title">Skills dos agentes</span>
+    <span class="page-desc">Edite o system prompt de cada agente. Vazio usa o default (<span class="file">agents/&lt;nome&gt;/CLAUDE.md</span>).</span>
+  </div>
+  <div class="page-body">
+    <div class="agents-sidebar" id="agentNav"></div>
+    <div class="agents-editor">
+      <div class="editor-topbar">
+        <div class="editor-agent-info">
+          <div class="agent-avatar av-a" id="agentAvatar">A</div>
+          <div>
+            <div class="editor-title" id="agentEditorTitle">—</div>
+            <div class="editor-path" id="agentPath"></div>
+          </div>
+        </div>
+        <div class="editor-actions">
+          <button class="btn-ghost" id="restoreAgent" type="button">Restaurar padrão</button>
+        </div>
+      </div>
+      <div class="editor-main">
+        <div id="agentSkills" class="agent-skills-stack"></div>
+        <div class="editor-footer">
+          <span id="agentCustomLabel"></span>
+          <span id="agentCharCount"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- DRAWER: Configurações -->
+<div class="drawer-overlay hidden" id="settingsDrawer">
+  <div class="drawer">
+    <div class="drawer-header">
+      <span class="drawer-title">Configurações</span>
+      <button class="drawer-close" id="closeSettings" type="button">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-section">
+        <div class="drawer-section-title">Pipeline</div>
+        <div class="drawer-row">
+          <div class="drawer-row-info">
+            <div class="drawer-row-name">Checkpoint de aprovação</div>
+            <div class="drawer-row-hint">Pausa para revisão entre agentes</div>
+          </div>
+          <div class="toggle on" id="toggleCheckpoint"></div>
+        </div>
+        <div class="drawer-row">
+          <div class="drawer-row-info">
+            <div class="drawer-row-name">Lint automático</div>
+            <div class="drawer-row-hint">Roda o linter após o Coder</div>
+          </div>
+          <div class="toggle on" id="toggleLint"></div>
+        </div>
+        <div class="drawer-row">
+          <div class="drawer-row-info">
+            <div class="drawer-row-name">Retry automático</div>
+            <div class="drawer-row-hint">Até 3 tentativas quando um agente falha</div>
+          </div>
+          <div class="toggle on" id="toggleRetry"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js?v=3"></script>
 </body>
 </html>
