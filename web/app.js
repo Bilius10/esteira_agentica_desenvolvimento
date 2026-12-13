@@ -328,15 +328,27 @@ function renderCI() {
   const jobs = (ci.jobs || []).map((j) =>
     `<div class="ci-job"><div class="ci-job-status ${j.status}"></div><div class="ci-job-name">${escapeHtml(j.name)}</div>` +
     `<div class="ci-job-dur">${j.duration_s ? j.duration_s + 's' : '—'}</div></div>`).join('');
+  const statusMsg = ci.status === 'success'
+    ? '<span style="color:var(--green)">✅ CI verde — PR pronto para revisão</span>'
+    : ci.status === 'failure'
+      ? '<span style="color:var(--red)">❌ CI falhou</span>'
+      : '<span style="color:var(--muted)">PR aberto — aguardando CI...</span>';
+  const errorCard = ci.error ? `
+    <div class="banner fail" style="margin:8px 0 0">
+      <strong>❌ CI falhou em: ${escapeHtml(ci.error.job)}</strong>
+      <pre style="margin-top:6px; white-space:pre-wrap; color:var(--muted); font-size:11px">${escapeHtml(ci.error.log || '')}</pre>
+      ${ci.pr_url ? `<a class="ci-link" href="${ci.pr_url}" target="_blank" rel="noopener">Ver log completo no GitHub ↗</a>` : ''}
+    </div>` : '';
   el.innerHTML = `
-    ${ci.pr_url ? `<div style="margin-bottom:10px"><span style="color:var(--muted)">PR aberto — aguardando CI...</span></div>` : ''}
+    ${ci.pr_url ? `<div style="margin-bottom:10px">${statusMsg}</div>` : ''}
     <div class="ci-panel">
       <div class="ci-header">
         <div class="ci-title">${escapeHtml(ci.branch_name || '')}</div>
         ${ci.pr_url ? `<a class="ci-link" href="${ci.pr_url}" target="_blank" rel="noopener">Ver no GitHub ↗</a>` : ''}
       </div>
       <div class="ci-jobs">${jobs || '<div class="placeholder" style="padding:8px">sem jobs</div>'}</div>
-    </div>`;
+    </div>
+    ${errorCard}`;
 }
 
 function renderDiff() {
