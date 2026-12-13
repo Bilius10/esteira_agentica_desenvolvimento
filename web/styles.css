@@ -244,3 +244,102 @@ select.input-field { cursor: pointer; }
 /* Toast */
 .toast { position: fixed; bottom: 20px; right: 20px; background: var(--surface); border: 1px solid var(--green); color: var(--text); padding: 12px 16px; border-radius: 8px; font-size: 12px; box-shadow: 0 6px 24px rgba(0,0,0,.5); z-index: 50; max-width: 360px; }
 .toast.error { border-color: var(--red); }
+
+/* ── TOPBAR: botão de configurações ── */
+.topbar-settings {
+  display: flex; align-items: center; gap: 6px;
+  background: transparent; border: 1px solid var(--border); border-radius: 6px;
+  color: var(--muted); font-size: 11px; font-family: inherit; padding: 5px 10px; cursor: pointer;
+  transition: border-color .15s, color .15s;
+}
+.topbar-settings:hover { border-color: var(--blue); color: var(--text); }
+
+/* ── Avatares dos agentes ── */
+.av { width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; flex-shrink: 0; }
+.av-a { background: #10263f; color: var(--blue); }
+.av-p { background: #0f2a17; color: var(--green); }
+.av-c { background: #2e2206; color: var(--yellow); }
+.av-r { background: #2e0f0f; color: var(--red); }
+
+/* ── Botão de navegação: Skills dos agentes ── */
+.nav-agents-btn {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  width: 100%; background: var(--surface2); border: 1px solid var(--border); border-radius: 7px;
+  padding: 10px 12px; cursor: pointer; font-family: inherit; color: var(--text);
+  transition: border-color .15s;
+}
+.nav-agents-btn:hover { border-color: var(--blue); }
+.nav-agents-left { display: flex; align-items: center; gap: 10px; }
+.agent-avatars { display: flex; }
+.agent-avatars .av { border: 1.5px solid var(--surface2); }
+.agent-avatars .av:not(:first-child) { margin-left: -7px; }
+.nav-agents-title { font-size: 12px; font-weight: 600; color: var(--text); }
+.nav-agents-hint { font-size: 10px; color: var(--dim); margin-top: 1px; }
+.nav-agents-badge { font-size: 10px; color: var(--blue); background: rgba(56,139,253,.12); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+
+/* ── OVERLAY: página dedicada dos agentes ── */
+.overlay-page {
+  position: fixed; inset: 0; background: var(--bg); z-index: 40;
+  display: flex; flex-direction: column;
+}
+.overlay-page.hidden { display: none; }
+.page-topbar {
+  display: flex; align-items: center; gap: 10px; padding: 0 1rem; height: 48px;
+  background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0;
+}
+.page-back { background: transparent; border: none; color: var(--muted); font-size: 12px; font-family: inherit; cursor: pointer; padding: 5px 8px; border-radius: 6px; display: flex; align-items: center; gap: 6px; }
+.page-back:hover { background: var(--surface2); color: var(--text); }
+.page-sep { width: 1px; height: 20px; background: var(--border); }
+.page-title { font-size: 14px; font-weight: 700; color: var(--text); }
+.page-desc { font-size: 11px; color: var(--dim); margin-left: auto; }
+.page-desc .file { color: var(--green); font-family: var(--mono, monospace); }
+
+.page-body { display: flex; flex: 1; overflow: hidden; min-height: 0; }
+.agents-sidebar { width: 210px; border-right: 1px solid var(--border); padding: 10px 0; overflow-y: auto; flex-shrink: 0; background: var(--surface); }
+.agent-nav-item { display: flex; align-items: center; gap: 10px; padding: 9px 14px; cursor: pointer; transition: background .1s; }
+.agent-nav-item:hover { background: var(--surface2); }
+.agent-nav-item.active { background: var(--surface2); }
+.agent-nav-item.active .agent-name { color: var(--text); }
+.agent-status { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); flex-shrink: 0; }
+.agent-status.custom { background: var(--blue); }
+.agent-name { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: capitalize; }
+.agent-label { font-size: 10px; color: var(--dim); margin-top: 1px; }
+
+.agents-editor { flex: 1; display: flex; flex-direction: column; overflow: hidden; min-height: 0; }
+.editor-topbar { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.editor-agent-info { display: flex; align-items: center; gap: 10px; }
+.agent-avatar { width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; flex-shrink: 0; }
+.editor-title { font-size: 13px; font-weight: 600; color: var(--text); text-transform: capitalize; }
+.editor-path { font-family: var(--mono, monospace); font-size: 11px; color: var(--dim); background: var(--surface2); padding: 2px 8px; border-radius: 4px; display: inline-block; margin-top: 2px; }
+.editor-actions { display: flex; gap: 8px; }
+.btn-ghost { background: transparent; border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; color: var(--muted); font-size: 12px; font-family: inherit; cursor: pointer; transition: color .15s, border-color .15s; }
+.btn-ghost:hover { color: var(--text); border-color: var(--blue); }
+
+.editor-main { flex: 1; padding: 20px; display: flex; flex-direction: column; gap: 10px; overflow: hidden; min-height: 0; }
+.agent-skills-stack { flex: 1; display: flex; min-height: 0; }
+.agent-skills-stack textarea {
+  flex: 1; width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  color: var(--text); font-size: 12px; padding: 14px; outline: none;
+  font-family: var(--mono, 'Cascadia Code','Consolas',monospace); line-height: 1.6; resize: none;
+}
+.agent-skills-stack textarea:focus { border-color: var(--blue); }
+.editor-footer { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--dim); flex-shrink: 0; }
+#agentCustomLabel.custom { color: var(--blue); }
+
+/* ── DRAWER: Configurações ── */
+.drawer-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 60; display: flex; justify-content: flex-end; }
+.drawer-overlay.hidden { display: none; }
+.drawer { width: 320px; height: 100%; background: var(--surface); border-left: 1px solid var(--border); display: flex; flex-direction: column; animation: drawerIn .2s ease; }
+@keyframes drawerIn { from { transform: translateX(100%); } to { transform: translateX(0); } }
+.drawer-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.drawer-title { font-size: 14px; font-weight: 700; color: var(--text); }
+.drawer-close { background: transparent; border: none; color: var(--dim); font-size: 16px; cursor: pointer; padding: 2px 8px; border-radius: 4px; }
+.drawer-close:hover { color: var(--text); background: var(--surface2); }
+.drawer-body { flex: 1; overflow-y: auto; padding: 16px 18px; }
+.drawer-section { margin-bottom: 22px; }
+.drawer-section-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin-bottom: 10px; }
+.drawer-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 10px 0; border-bottom: 1px solid var(--border2); }
+.drawer-row:last-child { border-bottom: none; }
+.drawer-row-info { flex: 1; }
+.drawer-row-name { font-size: 12px; color: var(--text); }
+.drawer-row-hint { font-size: 10px; color: var(--dim); margin-top: 2px; line-height: 1.4; }
