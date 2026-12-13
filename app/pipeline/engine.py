@@ -122,13 +122,28 @@ class RunContext:
             step.ended_at = time.time()
         self.emit_step(step)
 
+    def set_extra(self, step_id: str, extra: dict[str, Any]) -> None:
+        step = self.run.step(step_id)
+        if step is None:
+            return
+        step.extra.update(extra)
+        self.emit_step(step)
+
+    def clear_extra(self, step_id: str, *keys: str) -> None:
+        step = self.run.step(step_id)
+        if step is None:
+            return
+        for k in keys:
+            step.extra.pop(k, None)
+        self.emit_step(step)
+
     def add_tokens(self, n: int) -> None:
         self.run.tokens += max(0, int(n))
         self.emit_run()
 
     # ---- checkpoint (task-04) ----
     def open_checkpoint(self) -> asyncio.Future:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         self._checkpoint = loop.create_future()
         return self._checkpoint
 

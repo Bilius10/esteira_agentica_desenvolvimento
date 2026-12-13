@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 class StepStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
+    WAITING = "waiting"   # aguardando decisão do usuário (checkpoint)
     DONE = "done"
     ERROR = "error"
     SKIPPED = "skipped"

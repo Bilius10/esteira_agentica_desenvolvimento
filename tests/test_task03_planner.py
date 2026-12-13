@@ -13,7 +13,9 @@ def _ctx():
         description="Token RS256, expira 24h. Criar testes unitários.",
         repo_url="https://github.com/acme/api",
     )
-    return create_run(TaskInput(**req.model_dump()))
+    ti = TaskInput(**req.model_dump())
+    ti.settings.checkpoint_enabled = False
+    return create_run(ti)
 
 
 def test_slugify():
@@ -29,7 +31,8 @@ def test_plan_output_contract():
     plan = ctx.run.outputs["plan_output.json"]
     assert plan["branch_name"].startswith("feat/")
     assert len(plan["steps"]) >= 1
-    assert plan["approved_by"] == ""  # vazio até o checkpoint
+    # O Planner nunca aprova por conta própria (checkpoint desativado → "auto").
+    assert plan["approved_by"] != "user"
     assert plan["pr_description"]
     # ordens sequenciais começando em 1
     orders = [s["order"] for s in plan["steps"]]

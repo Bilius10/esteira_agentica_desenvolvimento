@@ -12,7 +12,9 @@ def _ctx():
         description="O token deve expirar em 24h e usar RS256. Criar testes unitários.",
         repo_url="https://github.com/acme/api",
     )
-    return create_run(TaskInput(**req.model_dump()))
+    ti = TaskInput(**req.model_dump())
+    ti.settings.checkpoint_enabled = False
+    return create_run(ti)
 
 
 def test_analyst_produces_output_and_steps_done():

@@ -16,7 +16,9 @@ def _task_input() -> TaskInput:
         base_branch="main",
         model="claude-sonnet-4-5",
     )
-    return TaskInput(**req.model_dump())
+    ti = TaskInput(**req.model_dump())
+    ti.settings.checkpoint_enabled = False  # auto-aprova: evita pausa no checkpoint
+    return ti
 
 
 def test_task_id_is_generated():

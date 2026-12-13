@@ -46,13 +46,21 @@ def _test_path_for(path: str) -> str:
     return f"{folder}__tests__/{name}.test.{ext}"
 
 
-def _simulate_plan(ctx: RunContext, analyst: dict) -> dict:
+def _simulate_plan(ctx: RunContext, analyst: dict, feedback: str = "") -> dict:
     ti = ctx.task_input
     files = [f for f in analyst.get("impacted_files", []) if "test" not in f.lower()] or ["src/main.ts"]
     scope = analyst.get("scope", ti.title)
 
     steps: list[dict] = []
     order = 1
+    if feedback:
+        steps.append({
+            "order": order,
+            "action": f"Ajustar o plano conforme feedback do checkpoint: {feedback}",
+            "file": files[0],
+            "why": "Feedback do usuário na revisão do plano",
+        })
+        order += 1
     for f in files:
         steps.append({
             "order": order,
@@ -87,13 +95,14 @@ def _simulate_plan(ctx: RunContext, analyst: dict) -> dict:
     }
 
 
-def _run_plan_real(ctx: RunContext, analyst: dict) -> tuple[dict, int]:
+def _run_plan_real(ctx: RunContext, analyst: dict, feedback: str = "") -> tuple[dict, int]:
     ti = ctx.task_input
     system = load_cognitive_base(AGENT)
+    fb = f"\n\nFeedback do usuário no checkpoint (replaneje atendendo-o): {feedback}" if feedback else ""
     user = (
         "analyst_output.json:\n```json\n"
         + json.dumps(analyst, indent=2, ensure_ascii=False)
-        + "\n```\nProduza o plan_output.json conforme sua base cognitiva."
+        + "\n```\nProduza o plan_output.json conforme sua base cognitiva." + fb
     )
     result = run_agent(ti.model, system, user)
     data = extract_json(result.text) or {}
@@ -113,21 +122,27 @@ async def planejar(ctx: RunContext) -> Optional[str]:
 
     analyst = ctx.run.outputs.get("analyst_output.json", {"impacted_files": [], "scope": ti.title})
 
+    feedback = getattr(ctx, "plan_feedback", "") or ""
+    if feedback:
+        ctx.log("s4", LogLevel.INFO, f"Replanejando com feedback do usuário: {feedback}")
+
     if settings.simulated:
-        data = _simulate_plan(ctx, analyst)
+        data = _simulate_plan(ctx, analyst, feedback)
         tokens = estimate_tokens(json.dumps(analyst), json.dumps(data))
     else:
         try:
-            data, tokens = _run_plan_real(ctx, analyst)
+            data, tokens = _run_plan_real(ctx, analyst, feedback)
             if not data.get("steps"):
-                data = _simulate_plan(ctx, analyst)
+                data = _simulate_plan(ctx, analyst, feedback)
         except Exception as exc:
             ctx.log("s4", LogLevel.WARN, f"Falha no LLM ({exc}) — usando plano heurístico")
-            data = _simulate_plan(ctx, analyst)
+            data = _simulate_plan(ctx, analyst, feedback)
             tokens = estimate_tokens(json.dumps(analyst))
 
     plan = PlanOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id})
     ctx.add_tokens(tokens)
+    if feedback:
+        ctx.plan_feedback = ""  # type: ignore[attr-defined]  (consumido)
 
     for s in plan.steps:
         ctx.log("s4", LogLevel.INFO,

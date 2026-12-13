@@ -9,8 +9,15 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
 
+from pydantic import BaseModel
+
 from app.config import WEB_DIR, ensure_dirs, settings
 from app.models import TaskInput, TaskInputRequest
+
+
+class CheckpointDecision(BaseModel):
+    decision: str            # approve | reject | stop
+    feedback: str = ""
 from app.pipeline import steps  # noqa: F401  (registra os handlers)
 from app.pipeline.engine import create_run, get_run, start_pipeline
 
@@ -55,6 +62,16 @@ async def stop_run_endpoint(task_id: str) -> JSONResponse:
         raise HTTPException(status_code=404, detail="run não encontrado")
     ctx.request_stop()
     return JSONResponse({"ok": True})
+
+
+@app.post("/api/runs/{task_id}/checkpoint")
+async def checkpoint_endpoint(task_id: str, body: CheckpointDecision) -> JSONResponse:
+    """Task-04: recebe a decisão do usuário (approve | reject | stop)."""
+    ctx = get_run(task_id)
+    if ctx is None:
+        raise HTTPException(status_code=404, detail="run não encontrado")
+    ok = ctx.resolve_checkpoint({"decision": body.decision, "feedback": body.feedback})
+    return JSONResponse({"ok": ok})
 
 
 @app.get("/api/runs/{task_id}/events")
