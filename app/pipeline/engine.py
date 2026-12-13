@@ -29,7 +29,7 @@ from app.models import (
 STEP_DEFS: list[dict[str, str]] = [
     {"id": "s1", "num": "①", "title": "Receber tarefa", "desc": "Feature de UI", "type": "ui"},
     {"id": "s2", "num": "②", "title": "Leitura e análise da tarefa", "desc": "Agent 1: Analyst", "type": "agent"},
-    {"id": "s3", "num": "③", "title": "Leitura da base cognitiva", "desc": "Agent 1: Analyst", "type": "agent"},
+    {"id": "s3", "num": "③", "title": "Leitura da skill do agente", "desc": "Agent 1: Analyst", "type": "agent"},
     {"id": "s4", "num": "④", "title": "Planejamento", "desc": "Agent 2: Planner", "type": "agent"},
     {"id": "s5", "num": "⑤", "title": "Checkpoint: aprovação do plano", "desc": "Feature de UI", "type": "ui"},
     {"id": "s6", "num": "⑥", "title": "Criar feature branch", "desc": "Processo — git checkout", "type": "process"},
