@@ -199,10 +199,12 @@ function validate(input) {
   if (!input.title) missing.push('título');
   if (!input.description) missing.push('descrição');
   if (!input.repo_url) missing.push('URL do repositório');
-  ['title', 'description', 'repoUrl'].forEach((id) => $(id).classList.remove('invalid'));
+  if (!input.api_key) missing.push('chave de acesso Claude');
+  ['title', 'description', 'repoUrl', 'apiKey'].forEach((id) => $(id).classList.remove('invalid'));
   if (!input.title) $('title').classList.add('invalid');
   if (!input.description) $('description').classList.add('invalid');
   if (!input.repo_url) $('repoUrl').classList.add('invalid');
+  if (!input.api_key) $('apiKey').classList.add('invalid');
   return missing;
 }
 
@@ -547,22 +549,15 @@ function setupTabs() {
 }
 
 function updateSimBadge() {
-  const hasKey = $('apiKey').value.trim().length > 0;
-  $('simBadge').style.display = hasKey ? 'none' : '';
-}
-
-async function checkSimMode() {
-  try {
-    const h = await (await fetch('/api/health')).json();
-    if (h.simulated) $('simBadge').style.display = '';
-  } catch (e) {}
+  // Modo simulado desativado na interface: a execução exige chave de acesso.
+  $('simBadge').style.display = 'none';
 }
 
 function init() {
   setupToggles();
   setupUpload();
   setupTabs();
-  checkSimMode();
+  updateSimBadge();
   loadAgentSkills();
   $('openAgents').addEventListener('click', openAgentsPage);
   $('closeAgents').addEventListener('click', closeAgentsPage);
