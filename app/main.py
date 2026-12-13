@@ -19,6 +19,7 @@ class CheckpointDecision(BaseModel):
     decision: str            # approve | reject | stop
     feedback: str = ""
 from app.pipeline import steps  # noqa: F401  (registra os handlers)
+from app.pipeline.agents.base import is_simulated
 from app.pipeline.engine import create_run, get_run, start_pipeline
 
 app = FastAPI(title="Esteira Agêntica Local", version="0.1.0")
@@ -31,7 +32,12 @@ async def _startup() -> None:
 
 @app.get("/api/health")
 async def health() -> dict:
-    return {"ok": True, "simulated": settings.simulated, "default_model": settings.default_model}
+    return {
+        "ok": True,
+        "simulated": is_simulated(),
+        "default_model": settings.default_model,
+        "default_effort": settings.default_effort,
+    }
 
 
 @app.get("/api/agents/skills")
@@ -47,8 +53,6 @@ async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
     """Task-01: recebe a tarefa, monta task_input.json e inicia a esteira."""
     task_input = TaskInput(**req.model_dump())
     ctx = create_run(task_input)
-    if req.api_key:
-        ctx._api_key_override = req.api_key  # usado pelo run_agent via ctx
     if req.agent_prompts:
         ctx._agent_prompts = req.agent_prompts  # skills customizadas por agente
     # Dispara a engine em background; a UI acompanha via SSE.

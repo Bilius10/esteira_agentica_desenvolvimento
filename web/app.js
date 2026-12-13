@@ -28,6 +28,7 @@ const state = {
   ci: null,
   diff: null,
   skillDefaults: {},      // {agente: system_prompt_default} vindo do backend
+  cpActive: false,        // modal de checkpoint aberto?
 };
 
 const $ = (id) => document.getElementById(id);
@@ -173,7 +174,6 @@ function collectAgentPrompts() {
 }
 
 function collectInput() {
-  const apiKey = $('apiKey').value.trim();
   const cognitiveBaseUrl = $('cognitiveBaseUrl').value.trim();
   const agentPrompts = collectAgentPrompts();
   return {
@@ -183,7 +183,7 @@ function collectInput() {
     repo_url: $('repoUrl').value.trim(),
     base_branch: $('baseBranch').value.trim() || 'main',
     model: $('model').value,
-    ...(apiKey ? { api_key: apiKey } : {}),
+    effort: $('effort').value,
     ...(cognitiveBaseUrl ? { cognitive_base_url: cognitiveBaseUrl } : {}),
     ...(Object.keys(agentPrompts).length ? { agent_prompts: agentPrompts } : {}),
     settings: {
@@ -199,17 +199,15 @@ function validate(input) {
   if (!input.title) missing.push('título');
   if (!input.description) missing.push('descrição');
   if (!input.repo_url) missing.push('URL do repositório');
-  if (!input.api_key) missing.push('chave de acesso Claude');
-  ['title', 'description', 'repoUrl', 'apiKey'].forEach((id) => $(id).classList.remove('invalid'));
+  ['title', 'description', 'repoUrl'].forEach((id) => $(id).classList.remove('invalid'));
   if (!input.title) $('title').classList.add('invalid');
   if (!input.description) $('description').classList.add('invalid');
   if (!input.repo_url) $('repoUrl').classList.add('invalid');
-  if (!input.api_key) $('apiKey').classList.add('invalid');
   return missing;
 }
 
 function setFormEnabled(enabled) {
-  ['repoUrl', 'baseBranch', 'model', 'title', 'description', 'apiKey', 'cognitiveBaseUrl'].forEach((id) => { $(id).disabled = !enabled; });
+  ['repoUrl', 'baseBranch', 'model', 'effort', 'title', 'description', 'cognitiveBaseUrl'].forEach((id) => { $(id).disabled = !enabled; });
   document.querySelectorAll('#agentSkills textarea').forEach((ta) => { ta.disabled = !enabled; });
   ['toggleCheckpoint', 'toggleLint', 'toggleRetry'].forEach((id) => $(id).classList.toggle('disabled', !enabled));
   $('uploadZone').style.pointerEvents = enabled ? 'auto' : 'none';
@@ -325,8 +323,15 @@ function applyStep(step) {
   const idx = state.steps.findIndex((s) => s.id === step.id);
   if (idx >= 0) state.steps[idx] = { ...state.steps[idx], ...step };
   else state.steps.push(step);
+  const merged = state.steps[state.steps.findIndex((s) => s.id === step.id)];
   if (step.status === 'running' || step.status === 'waiting' || step.status === 'error') {
     state.openSteps.add(step.id);
+  }
+  // Checkpoint: abre o modal quando o passo pausa aguardando aprovação; fecha quando sai desse estado.
+  if (merged.status === 'waiting' && merged.extra && merged.extra.checkpoint) {
+    if (!state.cpActive) openCheckpointModal(merged);
+  } else if (state.cpActive && (!merged.extra || !merged.extra.checkpoint)) {
+    closeCheckpointModal();
   }
   renderSteps();
   updateStats();
@@ -403,22 +408,12 @@ function renderBody(step) {
 }
 
 function renderCheckpoint(step) {
-  const plan = (step.extra.checkpoint && step.extra.checkpoint.steps) || [];
-  const items = plan.map((p) =>
-    `<div class="plan-item"><span class="plan-num">${p.order}.</span><span>${escapeHtml(p.action)} ` +
-    `<code style="color:var(--green)">${escapeHtml(p.file || '')}</code></span></div>`).join('');
+  // O plano aparece no modal (popup). Aqui fica só o log + um atalho para reabri-lo.
   return `
     ${renderLog(step.id)}
-    <div class="checkpoint-card">
-      <div class="cp-header">🔎 <span>⑤ APROVAÇÃO DO PLANO — aguardando sua decisão</span></div>
-      <div class="cp-body">${items}
-        <div style="margin-top:8px; font-size:11px; color:var(--dim)">branch: ${escapeHtml(step.extra.checkpoint.branch_name || '')}</div>
-      </div>
-      <textarea class="cp-feedback" id="cpFeedback" placeholder="(opcional) feedback para o Planner ao rejeitar..."></textarea>
-      <div class="cp-actions">
-        <button class="cp-btn approve" data-cp="approve">✓ Aprovar e executar</button>
-        <button class="cp-btn reject" data-cp="reject">✎ Rejeitar com feedback</button>
-      </div>
+    <div class="cp-inline">
+      <span>⏸ Plano aguardando sua aprovação</span>
+      <button type="button" data-cp-reopen="${step.id}">Abrir aprovação</button>
     </div>`;
 }
 
@@ -520,20 +515,66 @@ function formatTokens(n) {
   return String(n);
 }
 
-/* ───────────────────────── checkpoint actions ───────────────────────── */
-document.addEventListener('click', async (e) => {
-  const btn = e.target.closest('[data-cp]');
-  if (!btn || !state.taskId) return;
-  const decision = btn.getAttribute('data-cp');
-  const feedback = ($('cpFeedback') && $('cpFeedback').value.trim()) || '';
+/* ───────────────────────── checkpoint (modal de aprovação) ───────────────────────── */
+function openCheckpointModal(step) {
+  const cp = (step.extra && step.extra.checkpoint) || {};
+  const plan = cp.steps || [];
+  $('cpPlan').innerHTML = plan.map((p) =>
+    `<div class="plan-item"><span class="plan-num">${p.order}.</span>` +
+    `<span>${escapeHtml(p.action)} <code>${escapeHtml(p.file || '')}</code></span></div>`).join('')
+    || '<div style="color:var(--muted);font-size:12px">O Planner não detalhou passos.</div>';
+  $('cpBranch').innerHTML = cp.branch_name
+    ? `Branch planejada: <code>${escapeHtml(cp.branch_name)}</code>` : '';
+  setCheckpointAdjust(false);
+  $('cpFeedback').value = '';
+  $('checkpointModal').classList.remove('hidden');
+  state.cpActive = true;
+}
+
+function closeCheckpointModal() {
+  $('checkpointModal').classList.add('hidden');
+  state.cpActive = false;
+}
+
+// Alterna entre a visão "Aprovar/Ajustar" e a visão de escrever o ajuste.
+function setCheckpointAdjust(on) {
+  $('cpAdjustBox').classList.toggle('hidden', !on);
+  $('cpApprove').classList.toggle('hidden', on);
+  $('cpAdjust').classList.toggle('hidden', on);
+  $('cpSendAdjust').classList.toggle('hidden', !on);
+  $('cpCancelAdjust').classList.toggle('hidden', !on);
+  if (on) setTimeout(() => $('cpFeedback').focus(), 50);
+}
+
+async function sendCheckpoint(decision, feedback) {
+  if (!state.taskId) return;
+  closeCheckpointModal();
   try {
     await fetch('/api/runs/' + state.taskId + '/checkpoint', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ decision, feedback }),
+      body: JSON.stringify({ decision, feedback: feedback || '' }),
     });
   } catch (err) {}
-});
+}
+
+function setupCheckpointModal() {
+  $('cpApprove').addEventListener('click', () => sendCheckpoint('approve'));
+  $('cpAdjust').addEventListener('click', () => setCheckpointAdjust(true));
+  $('cpCancelAdjust').addEventListener('click', () => setCheckpointAdjust(false));
+  $('cpSendAdjust').addEventListener('click', () => {
+    const fb = $('cpFeedback').value.trim();
+    if (!fb) { $('cpFeedback').focus(); return; }
+    sendCheckpoint('reject', fb);
+  });
+  // Reabrir o modal a partir do aviso inline dentro do passo.
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-cp-reopen]');
+    if (!btn) return;
+    const step = state.steps.find((s) => s.id === btn.getAttribute('data-cp-reopen'));
+    if (step && step.extra && step.extra.checkpoint) openCheckpointModal(step);
+  });
+}
 
 /* ───────────────────────── misc ───────────────────────── */
 function escapeHtml(s) {
@@ -560,15 +601,26 @@ function setupTabs() {
   });
 }
 
-function updateSimBadge() {
-  // Modo simulado desativado na interface: a execução exige chave de acesso.
-  $('simBadge').style.display = 'none';
+// Consulta o backend para saber se os agentes rodam de verdade (CLI do Claude
+// presente) ou em modo simulado, e reflete isso na UI — sem esconder a verdade.
+async function updateSimBadge() {
+  let health;
+  try { health = await (await fetch('/api/health')).json(); } catch (e) { return; }
+  const hint = $('agentModeHint');
+  if (health.simulated) {
+    $('simBadge').style.display = '';
+    if (hint) { hint.textContent = '⚠ CLI do Claude ausente — agentes em modo simulado'; hint.classList.add('sim'); }
+  } else {
+    $('simBadge').style.display = 'none';
+    if (hint) { hint.textContent = '✓ CLI do Claude detectado — agentes reais'; hint.classList.remove('sim'); }
+  }
 }
 
 function init() {
   setupToggles();
   setupUpload();
   setupTabs();
+  setupCheckpointModal();
   updateSimBadge();
   loadAgentSkills();
   $('openAgents').addEventListener('click', openAgentsPage);
@@ -582,7 +634,6 @@ function init() {
     closeSettingsDrawer();
     closeAgentsPage();
   });
-  $('apiKey').addEventListener('input', updateSimBadge);
   $('cognitiveBaseUrl').addEventListener('input', () => {
     $('warnCognitive').style.display = $('cognitiveBaseUrl').value.trim() ? 'none' : '';
   });

@@ -11,6 +11,7 @@ from typing import Optional
 
 from app.config import settings
 from app.models import LintResult, LogLevel, StepStatus
+from app.pipeline.agents.base import is_simulated
 from app.pipeline.engine import CONTINUE, RunContext, register
 from app.processes import toolchain
 
@@ -49,7 +50,7 @@ async def lint_format(ctx: RunContext) -> Optional[str]:
                             files_formatted=files, warnings=warnings)
         ctx.log("s10", LogLevel.OK, f"{len(files)} arquivo(s) formatado(s), {len(warnings)} aviso(s)")
         ctx.set_status("s10", StepStatus.DONE)
-    elif settings.simulated or not settings.execute:
+    elif is_simulated() or not settings.execute:
         # Simulado: assume prettier/eslint ou black/ruff conforme extensão.
         name = "prettier + eslint"
         if any(f.endswith(".py") for f in files):
