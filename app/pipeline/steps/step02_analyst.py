@@ -90,7 +90,7 @@ def _run_analyst_real(ctx: RunContext) -> tuple[dict, int]:
         + cb_section
         + "\nProduza o analyst_output.json conforme sua base cognitiva."
     )
-    result = run_agent(ti.model, system, user, api_key=getattr(ctx, "_api_key_override", ""))
+    result = run_agent(ti.model, system, user, effort=ti.effort)
     data = extract_json(result.text) or {}
     data.setdefault("task_id", ti.task_id)
     data.setdefault("task_ref", ti.task_id)
@@ -106,8 +106,7 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
     if getattr(ctx, "_cognitive_base", ""):
         ctx.log("s2", LogLevel.INFO, "Base cognitiva disponível — contexto do projeto injetado no prompt")
 
-    _api_key = getattr(ctx, "_api_key_override", "")
-    if is_simulated(_api_key):
+    if is_simulated():
         data = _simulate_analyst(ctx)
         tokens = estimate_tokens(ti.title, ti.description, json.dumps(data))
     else:

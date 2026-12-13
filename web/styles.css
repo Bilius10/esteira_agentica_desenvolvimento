@@ -126,6 +126,8 @@ select.input-field { cursor: pointer; }
 .btn-run.stop { background: var(--red); }
 .form-error { font-size: 11px; color: var(--red); min-height: 14px; }
 .warn-cognitive { font-size: 11px; color: var(--yellow); background: rgba(210,153,34,.08); border: 1px solid rgba(210,153,34,.3); border-radius: 6px; padding: 6px 8px; margin-top: 4px; }
+.agent-mode { font-size: 10px; color: var(--green); margin-top: 2px; }
+.agent-mode.sim { color: var(--yellow); }
 
 /* ── MAIN ── */
 .main { display: flex; flex-direction: column; overflow: hidden; min-height: 0; }
@@ -208,6 +210,44 @@ select.input-field { cursor: pointer; }
 .cp-btn.approve { background: var(--green); color: #000; }
 .cp-btn.reject  { background: var(--surface2); color: var(--muted); border: 1px solid var(--border); }
 .cp-feedback { width: 100%; margin: 0 12px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; padding: 8px; font-family: inherit; resize: vertical; min-height: 60px; }
+
+/* Checkpoint — inline (dentro do passo), aviso para reabrir o modal */
+.cp-inline { margin: 10px 12px; padding: 10px 12px; background: #1a1500; border: 1px solid var(--orange); border-radius: 8px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--orange); font-weight: 600; }
+.cp-inline button { background: var(--orange); color: #000; border: none; border-radius: 6px; padding: 5px 12px; font-size: 11px; font-weight: 700; cursor: pointer; }
+
+/* Modal — checkpoint de aprovação do plano */
+.modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.6); z-index: 80; display: flex; align-items: center; justify-content: center; padding: 24px; animation: modalFade .18s ease; }
+.modal-overlay.hidden { display: none; }
+@keyframes modalFade { from { opacity: 0; } to { opacity: 1; } }
+.modal-box { width: 100%; max-width: 560px; max-height: 85vh; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--orange); border-radius: 12px; box-shadow: 0 16px 48px rgba(0,0,0,.5); animation: modalIn .2s ease; overflow: hidden; }
+@keyframes modalIn { from { transform: translateY(12px) scale(.98); opacity: 0; } to { transform: none; opacity: 1; } }
+.modal-header { display: flex; align-items: center; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--border); background: #1a1500; }
+.modal-icon { font-size: 22px; }
+.modal-title { font-size: 15px; font-weight: 700; color: var(--text); }
+.modal-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.modal-body { flex: 1; overflow-y: auto; padding: 16px 20px; }
+.modal-branch { font-size: 11px; color: var(--muted); margin-bottom: 12px; }
+.modal-branch code { color: var(--cyan); background: var(--bg); padding: 2px 6px; border-radius: 4px; }
+.modal-plan { display: flex; flex-direction: column; gap: 6px; }
+.modal-plan .plan-item { display: flex; gap: 8px; font-size: 13px; line-height: 1.5; color: var(--text); }
+.modal-plan .plan-num { color: var(--blue); font-weight: 700; flex-shrink: 0; }
+.modal-plan .plan-item code { color: var(--green); font-size: 12px; }
+.modal-adjust { margin-top: 16px; }
+.modal-adjust.hidden { display: none; }
+.modal-adjust label { display: block; font-size: 12px; font-weight: 600; color: var(--text); margin-bottom: 6px; }
+.modal-adjust textarea { width: 100%; box-sizing: border-box; min-height: 90px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; color: var(--text); font-size: 13px; padding: 10px; font-family: inherit; resize: vertical; }
+.modal-adjust textarea:focus { outline: none; border-color: var(--orange); }
+.modal-actions { display: flex; gap: 10px; padding: 14px 20px; border-top: 1px solid var(--border); background: var(--surface2); }
+.modal-btn { padding: 9px 18px; border-radius: 8px; font-size: 13px; font-weight: 700; border: none; cursor: pointer; }
+.modal-btn.hidden { display: none; }
+.modal-btn.approve { background: var(--green); color: #000; }
+.modal-btn.approve:hover { filter: brightness(1.1); }
+.modal-btn.adjust { background: var(--surface); color: var(--orange); border: 1px solid var(--orange); }
+.modal-btn.adjust:hover { background: #1a1500; }
+.modal-btn.send { background: var(--orange); color: #000; }
+.modal-btn.send:hover { filter: brightness(1.1); }
+.modal-btn.cancel { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+.modal-btn.cancel:hover { color: var(--text); background: var(--surface); }
 
 /* Retry / escalation banners */
 .banner { margin: 10px 12px; border-radius: 8px; padding: 10px 12px; font-size: 12px; }
