@@ -162,6 +162,33 @@ class LintResult(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class PrResult(BaseModel):
+    """``pr_result.json`` — saída da task-10 (→ CI monitor)."""
+
+    task_id: str
+    pr_url: str
+    pr_number: int
+    branch_name: str
+    commit_sha: str
+
+
+class CiJob(BaseModel):
+    name: str
+    status: str = "wait"       # wait | in_progress | success | failure | skipped
+    duration_s: int = 0
+    log_url: str = ""
+
+
+class CiResult(BaseModel):
+    """``ci_result.json`` — estado final (task-11)."""
+
+    task_id: str
+    pr_number: int
+    status: str = "pending"    # success | failure | pending
+    jobs: list[CiJob] = Field(default_factory=list)
+    run_url: str = ""
+
+
 # ──────────────────────── estado de execução ────────────────────────
 class LogLine(BaseModel):
     ts: str
