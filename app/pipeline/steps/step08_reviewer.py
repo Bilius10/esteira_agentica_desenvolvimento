@@ -16,7 +16,7 @@ from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
     extract_json,
-    load_cognitive_base,
+    resolve_system_prompt,
     run_agent,
 )
 from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
@@ -40,14 +40,21 @@ def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict) -> t
 
     # Modo real: consulta o Reviewer, mas falha de teste sempre vira gap.
     try:
-        system = load_cognitive_base(AGENT)
+        system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
+        cognitive_base = getattr(ctx, "_cognitive_base", "")
+        cb_section = (
+            "\n\n## Contexto do projeto (base cognitiva)\n\n" + cognitive_base
+            if cognitive_base else ""
+        )
         user = (
             "analyst_output.json:\n```json\n" + json.dumps(analyst, ensure_ascii=False)
             + "\n```\ncoder_output.json:\n```json\n" + json.dumps(coder, ensure_ascii=False)
             + "\n```\ntest_result.json:\n```json\n" + json.dumps(test_result, ensure_ascii=False)
-            + "\n```\nAvalie a completude conforme sua base cognitiva."
+            + "\n```" + cb_section
+            + "\nAvalie a completude conforme sua base cognitiva."
         )
-        result = run_agent(ctx.task_input.model, system, user)
+        result = run_agent(ctx.task_input.model, system, user,
+                           api_key=getattr(ctx, "_api_key_override", ""))
         ctx.add_tokens(result.total_tokens)
         data = extract_json(result.text) or {}
         complete = bool(data.get("complete")) and tests_pass
