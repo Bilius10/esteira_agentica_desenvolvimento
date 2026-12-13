@@ -1,10 +1,11 @@
-"""Task-02 · Etapas ② Leitura e análise + ③ Base cognitiva (Agent 1: Analyst).
+"""Task-02 · Etapas ② Leitura e análise + ③ Skill do agente (Agent 1: Analyst).
 
-Sessão isolada: o Analyst recebe apenas o ``task_input.json`` e sua base
-cognitiva (``agents/analyst/CLAUDE.md``) e produz o ``analyst_output.json``.
+Sessão isolada: o Analyst recebe apenas o ``task_input.json`` e sua skill
+(``agents/analyst/CLAUDE.md``) e produz o ``analyst_output.json``.
 
-s2 executa a análise (real via LLM ou simulada). s3 registra a leitura da base
-cognitiva e persiste o artefato de handoff.
+s2 executa a análise (real via LLM ou simulada). s3 registra a leitura da skill
+do agente (CLAUDE.md) e persiste o artefato de handoff. A base cognitiva externa
+(opcional) é tratada na etapa s1 e só é reportada quando informada.
 """
 from __future__ import annotations
 
@@ -136,22 +137,22 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
 
 
 @register("s3")
-async def ler_base_cognitiva(ctx: RunContext) -> Optional[str]:
+async def ler_skill_agente(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s3", StepStatus.RUNNING)
     custom = bool((getattr(ctx, "_agent_prompts", None) or {}).get(AGENT, "").strip())
     if custom:
         ctx.log("s3", LogLevel.INFO, "Skill customizada pelo usuário em uso (ignora o CLAUDE.md default)")
     else:
-        ctx.log("s3", LogLevel.INFO, f'Lendo <span class="file">{cognitive_base_path(AGENT)}</span>')
+        ctx.log("s3", LogLevel.INFO, f'Lendo skill do agente: <span class="file">{cognitive_base_path(AGENT)}</span>')
 
     base = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
     headings = [h.strip("# ").strip() for h in base.splitlines() if h.startswith("## ")]
     if headings:
-        ctx.log("s3", LogLevel.INFO, f"Padrão encontrado: {headings[0]}")
+        ctx.log("s3", LogLevel.INFO, f"Seção da skill: {headings[0]}")
         if len(headings) > 1:
             ctx.log("s3", LogLevel.INFO, f"Convenção detectada: {headings[1]}")
     rules = base.count("- ") + base.count("1.")
-    ctx.log("s3", LogLevel.OK, f"Base cognitiva carregada — {max(1, rules)} regras relevantes")
+    ctx.log("s3", LogLevel.OK, f"Skill do agente carregada — {max(1, rules)} diretrizes (CLAUDE.md)")
 
     out = getattr(ctx, "analyst", None)
     if out is not None:
