@@ -183,6 +183,18 @@ class RunContext:
         step.extra.update(extra)
         self.emit_step(step)
 
+    def reset_step(self, step_id: str) -> None:
+        """Volta uma etapa ao estado inicial (usado no retry)."""
+        step = self.run.step(step_id)
+        if step is None:
+            return
+        step.logs = []
+        step.extra = {}
+        step.status = StepStatus.PENDING
+        step.started_at = None
+        step.ended_at = None
+        self.emit_step(step)
+
     def clear_extra(self, step_id: str, *keys: str) -> None:
         step = self.run.step(step_id)
         if step is None:

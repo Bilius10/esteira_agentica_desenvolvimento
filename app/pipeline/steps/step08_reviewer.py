@@ -1,0 +1,123 @@
+"""Task-08 · Etapa ⑨ Analisar completude (Agent 4: Reviewer).
+
+Sessão isolada: recebe analyst_output + coder_output + test_result. Decide:
+* **Completo** → ``review_output.json`` e segue.
+* **Com gaps** (e tentativas < máx) → ``delta_task.json`` e relança o Coder (GOTO s7).
+* **3ª falha** → escala para o usuário (painel de erro, pipeline para).
+"""
+from __future__ import annotations
+
+import json
+from typing import Optional
+
+from app.config import settings
+from app.models import DeltaTask, LogLevel, ReviewOutput, StepStatus
+from app.pipeline.agents.base import (
+    cognitive_base_path,
+    estimate_tokens,
+    extract_json,
+    load_cognitive_base,
+    run_agent,
+)
+from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
+
+AGENT = "reviewer"
+
+
+def _requirements(analyst: dict, ti_desc: str) -> list[str]:
+    reqs = [c for c in analyst.get("constraints", []) if c and "nenhuma" not in c.lower()]
+    if not reqs:
+        reqs = [s.strip() for s in ti_desc.split(".") if s.strip()][:4]
+    return reqs or ["Implementação conforme a descrição"]
+
+
+def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict) -> tuple[bool, list[str]]:
+    tests_pass = test_result.get("status") == "pass"
+    if settings.simulated:
+        if tests_pass:
+            return True, []
+        return False, [f"Testes falharam ({test_result.get('tests_failed', 1)}) — corrigir a implementação"]
+
+    # Modo real: consulta o Reviewer, mas falha de teste sempre vira gap.
+    try:
+        system = load_cognitive_base(AGENT)
+        user = (
+            "analyst_output.json:\n```json\n" + json.dumps(analyst, ensure_ascii=False)
+            + "\n```\ncoder_output.json:\n```json\n" + json.dumps(coder, ensure_ascii=False)
+            + "\n```\ntest_result.json:\n```json\n" + json.dumps(test_result, ensure_ascii=False)
+            + "\n```\nAvalie a completude conforme sua base cognitiva."
+        )
+        result = run_agent(ctx.task_input.model, system, user)
+        ctx.add_tokens(result.total_tokens)
+        data = extract_json(result.text) or {}
+        complete = bool(data.get("complete")) and tests_pass
+        gaps = [] if complete else (data.get("gaps") or (["Testes não passaram"] if not tests_pass else ["Gaps identificados"]))
+        return complete, gaps
+    except Exception as exc:
+        ctx.log("s9", LogLevel.WARN, f"Falha no LLM ({exc}) — avaliando por heurística")
+        return tests_pass, ([] if tests_pass else ["Testes falharam"])
+
+
+@register("s9")
+async def revisar(ctx: RunContext) -> Optional[str]:
+    ctx.reset_step("s9")  # avaliação fresca a cada rodada
+    attempt = getattr(ctx, "attempt", 1)
+    retry_max = ctx.task_input.settings.retry_max
+    ctx.set_status("s9", StepStatus.RUNNING)
+    ctx.log("s9", LogLevel.INFO, "Comparando requisitos da tarefa vs. entregue...")
+
+    analyst = ctx.run.outputs.get("analyst_output.json", {})
+    coder = ctx.run.outputs.get("coder_output.json", {})
+    test_result = ctx.run.outputs.get("test_result.json", {"status": "pass"})
+    reqs = _requirements(analyst, ctx.task_input.description)
+
+    complete, gaps = _decide(ctx, analyst, coder, test_result)
+    if settings.simulated:
+        ctx.add_tokens(estimate_tokens(json.dumps(analyst), json.dumps(coder)))
+
+    if complete:
+        for r in reqs:
+            ctx.log("s9", LogLevel.INFO, f"✓ {r}")
+        ctx.log("s9", LogLevel.OK, "Completude: 100% — todos os requisitos entregues")
+        verified = coder.get("files_changed", []) + coder.get("tests_written", [])
+        review = ReviewOutput(
+            task_id=ctx.run.task_id, complete=True, attempt=attempt, gaps=[],
+            pr_description=coder.get("pr_description", ""), verified_files=verified,
+            cognitive_base=cognitive_base_path(AGENT), task_ref=ctx.run.task_id,
+        )
+        ctx.save_output("review_output.json", json.loads(review.model_dump_json()))
+        ctx.set_status("s9", StepStatus.DONE)
+        return CONTINUE
+
+    # Há gaps.
+    for g in gaps:
+        ctx.log("s9", LogLevel.WARN, f"Gap detectado: {g}")
+
+    if attempt >= retry_max:
+        # 3ª falha → escalada.
+        ctx.log("s9", LogLevel.ERR, "Máximo de tentativas atingido — escalando para o usuário")
+        ctx.set_extra("s9", {"escalation": {"gaps": gaps}})
+        ctx.set_status("s9", StepStatus.ERROR)
+        return STOP
+
+    # Retry: gera delta_task.json e relança o Coder (sessão nova).
+    new_attempt = attempt + 1
+    delta = DeltaTask(
+        task_id=ctx.run.task_id, attempt=new_attempt, gaps=gaps,
+        files_to_revisit=coder.get("files_changed", []),
+        original_plan_ref="plan_output.json", task_ref=ctx.run.task_id,
+    )
+    ctx.save_output("delta_task.json", json.loads(delta.model_dump_json()))
+    ctx.log("s9", LogLevel.INFO, "Relançando Agent 3 com delta_task.json (sessão nova)")
+    ctx.set_extra("s9", {
+        "retry_badge": attempt,
+        "retry_banner": {"attempt": attempt, "max": retry_max, "gaps": gaps},
+    })
+    ctx.set_status("s9", StepStatus.ERROR)
+
+    # Prepara o retry e volta ao Coder.
+    ctx.attempt = new_attempt  # type: ignore[attr-defined]
+    ctx.delta = json.loads(delta.model_dump_json())  # type: ignore[attr-defined]
+    ctx.reset_step("s7")
+    ctx.reset_step("s8")
+    return GOTO_PREFIX + "s7"
