@@ -141,6 +141,15 @@ class RunContext:
         self.run.tokens += max(0, int(n))
         self.emit_run()
 
+    # ---- artefatos para abas da UI ----
+    def emit_diff(self, diff_text: str) -> None:
+        self.run.outputs["_diff"] = diff_text
+        self.bus.publish({"type": "diff", "diff": diff_text})
+
+    def emit_ci(self, ci: dict[str, Any]) -> None:
+        self.run.outputs["_ci"] = ci
+        self.bus.publish({"type": "ci", "ci": ci})
+
     # ---- checkpoint (task-04) ----
     def open_checkpoint(self) -> asyncio.Future:
         loop = asyncio.get_running_loop()

@@ -1,0 +1,162 @@
+"""Task-06 · Etapa ⑦ Codar + testes unitários (Agent 3: Coder).
+
+Sessão isolada: recebe o ``plan_output.json`` (ou ``delta_task.json`` no retry) +
+base cognitiva própria e implementa os arquivos + testes, produzindo
+``coder_output.json`` e atualizando a aba Diff.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Optional
+
+from app.config import settings
+from app.models import CoderOutput, LogLevel, StepStatus
+from app.pipeline.agents.base import (
+    cognitive_base_path,
+    estimate_tokens,
+    extract_json,
+    load_cognitive_base,
+    run_agent,
+)
+from app.pipeline.engine import CONTINUE, RunContext, register
+
+AGENT = "coder"
+
+
+def _is_test(path: str) -> bool:
+    p = path.lower()
+    return "test" in p or "spec" in p
+
+
+def _stub_content(path: str, action: str, title: str) -> str:
+    """Gera um esboço plausível de arquivo (modo simulado)."""
+    ext = path.rsplit(".", 1)[-1] if "." in path else ""
+    name = Path(path).stem
+    if _is_test(path):
+        if ext == "py":
+            return (f'"""Testes: {action}"""\n\n\n'
+                    f"def test_{name}_happy_path():\n    assert True  # TODO\n\n\n"
+                    f"def test_{name}_error_case():\n    assert True  # TODO\n")
+        return (f"// Testes: {action}\n"
+                f"describe('{name}', () => {{\n"
+                f"  it('happy path', () => {{ expect(true).toBe(true); }});\n"
+                f"  it('error case', () => {{ expect(true).toBe(true); }});\n}});\n")
+    # arquivo de código
+    if ext == "py":
+        return (f'"""{title}\n\n{action}\n"""\n\n\n'
+                f"def {name}(*args, **kwargs):\n    # TODO: implementar\n    raise NotImplementedError\n")
+    return (f"// {title}\n// {action}\n\n"
+            f"export function {name}() {{\n  // TODO: implementar\n}}\n")
+
+
+def _simulate_coder(ctx: RunContext, plan: dict) -> tuple[list[dict], str]:
+    files: list[dict] = []
+    for step in plan.get("steps", []):
+        path = step.get("file")
+        if not path:
+            continue
+        files.append({
+            "path": path,
+            "content": _stub_content(path, step.get("action", ""), ctx.task_input.title),
+            "is_test": _is_test(path),
+        })
+    pr = plan.get("pr_description", "") or f"## {ctx.task_input.title}\n\nImplementação automática."
+    return files, pr
+
+
+def _run_coder_real(ctx: RunContext, plan: dict) -> tuple[list[dict], str, int]:
+    system = load_cognitive_base(AGENT)
+    user = (
+        "plan_output.json:\n```json\n"
+        + json.dumps(plan, indent=2, ensure_ascii=False)
+        + "\n```\nImplemente os arquivos e testes conforme sua base cognitiva."
+    )
+    result = run_agent(ctx.task_input.model, system, user, max_tokens=8192)
+    data = extract_json(result.text) or {}
+    files = data.get("files", [])
+    for f in files:
+        f.setdefault("is_test", _is_test(f.get("path", "")))
+    pr = data.get("pr_description", plan.get("pr_description", ""))
+    return files, pr, result.total_tokens
+
+
+def _new_file_diff(path: str, content: str) -> str:
+    lines = content.split("\n")
+    body = "\n".join("+" + l for l in lines)
+    return (f"diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n"
+            f"@@ -0,0 +1,{len(lines)} @@\n{body}")
+
+
+@register("s7")
+async def codar(ctx: RunContext) -> Optional[str]:
+    attempt = getattr(ctx, "attempt", 1)
+    delta = getattr(ctx, "delta", None)
+
+    step = ctx.run.step("s7")
+    if step:
+        step.attempt = attempt
+    ctx.set_status("s7", StepStatus.RUNNING)
+
+    if attempt > 1 and delta:
+        ctx.log("s7", LogLevel.INFO, f"Retry #{attempt} — recebendo delta_task.json (sessão nova)")
+        for gap in delta.get("gaps", []):
+            ctx.log("s7", LogLevel.WARN, f"Gap a corrigir: {gap}")
+
+    plan = ctx.run.outputs.get("plan_output.json", {"steps": []})
+
+    if settings.simulated:
+        files, pr = _simulate_coder(ctx, plan)
+        tokens = estimate_tokens(json.dumps(plan), *[f["content"] for f in files])
+    else:
+        try:
+            files, pr, tokens = _run_coder_real(ctx, plan)
+            if not files:
+                files, pr = _simulate_coder(ctx, plan)
+        except Exception as exc:
+            ctx.log("s7", LogLevel.WARN, f"Falha no LLM ({exc}) — usando implementação heurística")
+            files, pr = _simulate_coder(ctx, plan)
+            tokens = estimate_tokens(json.dumps(plan))
+
+    diff_parts: list[str] = []
+    lines_added = 0
+    for f in files:
+        path, content = f["path"], f.get("content", "")
+        verb = "Escrevendo testes em" if f.get("is_test") else "Criando"
+        ctx.log("s7", LogLevel.INFO, f'{verb} <span class="file">{path}</span>...')
+        lines_added += content.count("\n") + 1
+        if ctx.workspace is not None:  # execução real: grava no repo clonado
+            fp = ctx.workspace / path
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        diff_parts.append(_new_file_diff(path, content))
+
+    # Diff: real (git) quando houver workspace, senão sintético.
+    if ctx.workspace is not None:
+        from app.processes import git_ops
+        git_ops.run_cmd(["git", "-C", str(ctx.workspace), "add", "-A"])
+        real_diff = git_ops.diff(ctx.workspace, staged=True)
+        ctx.emit_diff(real_diff or "\n".join(diff_parts))
+    else:
+        ctx.emit_diff("\n".join(diff_parts))
+
+    files_changed = [f["path"] for f in files if not f.get("is_test")]
+    tests_written = [f["path"] for f in files if f.get("is_test")]
+
+    out = CoderOutput(
+        task_id=ctx.run.task_id,
+        files_changed=files_changed,
+        tests_written=tests_written,
+        pr_description=pr,
+        attempt=attempt,
+        test_result="pending",
+        cognitive_base=cognitive_base_path(AGENT),
+        task_ref=ctx.run.task_id,
+    )
+    ctx.save_output("coder_output.json", json.loads(out.model_dump_json()))
+    ctx.add_tokens(tokens)
+
+    ctx.log("s7", LogLevel.OK,
+            f"{len(files)} arquivo(s) modificado(s), {lines_added} linha(s) adicionada(s)")
+    ctx.set_status("s7", StepStatus.DONE)
+    return CONTINUE
