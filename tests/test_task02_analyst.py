@@ -39,9 +39,10 @@ def test_analyst_detects_jwt_dependency():
     assert ctx.run.tokens > 0
 
 
-def test_pipeline_stops_after_analyst_frontier():
+def test_pipeline_runs_to_completion():
     ctx = _ctx()
     asyncio.run(PipelineEngine().run(ctx))
-    # s4 ainda não implementado nesta branch
-    assert ctx.run.step("s4").status == StepStatus.PENDING
     assert ctx.run.status == RunStatus.DONE
+    # Analyst sempre precede o Planner (s2/s3 antes de s4).
+    assert ctx.run.step("s2").status == StepStatus.DONE
+    assert ctx.run.step("s3").status == StepStatus.DONE

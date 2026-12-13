@@ -1,0 +1,141 @@
+"""Task-03 · Etapa ④ Planejamento (Agent 2: Planner).
+
+Sessão isolada: recebe apenas o ``analyst_output.json`` + base cognitiva própria
+e produz o ``plan_output.json`` (passos, branch_name, pr_description).
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Optional
+
+from app.config import settings
+from app.models import LogLevel, PlanOutput, PlanStep, StepStatus
+from app.pipeline.agents.base import (
+    cognitive_base_path,
+    estimate_tokens,
+    extract_json,
+    load_cognitive_base,
+    run_agent,
+)
+from app.pipeline.engine import CONTINUE, RunContext, register
+
+AGENT = "planner"
+
+
+def slugify(text: str, maxlen: int = 40) -> str:
+    text = text.lower()
+    text = re.sub(r"[àáâãä]", "a", text)
+    text = re.sub(r"[éêè]", "e", text)
+    text = re.sub(r"[íî]", "i", text)
+    text = re.sub(r"[óôõò]", "o", text)
+    text = re.sub(r"[úû]", "u", text)
+    text = re.sub(r"[ç]", "c", text)
+    text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+    return text[:maxlen].strip("-") or "mudanca"
+
+
+def _test_path_for(path: str) -> str:
+    """Deriva um caminho de teste plausível a partir de um arquivo de código."""
+    m = re.match(r"(.*/)?([^/]+)\.([a-z]+)$", path)
+    if not m:
+        return path + ".test"
+    folder, name, ext = m.group(1) or "", m.group(2), m.group(3)
+    if ext in ("py",):
+        return f"{folder}test_{name}.py"
+    return f"{folder}__tests__/{name}.test.{ext}"
+
+
+def _simulate_plan(ctx: RunContext, analyst: dict) -> dict:
+    ti = ctx.task_input
+    files = [f for f in analyst.get("impacted_files", []) if "test" not in f.lower()] or ["src/main.ts"]
+    scope = analyst.get("scope", ti.title)
+
+    steps: list[dict] = []
+    order = 1
+    for f in files:
+        steps.append({
+            "order": order,
+            "action": f"Implementar as mudanças em {f}",
+            "file": f,
+            "why": scope,
+        })
+        order += 1
+    # passo de teste para o arquivo principal
+    tp = _test_path_for(files[0])
+    steps.append({
+        "order": order,
+        "action": "Escrever testes unitários cobrindo os critérios de aceite",
+        "file": tp,
+        "why": "Garantir os critérios de aceite da tarefa",
+    })
+
+    branch_name = f"feat/{slugify(ti.title)}"
+    checklist = "\n".join(f"- [ ] {s['action']} (`{s['file']}`)" for s in steps)
+    pr_description = (
+        f"## {ti.title}\n\n{scope}\n\n### Mudanças\n{checklist}\n\n"
+        f"_Gerado pela esteira agêntica · task {ti.task_id}_"
+    )
+    return {
+        "task_id": ti.task_id,
+        "branch_name": branch_name,
+        "steps": steps,
+        "pr_description": pr_description,
+        "approved_by": "",
+        "cognitive_base": cognitive_base_path(AGENT),
+        "task_ref": ti.task_id,
+    }
+
+
+def _run_plan_real(ctx: RunContext, analyst: dict) -> tuple[dict, int]:
+    ti = ctx.task_input
+    system = load_cognitive_base(AGENT)
+    user = (
+        "analyst_output.json:\n```json\n"
+        + json.dumps(analyst, indent=2, ensure_ascii=False)
+        + "\n```\nProduza o plan_output.json conforme sua base cognitiva."
+    )
+    result = run_agent(ti.model, system, user)
+    data = extract_json(result.text) or {}
+    data.setdefault("task_id", ti.task_id)
+    data.setdefault("task_ref", ti.task_id)
+    data["cognitive_base"] = cognitive_base_path(AGENT)
+    if not data.get("branch_name"):
+        data["branch_name"] = f"feat/{slugify(ti.title)}"
+    return data, result.total_tokens
+
+
+@register("s4")
+async def planejar(ctx: RunContext) -> Optional[str]:
+    ti = ctx.task_input
+    ctx.set_status("s4", StepStatus.RUNNING)
+    ctx.log("s4", LogLevel.INFO, "Gerando plano de implementação...")
+
+    analyst = ctx.run.outputs.get("analyst_output.json", {"impacted_files": [], "scope": ti.title})
+
+    if settings.simulated:
+        data = _simulate_plan(ctx, analyst)
+        tokens = estimate_tokens(json.dumps(analyst), json.dumps(data))
+    else:
+        try:
+            data, tokens = _run_plan_real(ctx, analyst)
+            if not data.get("steps"):
+                data = _simulate_plan(ctx, analyst)
+        except Exception as exc:
+            ctx.log("s4", LogLevel.WARN, f"Falha no LLM ({exc}) — usando plano heurístico")
+            data = _simulate_plan(ctx, analyst)
+            tokens = estimate_tokens(json.dumps(analyst))
+
+    plan = PlanOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id})
+    ctx.add_tokens(tokens)
+
+    for s in plan.steps:
+        ctx.log("s4", LogLevel.INFO,
+                f'{s.order}. {s.action} → <span class="file">{s.file}</span>')
+    ctx.log("s4", LogLevel.INFO, f"Branch planejada: <span class=\"hi\">{plan.branch_name}</span>")
+    ctx.log("s4", LogLevel.OK,
+            f"Plano finalizado — {len(plan.steps)} passos — aguardando aprovação")
+
+    ctx.save_output("plan_output.json", json.loads(plan.model_dump_json()))
+    ctx.set_status("s4", StepStatus.DONE)
+    return CONTINUE

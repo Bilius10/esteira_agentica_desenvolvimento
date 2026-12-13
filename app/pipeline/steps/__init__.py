@@ -5,3 +5,4 @@ engine. À medida que novas tasks são construídas, novos imports são adiciona
 """
 from app.pipeline.steps import step01_input  # noqa: F401
 from app.pipeline.steps import step02_analyst  # noqa: F401
+from app.pipeline.steps import step03_planner  # noqa: F401

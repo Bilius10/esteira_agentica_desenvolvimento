@@ -79,6 +79,25 @@ class AnalystOutput(BaseModel):
     task_ref: str = ""
 
 
+class PlanStep(BaseModel):
+    order: int
+    action: str
+    file: str = ""
+    why: str = ""
+
+
+class PlanOutput(BaseModel):
+    """``plan_output.json`` — saída da task-03 (Agent 2 → checkpoint/Coder)."""
+
+    task_id: str
+    branch_name: str
+    steps: list[PlanStep] = Field(default_factory=list)
+    pr_description: str = ""
+    approved_by: str = ""
+    cognitive_base: str = "agents/planner/CLAUDE.md"
+    task_ref: str = ""
+
+
 # ──────────────────────── estado de execução ────────────────────────
 class LogLine(BaseModel):
     ts: str
