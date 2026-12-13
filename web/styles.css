@@ -126,6 +126,8 @@ select.input-field { cursor: pointer; }
 .btn-run.stop { background: var(--red); }
 .form-error { font-size: 11px; color: var(--red); min-height: 14px; }
 .warn-cognitive { font-size: 11px; color: var(--yellow); background: rgba(210,153,34,.08); border: 1px solid rgba(210,153,34,.3); border-radius: 6px; padding: 6px 8px; margin-top: 4px; }
+.agent-mode { font-size: 10px; color: var(--green); margin-top: 2px; }
+.agent-mode.sim { color: var(--yellow); }
 
 /* ── MAIN ── */
 .main { display: flex; flex-direction: column; overflow: hidden; min-height: 0; }

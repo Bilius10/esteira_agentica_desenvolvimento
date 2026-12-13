@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Esteira Agêntica Local</title>
-<link rel="stylesheet" href="/styles.css?v=2">
+<link rel="stylesheet" href="/styles.css?v=3">
 </head>
 <body>
 
@@ -56,7 +56,7 @@
       </details>
 
       <details class="accordion">
-        <summary>Modelo &amp; Acesso</summary>
+        <summary>Modelo &amp; Esforço</summary>
         <div class="field-group">
           <div>
             <label>Modelo</label>
@@ -67,9 +67,16 @@
             </select>
           </div>
           <div>
-            <label>Chave de acesso Claude (CLI)</label>
-            <input class="input-field" id="apiKey" type="password" placeholder="sk-ant-…  (obrigatório)">
+            <label>Esforço (raciocínio)</label>
+            <select class="input-field" id="effort">
+              <option value="low">low</option>
+              <option value="medium" selected>medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+            </select>
           </div>
+          <div class="agent-mode" id="agentModeHint">Verificando CLI do Claude…</div>
         </div>
       </details>
 
@@ -204,6 +211,6 @@
   </div>
 </div>
 
-<script src="/app.js?v=3"></script>
+<script src="/app.js?v=5"></script>
 </body>
 </html>
