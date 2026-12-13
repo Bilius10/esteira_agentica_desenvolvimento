@@ -63,28 +63,103 @@ function setupUpload() {
 }
 
 /* ───────────────────────── skills dos agentes ───────────────────────── */
+const AGENT_AV = { analyst: 'av-a', planner: 'av-p', coder: 'av-c', reviewer: 'av-r' };
+const agentInitial = (name) => (name[0] || '?').toUpperCase();
+const agentAvClass = (name) => AGENT_AV[name.toLowerCase()] || 'av-a';
+
 async function loadAgentSkills() {
   let skills;
   try {
     skills = await (await fetch('/api/agents/skills')).json();
   } catch (e) { return; }
   state.skillDefaults = skills || {};
+  const nav = $('agentNav');
   const box = $('agentSkills');
+  nav.innerHTML = '';
   box.innerHTML = '';
-  Object.keys(skills).forEach((agent) => {
+  const agents = Object.keys(skills);
+  agents.forEach((agent, i) => {
     const item = document.createElement('div');
-    item.className = 'skill-item';
+    item.className = 'agent-nav-item' + (i === 0 ? ' active' : '');
+    item.dataset.navAgent = agent;
     item.innerHTML =
-      `<label>${agent} <span class="badge-custom">● customizada</span></label>` +
-      `<textarea class="skill-textarea" data-agent="${agent}" spellcheck="false"></textarea>`;
-    const ta = item.querySelector('textarea');
+      `<div class="agent-status" data-dot="${agent}"></div>` +
+      `<div><div class="agent-name">${agent}</div>` +
+      `<div class="agent-label" data-label="${agent}">padrão</div></div>`;
+    item.addEventListener('click', () => selectAgent(agent));
+    nav.appendChild(item);
+
+    const ta = document.createElement('textarea');
+    ta.dataset.agent = agent;
+    ta.spellcheck = false;
     ta.value = skills[agent];
+    ta.style.display = i === 0 ? '' : 'none';
     ta.addEventListener('input', () => {
-      item.classList.toggle('changed', ta.value !== state.skillDefaults[agent]);
+      updateAgentState(agent, ta.value !== state.skillDefaults[agent]);
+      if (agent === state.activeAgent) updateAgentFooter(agent, ta);
     });
-    box.appendChild(item);
+    box.appendChild(ta);
   });
+  if (agents.length) selectAgent(agents[0]);
+  updateAgentsCount();
 }
+
+function selectAgent(agent) {
+  state.activeAgent = agent;
+  document.querySelectorAll('.agent-nav-item').forEach((n) =>
+    n.classList.toggle('active', n.dataset.navAgent === agent));
+  document.querySelectorAll('#agentSkills textarea').forEach((ta) => {
+    ta.style.display = ta.dataset.agent === agent ? '' : 'none';
+  });
+  const av = $('agentAvatar');
+  av.className = 'agent-avatar ' + agentAvClass(agent);
+  av.textContent = agentInitial(agent);
+  $('agentEditorTitle').textContent = agent;
+  $('agentPath').textContent = `agents/${agent}/CLAUDE.md`;
+  const ta = document.querySelector(`#agentSkills textarea[data-agent="${agent}"]`);
+  if (ta) updateAgentFooter(agent, ta);
+}
+
+function updateAgentFooter(agent, ta) {
+  const changed = ta.value !== state.skillDefaults[agent];
+  const lbl = $('agentCustomLabel');
+  lbl.textContent = changed ? '● customizado' : '○ padrão (CLAUDE.md)';
+  lbl.classList.toggle('custom', changed);
+  $('agentCharCount').textContent = `${ta.value.length} caracteres · agents/${agent}/CLAUDE.md`;
+}
+
+function updateAgentState(agent, changed) {
+  const dot = document.querySelector(`.agent-status[data-dot="${agent}"]`);
+  const lbl = document.querySelector(`.agent-label[data-label="${agent}"]`);
+  if (dot) dot.classList.toggle('custom', changed);
+  if (lbl) lbl.textContent = changed ? 'customizado' : 'padrão';
+  updateAgentsCount();
+}
+
+function updateAgentsCount() {
+  const tas = [...document.querySelectorAll('#agentSkills textarea')];
+  const custom = tas.filter((ta) => ta.value !== state.skillDefaults[ta.dataset.agent]).length;
+  const el = $('agentsCount');
+  if (!el) return;
+  el.textContent = custom
+    ? `${custom} customizado${custom > 1 ? 's' : ''} · ${tas.length - custom} padrão`
+    : 'system prompt por agente';
+}
+
+function restoreActiveAgent() {
+  const agent = state.activeAgent;
+  const ta = document.querySelector(`#agentSkills textarea[data-agent="${agent}"]`);
+  if (!ta) return;
+  ta.value = state.skillDefaults[agent] || '';
+  updateAgentState(agent, false);
+  updateAgentFooter(agent, ta);
+}
+
+/* ───────────────────────── overlays (página + drawer) ───────────────────────── */
+function openAgentsPage() { $('agentsPage').classList.remove('hidden'); }
+function closeAgentsPage() { $('agentsPage').classList.add('hidden'); }
+function openSettingsDrawer() { $('settingsDrawer').classList.remove('hidden'); }
+function closeSettingsDrawer() { $('settingsDrawer').classList.add('hidden'); }
 
 function collectAgentPrompts() {
   const out = {};
@@ -501,6 +576,17 @@ function init() {
   setupTabs();
   checkSimMode();
   loadAgentSkills();
+  $('openAgents').addEventListener('click', openAgentsPage);
+  $('closeAgents').addEventListener('click', closeAgentsPage);
+  $('restoreAgent').addEventListener('click', restoreActiveAgent);
+  $('openSettings').addEventListener('click', openSettingsDrawer);
+  $('closeSettings').addEventListener('click', closeSettingsDrawer);
+  $('settingsDrawer').addEventListener('click', (e) => { if (e.target === $('settingsDrawer')) closeSettingsDrawer(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    closeSettingsDrawer();
+    closeAgentsPage();
+  });
   $('apiKey').addEventListener('input', updateSimBadge);
   $('cognitiveBaseUrl').addEventListener('input', () => {
     $('warnCognitive').style.display = $('cognitiveBaseUrl').value.trim() ? 'none' : '';
