@@ -16,7 +16,7 @@ from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
     extract_json,
-    load_cognitive_base,
+    resolve_system_prompt,
     run_agent,
 )
 from app.pipeline.engine import CONTINUE, RunContext, register
@@ -66,13 +66,21 @@ def _simulate_coder(ctx: RunContext, plan: dict) -> tuple[list[dict], str]:
 
 
 def _run_coder_real(ctx: RunContext, plan: dict) -> tuple[list[dict], str, int]:
-    system = load_cognitive_base(AGENT)
+    system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
+    cognitive_base = getattr(ctx, "_cognitive_base", "")
+    cb_section = (
+        "\n\n## Contexto do projeto (base cognitiva)\n\n" + cognitive_base
+        if cognitive_base else ""
+    )
     user = (
         "plan_output.json:\n```json\n"
         + json.dumps(plan, indent=2, ensure_ascii=False)
-        + "\n```\nImplemente os arquivos e testes conforme sua base cognitiva."
+        + "\n```"
+        + cb_section
+        + "\nImplemente os arquivos e testes conforme sua base cognitiva."
     )
-    result = run_agent(ctx.task_input.model, system, user, max_tokens=8192)
+    result = run_agent(ctx.task_input.model, system, user, max_tokens=8192,
+                       api_key=getattr(ctx, "_api_key_override", ""))
     data = extract_json(result.text) or {}
     files = data.get("files", [])
     for f in files:
