@@ -70,6 +70,9 @@ class RunContext:
         self.task: Optional[asyncio.Task] = None  # handle da engine em background
         self.stopped = False
         self._checkpoint: Optional[asyncio.Future] = None
+        self._api_key_override: str = ""  # preenchido pelo endpoint se a UI enviou chave
+        self._cognitive_base: str = ""   # conteúdo buscado da URL de base cognitiva (s1)
+        self._agent_prompts: dict = {}   # skills customizadas por agente (UI)
         self.run = RunState(
             task_id=task_input.task_id,
             title=task_input.title,
