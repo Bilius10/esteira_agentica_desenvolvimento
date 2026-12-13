@@ -173,7 +173,6 @@ function collectAgentPrompts() {
 }
 
 function collectInput() {
-  const apiKey = $('apiKey').value.trim();
   const cognitiveBaseUrl = $('cognitiveBaseUrl').value.trim();
   const agentPrompts = collectAgentPrompts();
   return {
@@ -183,7 +182,7 @@ function collectInput() {
     repo_url: $('repoUrl').value.trim(),
     base_branch: $('baseBranch').value.trim() || 'main',
     model: $('model').value,
-    ...(apiKey ? { api_key: apiKey } : {}),
+    effort: $('effort').value,
     ...(cognitiveBaseUrl ? { cognitive_base_url: cognitiveBaseUrl } : {}),
     ...(Object.keys(agentPrompts).length ? { agent_prompts: agentPrompts } : {}),
     settings: {
@@ -199,17 +198,15 @@ function validate(input) {
   if (!input.title) missing.push('título');
   if (!input.description) missing.push('descrição');
   if (!input.repo_url) missing.push('URL do repositório');
-  if (!input.api_key) missing.push('chave de acesso Claude');
-  ['title', 'description', 'repoUrl', 'apiKey'].forEach((id) => $(id).classList.remove('invalid'));
+  ['title', 'description', 'repoUrl'].forEach((id) => $(id).classList.remove('invalid'));
   if (!input.title) $('title').classList.add('invalid');
   if (!input.description) $('description').classList.add('invalid');
   if (!input.repo_url) $('repoUrl').classList.add('invalid');
-  if (!input.api_key) $('apiKey').classList.add('invalid');
   return missing;
 }
 
 function setFormEnabled(enabled) {
-  ['repoUrl', 'baseBranch', 'model', 'title', 'description', 'apiKey', 'cognitiveBaseUrl'].forEach((id) => { $(id).disabled = !enabled; });
+  ['repoUrl', 'baseBranch', 'model', 'effort', 'title', 'description', 'cognitiveBaseUrl'].forEach((id) => { $(id).disabled = !enabled; });
   document.querySelectorAll('#agentSkills textarea').forEach((ta) => { ta.disabled = !enabled; });
   ['toggleCheckpoint', 'toggleLint', 'toggleRetry'].forEach((id) => $(id).classList.toggle('disabled', !enabled));
   $('uploadZone').style.pointerEvents = enabled ? 'auto' : 'none';
@@ -548,9 +545,19 @@ function setupTabs() {
   });
 }
 
-function updateSimBadge() {
-  // Modo simulado desativado na interface: a execução exige chave de acesso.
-  $('simBadge').style.display = 'none';
+// Consulta o backend para saber se os agentes rodam de verdade (CLI do Claude
+// presente) ou em modo simulado, e reflete isso na UI — sem esconder a verdade.
+async function updateSimBadge() {
+  let health;
+  try { health = await (await fetch('/api/health')).json(); } catch (e) { return; }
+  const hint = $('agentModeHint');
+  if (health.simulated) {
+    $('simBadge').style.display = '';
+    if (hint) { hint.textContent = '⚠ CLI do Claude ausente — agentes em modo simulado'; hint.classList.add('sim'); }
+  } else {
+    $('simBadge').style.display = 'none';
+    if (hint) { hint.textContent = '✓ CLI do Claude detectado — agentes reais'; hint.classList.remove('sim'); }
+  }
 }
 
 function init() {
@@ -570,7 +577,6 @@ function init() {
     closeSettingsDrawer();
     closeAgentsPage();
   });
-  $('apiKey').addEventListener('input', updateSimBadge);
   $('cognitiveBaseUrl').addEventListener('input', () => {
     $('warnCognitive').style.display = $('cognitiveBaseUrl').value.trim() ? 'none' : '';
   });
