@@ -15,7 +15,7 @@ from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
     extract_json,
-    load_cognitive_base,
+    resolve_system_prompt,
     run_agent,
 )
 from app.pipeline.engine import CONTINUE, RunContext, register
@@ -97,14 +97,21 @@ def _simulate_plan(ctx: RunContext, analyst: dict, feedback: str = "") -> dict:
 
 def _run_plan_real(ctx: RunContext, analyst: dict, feedback: str = "") -> tuple[dict, int]:
     ti = ctx.task_input
-    system = load_cognitive_base(AGENT)
+    system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
+    cognitive_base = getattr(ctx, "_cognitive_base", "")
+    cb_section = (
+        "\n\n## Contexto do projeto (base cognitiva)\n\n" + cognitive_base
+        if cognitive_base else ""
+    )
     fb = f"\n\nFeedback do usuário no checkpoint (replaneje atendendo-o): {feedback}" if feedback else ""
     user = (
         "analyst_output.json:\n```json\n"
         + json.dumps(analyst, indent=2, ensure_ascii=False)
-        + "\n```\nProduza o plan_output.json conforme sua base cognitiva." + fb
+        + "\n```"
+        + cb_section
+        + "\nProduza o plan_output.json conforme sua base cognitiva." + fb
     )
-    result = run_agent(ti.model, system, user)
+    result = run_agent(ti.model, system, user, api_key=getattr(ctx, "_api_key_override", ""))
     data = extract_json(result.text) or {}
     data.setdefault("task_id", ti.task_id)
     data.setdefault("task_ref", ti.task_id)
