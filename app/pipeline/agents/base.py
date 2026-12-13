@@ -42,23 +42,49 @@ def cognitive_base_path(agent: str) -> str:
     return f"agents/{agent}/CLAUDE.md"
 
 
+def resolve_system_prompt(agent: str, overrides: Optional[dict] = None) -> str:
+    """System prompt do agente: usa a skill customizada do usuário se houver,
+    senão cai no default (``agents/<agent>/CLAUDE.md``). Isso evita chumbar o
+    prompt em código — o usuário escolhe pela UI."""
+    if overrides:
+        custom = (overrides.get(agent) or "").strip()
+        if custom:
+            return custom
+    return load_cognitive_base(agent)
+
+
+def default_skills() -> dict:
+    """Mapa {agente: system_prompt_default} para os agentes que existem nesta
+    branch (um diretório agents/<nome>/CLAUDE.md por agente). Serve a UI para
+    pré-preencher os campos de skill editáveis."""
+    result: dict[str, str] = {}
+    if AGENTS_DIR.exists():
+        for d in sorted(AGENTS_DIR.iterdir()):
+            md = d / "CLAUDE.md"
+            if d.is_dir() and md.exists():
+                result[d.name] = md.read_text(encoding="utf-8")
+    return result
+
+
 def run_agent(
     model: str,
     system_prompt: str,
     user_message: str,
     max_tokens: int = 4096,
+    api_key: str = "",
 ) -> AgentResult:
     """Invoca o modelo da Anthropic em uma sessão isolada.
 
     Lança RuntimeError se não houver chave de API (o chamador deve usar o modo
     simulado nesse caso).
     """
-    if settings.simulated:
+    effective_key = api_key or settings.anthropic_api_key
+    if not effective_key:
         raise RuntimeError("Sem ANTHROPIC_API_KEY — use o modo simulado.")
 
     from anthropic import Anthropic  # import tardio: só quando há chave
 
-    client = Anthropic(api_key=settings.anthropic_api_key)
+    client = Anthropic(api_key=effective_key)
     resp = client.messages.create(
         model=model,
         max_tokens=max_tokens,
@@ -91,6 +117,11 @@ def extract_json(text: str) -> Optional[dict]:
         return json.loads(candidate)
     except json.JSONDecodeError:
         return None
+
+
+def is_simulated(api_key: str = "") -> bool:
+    """True se não houver chave de API disponível (global ou por-run)."""
+    return not (api_key or settings.anthropic_api_key)
 
 
 def estimate_tokens(*texts: str) -> int:
