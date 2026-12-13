@@ -57,6 +57,9 @@ class TaskInputRequest(BaseModel):
     repo_url: str = Field(..., min_length=1)
     base_branch: str = "main"
     model: str = "claude-sonnet-4-5"
+    api_key: str = ""
+    cognitive_base_url: str = ""
+    agent_prompts: dict[str, str] = Field(default_factory=dict)  # skill custom por agente
     settings: TaskSettings = Field(default_factory=TaskSettings)
 
 
