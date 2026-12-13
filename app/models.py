@@ -65,6 +65,20 @@ class TaskInput(TaskInputRequest):
     task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
 
 
+# ──────────────────── contratos de handoff (agentes) ────────────────────
+class AnalystOutput(BaseModel):
+    """``analyst_output.json`` — saída da task-02 (Agent 1 → Agent 2)."""
+
+    task_id: str
+    scope: str
+    impacted_files: list[str] = Field(default_factory=list)
+    dependencies: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    complexity: str = "média"
+    cognitive_base: str = "agents/analyst/CLAUDE.md"
+    task_ref: str = ""
+
+
 # ──────────────────────── estado de execução ────────────────────────
 class LogLine(BaseModel):
     ts: str
