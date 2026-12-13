@@ -4,19 +4,23 @@ Cada invocação é uma sessão nova: recebe apenas o *system prompt* (a base
 cognitiva ``agents/<agente>/CLAUDE.md``) e o conteúdo de entrada (o JSON da etapa
 anterior). Nenhum histórico é compartilhado entre agentes.
 
-Sem ``ANTHROPIC_API_KEY`` o runner não é chamado — cada etapa usa sua função de
-simulação determinística. Isso permite rodar/demonstrar a esteira inteira sem
-gastar tokens.
+A invocação usa o **CLI do Claude** (``claude -p``) já autenticado no ambiente,
+reaproveitando o login/assinatura do usuário — não há chave de API no projeto.
+Sem o CLI disponível, cada etapa cai na sua função de simulação determinística,
+o que permite rodar/demonstrar a esteira inteira sem chamar agentes.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from app.config import AGENTS_DIR, settings
+from app.config import AGENTS_DIR
 
 
 @dataclass
@@ -66,37 +70,81 @@ def default_skills() -> dict:
     return result
 
 
+_VALID_EFFORT = {"low", "medium", "high", "xhigh", "max"}
+_CLI_TIMEOUT_S = 300
+
+
+def claude_cli_path() -> Optional[str]:
+    """Resolve o binário do CLI do Claude (o PATH de alguns shells não inclui
+    ~/node/bin ou ~/.local/bin)."""
+    found = shutil.which("claude")
+    if found:
+        return found
+    for cand in (
+        Path.home() / "node" / "bin" / "claude",
+        Path.home() / ".local" / "bin" / "claude",
+        Path.home() / ".claude" / "local" / "claude",
+    ):
+        if cand.exists():
+            return str(cand)
+    return None
+
+
 def run_agent(
     model: str,
     system_prompt: str,
     user_message: str,
-    max_tokens: int = 4096,
-    api_key: str = "",
+    effort: str = "medium",
+    max_tokens: int = 4096,  # mantido por compat; o CLI gerencia a saída
 ) -> AgentResult:
-    """Invoca o modelo da Anthropic em uma sessão isolada.
+    """Invoca um agente via CLI do Claude (``claude -p``) numa sessão isolada.
 
-    Lança RuntimeError se não houver chave de API (o chamador deve usar o modo
-    simulado nesse caso).
+    Usa a autenticação do próprio CLI (login/assinatura do usuário no ambiente).
+    Lança RuntimeError se o CLI não estiver disponível ou a chamada falhar — o
+    chamador deve cair no modo simulado nesse caso.
     """
-    effective_key = api_key or settings.anthropic_api_key
-    if not effective_key:
-        raise RuntimeError("Sem ANTHROPIC_API_KEY — use o modo simulado.")
+    claude = claude_cli_path()
+    if not claude:
+        raise RuntimeError("CLI do Claude indisponível — use o modo simulado.")
 
-    from anthropic import Anthropic  # import tardio: só quando há chave
+    args = [
+        claude, "-p",
+        "--model", model,
+        "--system-prompt", system_prompt,
+        "--output-format", "json",
+    ]
+    if effort in _VALID_EFFORT:
+        args += ["--effort", effort]
 
-    client = Anthropic(api_key=effective_key)
-    resp = client.messages.create(
-        model=model,
-        max_tokens=max_tokens,
-        system=system_prompt,
-        messages=[{"role": "user", "content": user_message}],
-    )
-    text = "".join(block.text for block in resp.content if getattr(block, "type", "") == "text")
-    usage = getattr(resp, "usage", None)
+    try:
+        proc = subprocess.run(
+            args,
+            input=user_message,
+            capture_output=True,
+            text=True,
+            timeout=_CLI_TIMEOUT_S,
+            env={**os.environ, "PATH": os.environ.get("PATH", "") + ":" + str(Path(claude).parent)},
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"timeout ({_CLI_TIMEOUT_S}s) ao chamar o CLI do Claude") from exc
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()[:300]
+        raise RuntimeError(f"CLI do Claude falhou (rc={proc.returncode}): {err}")
+
+    try:
+        envelope = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("resposta do CLI do Claude não é JSON válido") from exc
+
+    if envelope.get("is_error") or envelope.get("subtype") not in (None, "success"):
+        raise RuntimeError(f"CLI do Claude retornou erro: {str(envelope.get('result', ''))[:200]}")
+
+    usage = envelope.get("usage") or {}
     return AgentResult(
-        text=text,
-        input_tokens=getattr(usage, "input_tokens", 0) or 0,
-        output_tokens=getattr(usage, "output_tokens", 0) or 0,
+        text=envelope.get("result", "") or "",
+        input_tokens=int(usage.get("input_tokens", 0) or 0),
+        output_tokens=int(usage.get("output_tokens", 0) or 0),
     )
 
 
@@ -119,9 +167,10 @@ def extract_json(text: str) -> Optional[dict]:
         return None
 
 
-def is_simulated(api_key: str = "") -> bool:
-    """True se não houver chave de API disponível (global ou por-run)."""
-    return not (api_key or settings.anthropic_api_key)
+def is_simulated() -> bool:
+    """True quando o CLI do Claude não está disponível no ambiente — nesse caso
+    os agentes rodam em modo simulado (determinístico, sem chamadas reais)."""
+    return claude_cli_path() is None
 
 
 def estimate_tokens(*texts: str) -> int:

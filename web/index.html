@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Esteira Agêntica Local</title>
-<link rel="stylesheet" href="/styles.css?v=2">
+<link rel="stylesheet" href="/styles.css?v=3">
 </head>
 <body>
 
@@ -56,7 +56,7 @@
       </details>
 
       <details class="accordion">
-        <summary>Modelo &amp; Acesso</summary>
+        <summary>Modelo &amp; Esforço</summary>
         <div class="field-group">
           <div>
             <label>Modelo</label>
@@ -67,9 +67,16 @@
             </select>
           </div>
           <div>
-            <label>Chave de acesso Claude (CLI)</label>
-            <input class="input-field" id="apiKey" type="password" placeholder="sk-ant-…  (obrigatório)">
+            <label>Esforço (raciocínio)</label>
+            <select class="input-field" id="effort">
+              <option value="low">low</option>
+              <option value="medium" selected>medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+            </select>
           </div>
+          <div class="agent-mode" id="agentModeHint">Verificando CLI do Claude…</div>
         </div>
       </details>
 
@@ -204,6 +211,33 @@
   </div>
 </div>
 
-<script src="/app.js?v=3"></script>
+<!-- MODAL: Checkpoint — aprovação do plano -->
+<div class="modal-overlay hidden" id="checkpointModal">
+  <div class="modal-box">
+    <div class="modal-header">
+      <span class="modal-icon">🔎</span>
+      <div class="modal-head-text">
+        <div class="modal-title">Aprovação do plano</div>
+        <div class="modal-sub">Revise o plano do Planner antes de executar</div>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="modal-branch" id="cpBranch"></div>
+      <div class="modal-plan" id="cpPlan"></div>
+      <div class="modal-adjust hidden" id="cpAdjustBox">
+        <label for="cpFeedback">O que o Planner deve ajustar?</label>
+        <textarea id="cpFeedback" placeholder="Descreva o que mudar no plano (o Planner refaz com esse feedback)..."></textarea>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="modal-btn approve" id="cpApprove" type="button">✓ Aprovar</button>
+      <button class="modal-btn adjust" id="cpAdjust" type="button">✎ Ajustar</button>
+      <button class="modal-btn send hidden" id="cpSendAdjust" type="button">Enviar ajuste →</button>
+      <button class="modal-btn cancel hidden" id="cpCancelAdjust" type="button">Voltar</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js?v=6"></script>
 </body>
 </html>
