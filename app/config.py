@@ -60,6 +60,12 @@ class Settings:
     # Intervalo de polling do CI (segundos) no modo real.
     ci_poll_interval: float = float(os.environ.get("ESTEIRA_CI_POLL", "10") or "10")
 
+    # Validação: tempo máximo (s) aguardando a decisão de review do PR no modo real.
+    review_timeout: float = float(os.environ.get("ESTEIRA_REVIEW_TIMEOUT", "1200") or "1200")
+
+    # Concluída: mesclar o PR automaticamente após aprovação (ação externa — opt-in).
+    auto_merge: bool = os.environ.get("ESTEIRA_AUTO_MERGE", "0").strip() in ("1", "true", "yes")
+
 settings = Settings()
 
 

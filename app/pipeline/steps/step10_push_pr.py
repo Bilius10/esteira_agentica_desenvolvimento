@@ -57,15 +57,23 @@ async def push_pr(ctx: RunContext) -> Optional[str]:
             ctx.log("s11", LogLevel.ERR, f"Falha no push: {pout.strip()[:200]}")
             ctx.set_status("s11", StepStatus.ERROR)
             return STOP
-        ctx.log("s11", LogLevel.INFO, f'$ gh pr create --title "{title}" --base {base}')
-        prok, url = github.create_pr(ctx.workspace, title, body, base, branch)
-        if not prok:
-            ctx.log("s11", LogLevel.ERR, f"Falha ao criar PR: {url[:200]}")
-            ctx.set_status("s11", StepStatus.ERROR)
-            return STOP
-        result = PrResult(task_id=ctx.run.task_id, pr_url=url,
-                          pr_number=github.pr_number_from_url(url),
-                          branch_name=branch, commit_sha=sha)
+        existing = ctx.run.outputs.get("pr_result.json")
+        if existing and existing.get("pr_url"):
+            # Retry (ex.: ajustes de review) — o push já atualizou o PR aberto.
+            ctx.log("s11", LogLevel.INFO, "PR já aberto — push atualizou o PR existente.")
+            result = PrResult(task_id=ctx.run.task_id, pr_url=existing["pr_url"],
+                              pr_number=existing["pr_number"],
+                              branch_name=branch, commit_sha=sha)
+        else:
+            ctx.log("s11", LogLevel.INFO, f'$ gh pr create --title "{title}" --base {base}')
+            prok, url = github.create_pr(ctx.workspace, title, body, base, branch)
+            if not prok:
+                ctx.log("s11", LogLevel.ERR, f"Falha ao criar PR: {url[:200]}")
+                ctx.set_status("s11", StepStatus.ERROR)
+                return STOP
+            result = PrResult(task_id=ctx.run.task_id, pr_url=url,
+                              pr_number=github.pr_number_from_url(url),
+                              branch_name=branch, commit_sha=sha)
     else:
         ctx.log("s11", LogLevel.INFO, f"$ git add -A && git commit -m \"{title}\"")
         ctx.log("s11", LogLevel.INFO, f"$ git push origin {branch}")
