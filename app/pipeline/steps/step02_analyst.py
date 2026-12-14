@@ -9,6 +9,7 @@ do agente (CLAUDE.md) e persiste o artefato de handoff. A base cognitiva externa
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Optional
@@ -111,7 +112,10 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
         tokens = estimate_tokens(ti.title, ti.description, json.dumps(data))
     else:
         try:
-            data, tokens = _run_analyst_real(ctx)
+            # Offload da chamada bloqueante (subprocess do CLI) para uma thread,
+            # senão o event loop congela durante a chamada do agente e o SSE/UI
+            # travam (modal reabrindo, "demora para ficar verde").
+            data, tokens = await asyncio.to_thread(_run_analyst_real, ctx)
             if not data.get("impacted_files"):
                 data = _simulate_analyst(ctx)
         except Exception as exc:
