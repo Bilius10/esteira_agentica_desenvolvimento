@@ -5,6 +5,7 @@ e produz o ``plan_output.json`` (passos, branch_name, pr_description).
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Optional
@@ -125,7 +126,9 @@ async def planejar(ctx: RunContext) -> Optional[str]:
         tokens = estimate_tokens(json.dumps(analyst), json.dumps(data))
     else:
         try:
-            data, tokens = _run_plan_real(ctx, analyst)
+            # Offload da chamada bloqueante do CLI para uma thread, senão o event
+            # loop congela durante o (re)planejamento e o SSE/checkpoint travam.
+            data, tokens = await asyncio.to_thread(_run_plan_real, ctx, analyst)
             if not data.get("steps"):
                 data = _simulate_plan(ctx, analyst)
         except Exception as exc:
