@@ -23,18 +23,27 @@ def now_ts() -> str:
 
 
 class EventBus:
-    """Pub/sub assíncrono simples, por execução."""
+    """Pub/sub assíncrono simples, por execução.
+
+    Cada evento recebe um ``id`` monotônico. Na (re)conexão o cliente SSE manda
+    o cabeçalho ``Last-Event-ID`` e recebe **apenas os eventos novos** — assim um
+    reconnect do EventSource não reprocessa o histórico inteiro (o que reabria o
+    modal de checkpoint com um plano velho). Um cliente novo (sem Last-Event-ID,
+    ``last_id=0``) recebe todo o histórico para reconstruir o estado atual.
+    """
 
     def __init__(self) -> None:
         self._subscribers: list[asyncio.Queue] = []
-        self._history: list[dict[str, Any]] = []
+        self._history: list[tuple[int, dict[str, Any]]] = []
+        self._seq = 0
         self._closed = False
 
-    def subscribe(self) -> asyncio.Queue:
+    def subscribe(self, last_id: int = 0) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue()
-        # Reenvia o histórico para quem chega depois (reconexão/aba nova).
-        for ev in self._history:
-            q.put_nowait(ev)
+        # Só reenvia o que o cliente ainda não viu (id > last_id).
+        for eid, ev in self._history:
+            if eid > last_id:
+                q.put_nowait((eid, ev))
         self._subscribers.append(q)
         return q
 
@@ -43,9 +52,11 @@ class EventBus:
             self._subscribers.remove(q)
 
     def publish(self, event: dict[str, Any]) -> None:
-        self._history.append(event)
+        self._seq += 1
+        item = (self._seq, event)
+        self._history.append(item)
         for q in list(self._subscribers):
-            q.put_nowait(event)
+            q.put_nowait(item)
 
     def close(self) -> None:
         self._closed = True
