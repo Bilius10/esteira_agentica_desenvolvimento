@@ -44,9 +44,11 @@ class Settings:
     github_token: str = os.environ.get("GITHUB_TOKEN", "").strip()
     port: int = int(os.environ.get("ESTEIRA_PORT", "8000"))
 
-    # Quando "1", os passos de processo (git/testes/lint/push) executam de verdade
-    # sobre o repositório clonado. Por padrão (0) eles simulam — seguro para demo/testes.
-    execute: bool = os.environ.get("ESTEIRA_EXECUTE", "0").strip() in ("1", "true", "yes")
+    # Os passos de processo (git/testes/lint/push) executam de verdade sobre o
+    # repositório clonado, usando git/gh autenticados do ambiente (ver README:
+    # preparação do ambiente). É o padrão — a esteira realmente sobe o código.
+    # Apenas a suíte de testes desliga isto (conftest) para rodar offline.
+    execute: bool = os.environ.get("ESTEIRA_EXECUTE", "1").strip() in ("1", "true", "yes")
 
     # Demo: nº de tentativas iniciais que "falham" nos testes simulados, para
     # exercitar o laço de retry do Reviewer na UI. 0 = sempre passa.

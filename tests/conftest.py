@@ -9,6 +9,7 @@ sempre o caminho heurístico que os testes verificam.
 """
 import pytest
 
+import app.config as app_config
 import app.pipeline.agents.base as agent_base
 
 
@@ -16,3 +17,7 @@ import app.pipeline.agents.base as agent_base
 def _force_simulated(monkeypatch):
     # claude_cli_path() -> None faz is_simulated() retornar True em todo o código.
     monkeypatch.setattr(agent_base, "claude_cli_path", lambda: None)
+    # Em produção execute=True (git real). Nos testes forçamos offline: nada de
+    # clonar/commitar/pushar de verdade — os passos de processo usam o caminho
+    # determinístico.
+    monkeypatch.setattr(app_config.settings, "execute", False)
