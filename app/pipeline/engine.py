@@ -25,19 +25,33 @@ from app.models import (
     TaskInput,
 )
 
-# Definição estática das 11 etapas (espelha o diagrama/mockup).
+# As 6 fases da esteira (espelham o fluxo aprovado). Cada etapa pertence a uma
+# fase; a UI agrupa as etapas sob a sua fase.
+PHASE_DEFS: list[dict[str, str]] = [
+    {"id": "inicio", "num": "1", "title": "Início do processamento", "icon": "player-play"},
+    {"id": "ambiente", "num": "2", "title": "Ambiente", "icon": "git-branch"},
+    {"id": "agente", "num": "3", "title": "Agente", "icon": "robot"},
+    {"id": "pull_request", "num": "4", "title": "Pull request", "icon": "git-pull-request"},
+    {"id": "validacao", "num": "5", "title": "Validação", "icon": "user-check"},
+    {"id": "concluida", "num": "6", "title": "Concluída", "icon": "flag-check"},
+]
+
+# Definição estática das etapas, já na ORDEM DE EXECUÇÃO das fases. A branch é
+# criada no Ambiente (antes do Agente), por isso s6 vem logo após s1.
 STEP_DEFS: list[dict[str, str]] = [
-    {"id": "s1", "num": "①", "title": "Receber tarefa", "desc": "Feature de UI", "type": "ui"},
-    {"id": "s2", "num": "②", "title": "Leitura e análise da tarefa", "desc": "Agent 1: Analyst", "type": "agent"},
-    {"id": "s3", "num": "③", "title": "Leitura da skill do agente", "desc": "Agent 1: Analyst", "type": "agent"},
-    {"id": "s4", "num": "④", "title": "Planejamento", "desc": "Agent 2: Planner", "type": "agent"},
-    {"id": "s5", "num": "⑤", "title": "Checkpoint: aprovação do plano", "desc": "Feature de UI", "type": "ui"},
-    {"id": "s6", "num": "⑥", "title": "Criar feature branch", "desc": "Processo — git checkout", "type": "process"},
-    {"id": "s7", "num": "⑦", "title": "Codar + testes unitários", "desc": "Agent 3: Coder", "type": "agent"},
-    {"id": "s8", "num": "⑧", "title": "Rodar testes + compilar", "desc": "Processo — detecta toolchain", "type": "process"},
-    {"id": "s9", "num": "⑨", "title": "Analisar completude", "desc": "Agent 4: Reviewer", "type": "agent"},
-    {"id": "s10", "num": "⑩", "title": "Lint + format", "desc": "Processo — best-effort", "type": "process"},
-    {"id": "s11", "num": "⑪", "title": "Push + criar Pull Request", "desc": "Processo — git push + gh pr", "type": "process"},
+    {"id": "s1", "phase": "inicio", "title": "Receber tarefa", "desc": "Início do processamento", "type": "ui"},
+    {"id": "s6", "phase": "ambiente", "title": "Clonar repo e criar branch", "desc": "git clone + checkout -b", "type": "process"},
+    {"id": "s2", "phase": "agente", "title": "Leitura e análise da tarefa", "desc": "Agent 1: Analyst", "type": "agent"},
+    {"id": "s3", "phase": "agente", "title": "Leitura da skill do agente", "desc": "Agent 1: Analyst", "type": "agent"},
+    {"id": "s4", "phase": "agente", "title": "Planejamento", "desc": "Agent 2: Planner", "type": "agent"},
+    {"id": "s5", "phase": "agente", "title": "Checkpoint: aprovação do plano", "desc": "Pausa manual", "type": "ui"},
+    {"id": "s7", "phase": "agente", "title": "Implementação", "desc": "Agent 3: Coder", "type": "agent"},
+    {"id": "s8", "phase": "agente", "title": "Rodar testes", "desc": "Processo — toolchain", "type": "process"},
+    {"id": "s9", "phase": "agente", "title": "Revisão de completude", "desc": "Agent 4: Reviewer", "type": "agent"},
+    {"id": "s10", "phase": "agente", "title": "Lint + format", "desc": "Processo — best-effort", "type": "process"},
+    {"id": "s11", "phase": "pull_request", "title": "Commit, push e Pull Request", "desc": "git push + gh pr", "type": "process"},
+    {"id": "s12", "phase": "validacao", "title": "Validação do PR", "desc": "Aguarda aprovar/reprovar no GitHub", "type": "ui"},
+    {"id": "s13", "phase": "concluida", "title": "Concluída", "desc": "PR aprovado e mesclado", "type": "process"},
 ]
 
 # Sinais de controle que um handler pode retornar para a engine.
@@ -80,7 +94,7 @@ class RunContext:
             base_branch=task_input.base_branch,
             steps=[
                 StepState(
-                    id=d["id"], num=d["num"], title=d["title"],
+                    id=d["id"], phase=d["phase"], title=d["title"],
                     desc=d["desc"], type=d["type"],
                 )
                 for d in STEP_DEFS
@@ -198,8 +212,10 @@ class PipelineEngine:
                 step_id = order[i]
                 handler = HANDLERS.get(step_id)
                 if handler is None:
-                    # Fronteira implementada atingida: encerra o que há.
-                    break
+                    # Etapa ainda não implementada nesta branch: deixa pendente e
+                    # segue (não encerra), para as fases futuras aparecerem na UI.
+                    i += 1
+                    continue
                 signal = await handler(ctx)
                 if signal and signal.startswith(GOTO_PREFIX):
                     target = signal[len(GOTO_PREFIX):]
