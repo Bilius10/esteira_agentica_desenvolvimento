@@ -147,6 +147,20 @@ select.input-field { cursor: pointer; }
 .tab-content::-webkit-scrollbar { width: 5px; }
 .tab-content::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
 
+/* ── PHASES ── */
+.phase { display: flex; align-items: center; gap: 10px; margin: 16px 0 8px; }
+.phase:first-child { margin-top: 0; }
+.phase-dot { width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 14px; flex-shrink: 0; background: var(--surface2); border: 1.5px solid var(--border); color: var(--muted); }
+.phase-dot.running { border-color: var(--yellow); color: var(--yellow); background: #1a1500; animation: pulse 1.4s infinite; }
+.phase-dot.done    { border-color: var(--green);  color: var(--green);  background: #0a1500; }
+.phase-dot.error   { border-color: var(--red);    color: var(--red);    background: #1a0000; }
+.phase-title { font-size: 14px; font-weight: 700; color: var(--text); letter-spacing: -0.01em; }
+.phase-state { margin-left: auto; font-size: 11px; color: var(--dim); text-transform: lowercase; }
+.phase-state.running { color: var(--yellow); }
+.phase-state.done    { color: var(--green); }
+.phase-state.error   { color: var(--red); }
+.phase-steps { display: flex; flex-direction: column; gap: 6px; margin: 0 0 4px 13px; padding-left: 16px; border-left: 2px solid var(--border2); }
+
 /* ── STEP CARDS ── */
 .steps { display: flex; flex-direction: column; gap: 6px; }
 .step-card { background: var(--surface); border: 1px solid var(--border2); border-radius: 8px; overflow: hidden; transition: border-color .15s; }

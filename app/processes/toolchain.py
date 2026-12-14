@@ -1,12 +1,17 @@
 """Detecção de toolchain e execução de build + testes + lint.
 
 Detecta a stack do repositório clonado pelos arquivos-marcadores e devolve os
-comandos apropriados. Usado pelas etapas de testes (task-07) e lint (task-09).
+comandos apropriados (argv). O Coder (task-06) usa ``detect()`` como palpite e
+DECIDE a toolchain, gravando-a em ``coder_output.json`` (``toolchain``); as etapas
+de testes (task-07) e lint (task-09) consomem essa decisão via ``resolve()``.
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Optional
+
+# Chaves de comando (valores são argv: list[str]) + "name".
+_CMD_KEYS = ("build", "test", "format", "lint")
 
 
 def detect(repo: Path) -> Optional[dict]:
@@ -48,6 +53,50 @@ def detect(repo: Path) -> Optional[dict]:
         return {"name": "cargo", "build": ["cargo", "build"], "test": ["cargo", "test"],
                 "format": ["cargo", "fmt"], "lint": ["cargo", "clippy", "--fix", "--allow-dirty"]}
     return None
+
+
+def _as_argv(value) -> Optional[list[str]]:
+    """Normaliza um comando: aceita list[str] ou uma string ('npm test')."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = value.split()
+        return parts or None
+    if isinstance(value, list):
+        parts = [str(x) for x in value if str(x).strip()]
+        return parts or None
+    return None
+
+
+def choose(detected: Optional[dict], chosen: Optional[dict]) -> Optional[dict]:
+    """Combina a detecção com a DECISÃO do Coder (``chosen`` prevalece por chave).
+
+    ``chosen`` pode trazer comandos como string ('pytest -q') ou lista de argv.
+    Retorna None apenas quando não há nem detecção nem decisão utilizável.
+    """
+    if not detected and not chosen:
+        return None
+    result: dict = dict(detected) if detected else {}
+    if chosen:
+        if chosen.get("name"):
+            result["name"] = chosen["name"]
+        for key in _CMD_KEYS:
+            if key in chosen:
+                argv = _as_argv(chosen[key])
+                if argv is not None:
+                    result[key] = argv
+    result.setdefault("name", "desconhecida")
+    for key in _CMD_KEYS:
+        result.setdefault(key, None)
+    return result
+
+
+def resolve(coder_output: Optional[dict], repo: Optional[Path]) -> Optional[dict]:
+    """Toolchain efetiva para rodar testes/lint: decisão do Coder, senão detecção."""
+    chosen = (coder_output or {}).get("toolchain") or None
+    if chosen and any(chosen.get(k) for k in _CMD_KEYS):
+        return choose(detect(repo) if repo else None, chosen)
+    return detect(repo) if repo else None
 
 
 def parse_coverage(output: str) -> float:
