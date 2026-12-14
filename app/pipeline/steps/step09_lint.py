@@ -31,7 +31,8 @@ async def lint_format(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s10", StepStatus.RUNNING)
     ctx.log("s10", LogLevel.INFO, "Detectando toolchain...")
 
-    tc = toolchain.detect(ctx.workspace) if (settings.execute and ctx.workspace) else None
+    # Usa a toolchain DECIDIDA pelo Coder (coder_output.json); detecção como fallback.
+    tc = toolchain.resolve(coder, ctx.workspace) if (settings.execute and ctx.workspace) else None
     if settings.execute and ctx.workspace and tc and tc.get("format"):
         from app.processes import git_ops
         name = tc["name"]

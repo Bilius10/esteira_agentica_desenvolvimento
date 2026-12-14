@@ -358,37 +358,75 @@ function renderLog(stepId) {
   return '<div class="log-view">' + lines.map(logLineHtml).join('') + '</div>';
 }
 
+// As 6 fases da esteira (metadados de exibição; o backend só marca step.phase).
+const PHASES = [
+  { id: 'inicio',       icon: '▶',  title: 'Início do processamento' },
+  { id: 'ambiente',     icon: '🖥️', title: 'Ambiente' },
+  { id: 'agente',       icon: '🤖', title: 'Agente' },
+  { id: 'pull_request', icon: '🔀', title: 'Pull request' },
+  { id: 'validacao',    icon: '🕵️', title: 'Validação' },
+  { id: 'concluida',    icon: '🏁', title: 'Concluída' },
+];
+
+function phaseStatus(steps) {
+  if (steps.some((s) => s.status === 'error')) return 'error';
+  if (steps.some((s) => s.status === 'running' || s.status === 'waiting')) return 'running';
+  const settled = steps.filter((s) => s.status === 'done' || s.status === 'skipped');
+  if (settled.length === steps.length && steps.some((s) => s.status === 'done')) return 'done';
+  return 'pending';
+}
+
+function stepCardEl(step) {
+  const st = step.status || 'pending';
+  const open = state.openSteps.has(step.id);
+  const b = BADGE[step.type] || BADGE.process;
+  const hasBody = (state.logs[step.id] || []).length > 0 || (step.extra && step.extra.checkpoint);
+  const time = stepTime(step);
+
+  let flag = '';
+  if (step.extra && step.extra.retry_badge) flag = `<div class="step-flag flag-retry">RETRY #${step.extra.retry_badge}</div>`;
+  if (step.extra && step.extra.fail_badge) flag = `<div class="step-flag flag-fail">FALHA</div>`;
+  if (st === 'running' && step.attempt > 1) flag = `<div class="step-flag flag-retry">attempt ${step.attempt}</div>`;
+
+  const card = document.createElement('div');
+  card.className = 'step-card ' + st;
+  card.innerHTML = `
+    <div class="step-header" data-step="${step.id}">
+      <div class="step-status ${st}">${STATUS_ICON[st] || ''}</div>
+      <div class="step-info">
+        <div class="step-title ${st === 'pending' ? 'pending' : ''}">${step.title}</div>
+        <div class="step-desc">${step.desc}</div>
+      </div>
+      ${flag}
+      <div class="step-badge ${b.cls}">${b.label}</div>
+      <div class="step-time">${time}</div>
+      ${hasBody ? `<div class="step-chevron ${open ? 'open' : ''}">▶</div>` : '<div style="width:16px"></div>'}
+    </div>
+    <div class="step-body ${open ? 'open' : ''}" id="body-${step.id}">${renderBody(step)}</div>`;
+  return card;
+}
+
 function renderSteps() {
   const c = $('stepsContainer');
   c.innerHTML = '';
-  state.steps.forEach((step) => {
-    const st = step.status || 'pending';
-    const open = state.openSteps.has(step.id);
-    const b = BADGE[step.type] || BADGE.process;
-    const hasBody = (state.logs[step.id] || []).length > 0 || (step.extra && step.extra.checkpoint);
-    const time = stepTime(step);
-
-    let flag = '';
-    if (step.extra && step.extra.retry_badge) flag = `<div class="step-flag flag-retry">RETRY #${step.extra.retry_badge}</div>`;
-    if (step.extra && step.extra.fail_badge) flag = `<div class="step-flag flag-fail">FALHA</div>`;
-    if (st === 'running' && step.attempt > 1) flag = `<div class="step-flag flag-retry">attempt ${step.attempt}</div>`;
-
-    const card = document.createElement('div');
-    card.className = 'step-card ' + st;
-    card.innerHTML = `
-      <div class="step-header" data-step="${step.id}">
-        <div class="step-status ${st}">${STATUS_ICON[st] || ''}</div>
-        <div class="step-info">
-          <div class="step-title ${st === 'pending' ? 'pending' : ''}">${step.num} ${step.title}</div>
-          <div class="step-desc">${step.desc}</div>
-        </div>
-        ${flag}
-        <div class="step-badge ${b.cls}">${b.label}</div>
-        <div class="step-time">${time}</div>
-        ${hasBody ? `<div class="step-chevron ${open ? 'open' : ''}">▶</div>` : '<div style="width:16px"></div>'}
-      </div>
-      <div class="step-body ${open ? 'open' : ''}" id="body-${step.id}">${renderBody(step)}</div>`;
-    c.appendChild(card);
+  PHASES.forEach((ph) => {
+    const steps = state.steps.filter((s) => s.phase === ph.id);
+    if (!steps.length) return;
+    const pst = phaseStatus(steps);
+    const label = pst === 'done' ? 'concluído'
+      : pst === 'running' ? 'em andamento…'
+      : pst === 'error' ? 'erro' : 'aguardando';
+    const head = document.createElement('div');
+    head.className = 'phase ' + pst;
+    head.innerHTML = `
+      <div class="phase-dot ${pst}">${pst === 'done' ? '✓' : pst === 'error' ? '✕' : ph.icon}</div>
+      <div class="phase-title">${ph.title}</div>
+      <div class="phase-state ${pst}">${label}</div>`;
+    c.appendChild(head);
+    const wrap = document.createElement('div');
+    wrap.className = 'phase-steps';
+    steps.forEach((step) => wrap.appendChild(stepCardEl(step)));
+    c.appendChild(wrap);
   });
   c.querySelectorAll('.step-header').forEach((h) => {
     h.addEventListener('click', () => {
@@ -432,7 +470,7 @@ function renderEscalation(step) {
 function renderFullLogs() {
   const all = [];
   state.steps.forEach((s) => (state.logs[s.id] || []).forEach((l) =>
-    all.push({ ...l, msg: `[${s.num} ${s.title}] ${l.msg}` })));
+    all.push({ ...l, msg: `[${s.title}] ${l.msg}` })));
   $('fullLogs').innerHTML = all.map(logLineHtml).join('');
   $('fullLogs').scrollTop = $('fullLogs').scrollHeight;
 }
