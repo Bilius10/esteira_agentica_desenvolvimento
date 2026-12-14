@@ -21,6 +21,7 @@ from app.pipeline.agents.base import (
     run_agent,
 )
 from app.pipeline.engine import CONTINUE, RunContext, register
+from app.processes import toolchain as toolchain_mod
 
 AGENT = "coder"
 
@@ -66,7 +67,7 @@ def _simulate_coder(ctx: RunContext, plan: dict) -> tuple[list[dict], str]:
     return files, pr
 
 
-def _run_coder_real(ctx: RunContext, plan: dict) -> tuple[list[dict], str, int]:
+def _run_coder_real(ctx: RunContext, plan: dict, detected: dict) -> tuple[list[dict], str, dict, int]:
     system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
     cognitive_base = getattr(ctx, "_cognitive_base", "")
     cb_section = (
@@ -78,7 +79,15 @@ def _run_coder_real(ctx: RunContext, plan: dict) -> tuple[list[dict], str, int]:
         + json.dumps(plan, indent=2, ensure_ascii=False)
         + "\n```"
         + cb_section
-        + "\nImplemente os arquivos e testes conforme sua base cognitiva."
+        + "\n\n## Toolchain detectada no repositório (palpite — ajuste se necessário)\n```json\n"
+        + json.dumps(detected, indent=2, ensure_ascii=False)
+        + "\n```"
+        + "\n\nImplemente os arquivos e testes conforme sua base cognitiva. No JSON de"
+        + " saída, além de `files` e `pr_description`, DECIDA a toolchain do projeto no"
+        + " campo `toolchain` com as chaves: name (ex.: python, node, go) e os comandos"
+        + " build, test, format, lint — cada um como lista de argumentos (ex.:"
+        + " [\"pytest\", \"-q\"]) ou null quando não se aplicar. Baseie-se no que você de"
+        + " fato implementou, não só nos manifestos."
     )
     result = run_agent(ctx.task_input.model, system, user,
                        effort=ctx.task_input.effort, max_tokens=8192)
@@ -87,7 +96,8 @@ def _run_coder_real(ctx: RunContext, plan: dict) -> tuple[list[dict], str, int]:
     for f in files:
         f.setdefault("is_test", _is_test(f.get("path", "")))
     pr = data.get("pr_description", plan.get("pr_description", ""))
-    return files, pr, result.total_tokens
+    chosen = data.get("toolchain") or {}
+    return files, pr, chosen, result.total_tokens
 
 
 def _new_file_diff(path: str, content: str) -> str:
@@ -113,6 +123,8 @@ async def codar(ctx: RunContext) -> Optional[str]:
             ctx.log("s7", LogLevel.WARN, f"Gap a corrigir: {gap}")
 
     plan = ctx.run.outputs.get("plan_output.json", {"steps": []})
+    detected = toolchain_mod.detect(ctx.workspace) if ctx.workspace else None
+    chosen: dict = {}
 
     if is_simulated():
         files, pr = _simulate_coder(ctx, plan)
@@ -120,13 +132,22 @@ async def codar(ctx: RunContext) -> Optional[str]:
     else:
         try:
             # Offload da chamada bloqueante do CLI para uma thread (não congela o loop).
-            files, pr, tokens = await asyncio.to_thread(_run_coder_real, ctx, plan)
+            files, pr, chosen, tokens = await asyncio.to_thread(
+                _run_coder_real, ctx, plan, detected or {})
             if not files:
                 files, pr = _simulate_coder(ctx, plan)
         except Exception as exc:
             ctx.log("s7", LogLevel.WARN, f"Falha no LLM ({exc}) — usando implementação heurística")
             files, pr = _simulate_coder(ctx, plan)
             tokens = estimate_tokens(json.dumps(plan))
+
+    # Toolchain DECIDIDA pelo Coder: a escolha do agente vence; a detecção completa.
+    tc = toolchain_mod.choose(detected, chosen) or {}
+    if tc:
+        test_cmd = " ".join(tc.get("test") or []) or "—"
+        ctx.log("s7", LogLevel.INFO,
+                f"Toolchain decidida: {tc.get('name', '—')} — testes: "
+                f"<span class=\"file\">{test_cmd}</span>")
 
     diff_parts: list[str] = []
     lines_added = 0
@@ -160,6 +181,7 @@ async def codar(ctx: RunContext) -> Optional[str]:
         pr_description=pr,
         attempt=attempt,
         test_result="pending",
+        toolchain=tc,
         cognitive_base=cognitive_base_path(AGENT),
         task_ref=ctx.run.task_id,
     )
