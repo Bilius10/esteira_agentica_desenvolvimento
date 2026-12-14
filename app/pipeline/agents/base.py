@@ -109,10 +109,14 @@ def run_agent(
 
     args = [
         claude, "-p",
-        "--model", model,
         "--system-prompt", system_prompt,
         "--output-format", "json",
     ]
+    # "default" (ou vazio) => não passa --model: o CLI usa o modelo padrão da
+    # conta. Aliases (opus/sonnet/haiku) resolvem sempre para a versão atual do
+    # tier, então não há nome de versão fixo que possa ficar obsoleto.
+    if model and model != "default":
+        args += ["--model", model]
     if effort in _VALID_EFFORT:
         args += ["--effort", effort]
 
