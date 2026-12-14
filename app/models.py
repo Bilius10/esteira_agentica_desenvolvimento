@@ -55,7 +55,7 @@ class TaskInputRequest(BaseModel):
     attachments: list[str] = Field(default_factory=list)
     repo_url: str = Field(..., min_length=1)
     base_branch: str = "main"
-    model: str = "claude-sonnet-4-5"
+    model: str = "default"
     effort: str = "medium"
     cognitive_base_url: str = ""
     agent_prompts: dict[str, str] = Field(default_factory=dict)  # skill custom por agente
