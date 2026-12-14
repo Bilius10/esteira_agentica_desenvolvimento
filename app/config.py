@@ -39,7 +39,7 @@ _load_dotenv(ROOT_DIR / ".env")
 class Settings:
     """Configurações resolvidas a partir do ambiente."""
 
-    default_model: str = os.environ.get("ESTEIRA_DEFAULT_MODEL", "claude-sonnet-4-5").strip()
+    default_model: str = os.environ.get("ESTEIRA_DEFAULT_MODEL", "default").strip()
     default_effort: str = os.environ.get("ESTEIRA_DEFAULT_EFFORT", "medium").strip()
     github_token: str = os.environ.get("GITHUB_TOKEN", "").strip()
     port: int = int(os.environ.get("ESTEIRA_PORT", "8000"))
