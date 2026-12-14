@@ -7,6 +7,7 @@ Sessão isolada: recebe analyst_output + coder_output + test_result. Decide:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Optional
 
@@ -31,7 +32,7 @@ def _requirements(analyst: dict, ti_desc: str) -> list[str]:
     return reqs or ["Implementação conforme a descrição"]
 
 
-def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict) -> tuple[bool, list[str]]:
+async def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict) -> tuple[bool, list[str]]:
     tests_pass = test_result.get("status") == "pass"
     if is_simulated():
         if tests_pass:
@@ -53,8 +54,12 @@ def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict) -> t
             + "\n```" + cb_section
             + "\nAvalie a completude conforme sua base cognitiva."
         )
-        result = run_agent(ctx.task_input.model, system, user,
-                           effort=ctx.task_input.effort)
+        # Offload só da chamada bloqueante do CLI; as emissões (add_tokens/log)
+        # ficam no event loop, pois a fila do SSE não é thread-safe.
+        result = await asyncio.to_thread(
+            run_agent, ctx.task_input.model, system, user,
+            effort=ctx.task_input.effort,
+        )
         ctx.add_tokens(result.total_tokens)
         data = extract_json(result.text) or {}
         complete = bool(data.get("complete")) and tests_pass
@@ -78,7 +83,7 @@ async def revisar(ctx: RunContext) -> Optional[str]:
     test_result = ctx.run.outputs.get("test_result.json", {"status": "pass"})
     reqs = _requirements(analyst, ctx.task_input.description)
 
-    complete, gaps = _decide(ctx, analyst, coder, test_result)
+    complete, gaps = await _decide(ctx, analyst, coder, test_result)
     if is_simulated():
         ctx.add_tokens(estimate_tokens(json.dumps(analyst), json.dumps(coder)))
 
