@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
@@ -91,17 +91,31 @@ async def checkpoint_endpoint(task_id: str, body: CheckpointDecision) -> JSONRes
 
 
 @app.get("/api/runs/{task_id}/events")
-async def events_endpoint(task_id: str) -> EventSourceResponse:
+async def events_endpoint(task_id: str, request: Request) -> EventSourceResponse:
     ctx = get_run(task_id)
     if ctx is None:
         raise HTTPException(status_code=404, detail="run não encontrado")
 
+    # Reconexão do EventSource: o browser reenvia o último id recebido, então
+    # entregamos só os eventos novos (evita reprocessar o histórico inteiro).
+    last_id = 0
+    lei = request.headers.get("last-event-id")
+    if lei:
+        try:
+            last_id = int(lei)
+        except ValueError:
+            last_id = 0
+
     async def gen():
-        q = ctx.bus.subscribe()
+        q = ctx.bus.subscribe(last_id)
         try:
             while True:
-                event = await q.get()
-                yield {"event": "message", "data": json.dumps(event, ensure_ascii=False)}
+                eid, event = await q.get()
+                yield {
+                    "id": str(eid),
+                    "event": "message",
+                    "data": json.dumps(event, ensure_ascii=False),
+                }
                 if event.get("type") == "end":
                     break
         finally:

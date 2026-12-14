@@ -6,6 +6,7 @@ base cognitiva própria e implementa os arquivos + testes, produzindo
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Optional
@@ -118,7 +119,8 @@ async def codar(ctx: RunContext) -> Optional[str]:
         tokens = estimate_tokens(json.dumps(plan), *[f["content"] for f in files])
     else:
         try:
-            files, pr, tokens = _run_coder_real(ctx, plan)
+            # Offload da chamada bloqueante do CLI para uma thread (não congela o loop).
+            files, pr, tokens = await asyncio.to_thread(_run_coder_real, ctx, plan)
             if not files:
                 files, pr = _simulate_coder(ctx, plan)
         except Exception as exc:
