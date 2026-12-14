@@ -123,8 +123,8 @@ class LogLine(BaseModel):
 
 
 class StepState(BaseModel):
-    id: str                      # s1..s11
-    num: str                     # ①..⑪
+    id: str                      # s1..s13
+    phase: str = ""              # inicio | ambiente | agente | pull_request | validacao | concluida
     title: str
     desc: str
     type: str                    # agent | process | ui
