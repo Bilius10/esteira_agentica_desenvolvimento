@@ -42,20 +42,23 @@ def _simulate_tests(ctx: RunContext) -> TestResult:
 
 def _real_tests(ctx: RunContext) -> TestResult:
     repo = ctx.workspace
-    tc = toolchain.detect(repo) if repo else None
-    if not tc:
+    # Usa a toolchain DECIDIDA pelo Coder (coder_output.json); detecção como fallback.
+    coder = ctx.run.outputs.get("coder_output.json")
+    tc = toolchain.resolve(coder, repo)
+    if not tc or not tc.get("test"):
         return _simulate_tests(ctx)
     from app.processes import git_ops
 
-    name = tc["name"]
-    ctx.log("s8", LogLevel.INFO, f"$ {' '.join(tc['build'])}")
-    bcode, bout = git_ops.run_cmd(tc["build"], cwd=repo, timeout=600)
-    build_ok = bcode == 0
-    if not build_ok:
-        ctx.log("s8", LogLevel.ERR, "Build falhou")
-        return TestResult(task_id=ctx.run.task_id, status="build_error", build_ok=False,
-                          errors=[bout.strip()[:500]], raw_output=bout[-4000:], toolchain=name)
-    ctx.log("s8", LogLevel.OK, "Build OK")
+    name = tc.get("name", "desconhecida")
+    build_cmd = tc.get("build")
+    if build_cmd:
+        ctx.log("s8", LogLevel.INFO, f"$ {' '.join(build_cmd)}")
+        bcode, bout = git_ops.run_cmd(build_cmd, cwd=repo, timeout=600)
+        if bcode != 0:
+            ctx.log("s8", LogLevel.ERR, "Build falhou")
+            return TestResult(task_id=ctx.run.task_id, status="build_error", build_ok=False,
+                              errors=[bout.strip()[:500]], raw_output=bout[-4000:], toolchain=name)
+        ctx.log("s8", LogLevel.OK, "Build OK")
     ctx.log("s8", LogLevel.INFO, f"$ {' '.join(tc['test'])}")
     tcode, tout = git_ops.run_cmd(tc["test"], cwd=repo, timeout=900)
     cov = toolchain.parse_coverage(tout)

@@ -111,6 +111,9 @@ class CoderOutput(BaseModel):
     pr_description: str = ""
     attempt: int = 1
     test_result: str = "pending"
+    # Toolchain DECIDIDA pelo Coder: {name, build, test, format, lint} (argv).
+    # Consumida por s8 (testes) e s10 (lint) via toolchain.resolve().
+    toolchain: dict = Field(default_factory=dict)
     cognitive_base: str = "agents/coder/CLAUDE.md"
     task_ref: str = ""
 
@@ -138,8 +141,8 @@ class LogLine(BaseModel):
 
 
 class StepState(BaseModel):
-    id: str                      # s1..s11
-    num: str                     # ①..⑪
+    id: str                      # s1..s13
+    phase: str = ""              # inicio | ambiente | agente | pull_request | validacao | concluida
     title: str
     desc: str
     type: str                    # agent | process | ui
