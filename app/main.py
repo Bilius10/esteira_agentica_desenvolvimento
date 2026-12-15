@@ -65,7 +65,9 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
     ctx = get_run(task_id)
     if ctx is None:
         raise HTTPException(status_code=404, detail="run não encontrado")
-    return JSONResponse(json.loads(ctx.run.model_dump_json()))
+    data = json.loads(ctx.run.model_dump_json())
+    data["last_event_id"] = ctx.bus._seq
+    return JSONResponse(data)
 
 
 @app.post("/api/runs/{task_id}/stop")
@@ -96,18 +98,17 @@ async def context_files_endpoint(task_id: str) -> JSONResponse:
 
 
 @app.get("/api/runs/{task_id}/events")
-async def events_endpoint(task_id: str, request: Request) -> EventSourceResponse:
+async def events_endpoint(task_id: str, request: Request, last_id: int = 0) -> EventSourceResponse:
     ctx = get_run(task_id)
     if ctx is None:
         raise HTTPException(status_code=404, detail="run não encontrado")
 
-    last_id = 0
     lei = request.headers.get("last-event-id")
     if lei:
         try:
             last_id = int(lei)
         except ValueError:
-            last_id = 0
+            pass
 
     async def gen():
         q = ctx.bus.subscribe(last_id)
