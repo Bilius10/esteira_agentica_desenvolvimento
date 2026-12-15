@@ -1,11 +1,7 @@
 """Task-02 · Etapas ② Leitura e análise + ③ Skill do agente (Agent 1: Analyst).
 
 Sessão isolada: o Analyst recebe apenas o ``task_input.json`` e sua skill
-(``agents/analyst/CLAUDE.md``) e produz o ``analyst_output.json``.
-
-s2 executa a análise (real via LLM ou simulada). s3 registra a leitura da skill
-do agente (CLAUDE.md) e persiste o artefato de handoff. A base cognitiva externa
-(opcional) é tratada na etapa s1 e só é reportada quando informada.
+(``agents/analyst/CLAUDE.md``) e produz o ``analyst_context.md``.
 """
 from __future__ import annotations
 
@@ -25,11 +21,11 @@ from app.pipeline.agents.base import (
     resolve_system_prompt,
     run_agent,
 )
+from app.pipeline.context import analyst_to_md
 from app.pipeline.engine import CONTINUE, RunContext, register
 
 AGENT = "analyst"
 
-# Heurísticas (modo simulado): palavra-chave -> (arquivos, dependências).
 _HINTS = [
     (r"\bjwt|token|auth|login|autentica", ["src/middleware/auth.ts"], ["jsonwebtoken"]),
     (r"\bendpoint|rota|route|/api/|api\b", ["src/api/handler.ts"], []),
@@ -50,19 +46,14 @@ def _simulate_analyst(ctx: RunContext) -> dict:
             deps += d
     if not files:
         files = ["src/main.ts"]
-    # dedup preservando ordem
     files = list(dict.fromkeys(files))
     deps = list(dict.fromkeys(deps))
-
-    # Constraints: frases com "deve/must/precisa" ou números.
     constraints = [
         s.strip() for s in re.split(r"[.\n]", ti.description)
         if re.search(r"\bdeve\b|\bmust\b|\bprecisa\b|\d", s)
     ][:5]
-
     n = len(files)
     complexity = "baixa" if n <= 2 and not deps else ("alta" if n > 5 else "média")
-
     scope = ti.description.strip().split(".")[0][:200] or ti.title
     return {
         "task_id": ti.task_id,
@@ -112,9 +103,6 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
         tokens = estimate_tokens(ti.title, ti.description, json.dumps(data))
     else:
         try:
-            # Offload da chamada bloqueante (subprocess do CLI) para uma thread,
-            # senão o event loop congela durante a chamada do agente e o SSE/UI
-            # travam (modal reabrindo, "demora para ficar verde").
             data, tokens = await asyncio.to_thread(_run_analyst_real, ctx)
             if not data.get("impacted_files"):
                 data = _simulate_analyst(ctx)
@@ -123,9 +111,8 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
             data = _simulate_analyst(ctx)
             tokens = estimate_tokens(ti.description)
 
-    # valida/normaliza contra o contrato
     out = AnalystOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id})
-    ctx.analyst = out  # type: ignore[attr-defined]  (stash entre s2 e s3)
+    ctx.analyst = out  # type: ignore[attr-defined]
     ctx.add_tokens(tokens)
 
     ctx.log("s2", LogLevel.INFO, "Escopo identificado: " + ", ".join(
@@ -159,7 +146,11 @@ async def ler_skill_agente(ctx: RunContext) -> Optional[str]:
 
     out = getattr(ctx, "analyst", None)
     if out is not None:
-        ctx.save_output("analyst_output.json", json.loads(out.model_dump_json()))
+        data = json.loads(out.model_dump_json())
+        ctx.save_output("analyst_output.json", data)
+        ctx.save_context("analyst_context.md", analyst_to_md(data))
+        ctx.log("s3", LogLevel.OK,
+                f'Contexto salvo: <span class="file">{ctx.context_dir / "analyst_context.md"}</span>')
 
     ctx.set_status("s3", StepStatus.DONE)
     return CONTINUE

@@ -1,7 +1,7 @@
 """Task-03 · Etapa ④ Planejamento (Agent 2: Planner).
 
-Sessão isolada: recebe apenas o ``analyst_output.json`` + base cognitiva própria
-e produz o ``plan_output.json`` (passos, branch_name, pr_description).
+Sessão isolada: recebe o ``analyst_context.md`` (via path) + base cognitiva
+própria e produz o ``planner_context.md``.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from app.pipeline.agents.base import (
     resolve_system_prompt,
     run_agent,
 )
+from app.pipeline.context import planner_to_md
 from app.pipeline.engine import CONTINUE, RunContext, register
 
 AGENT = "planner"
@@ -37,7 +38,6 @@ def slugify(text: str, maxlen: int = 40) -> str:
 
 
 def _test_path_for(path: str) -> str:
-    """Deriva um caminho de teste plausível a partir de um arquivo de código."""
     m = re.match(r"(.*/)?([^/]+)\.([a-z]+)$", path)
     if not m:
         return path + ".test"
@@ -70,7 +70,6 @@ def _simulate_plan(ctx: RunContext, analyst: dict, feedback: str = "") -> dict:
             "why": scope,
         })
         order += 1
-    # passo de teste para o arquivo principal
     tp = _test_path_for(files[0])
     steps.append({
         "order": order,
@@ -96,7 +95,7 @@ def _simulate_plan(ctx: RunContext, analyst: dict, feedback: str = "") -> dict:
     }
 
 
-def _run_plan_real(ctx: RunContext, analyst: dict, feedback: str = "") -> tuple[dict, int]:
+def _run_plan_real(ctx: RunContext, analyst_md: str, feedback: str = "") -> tuple[dict, int]:
     ti = ctx.task_input
     system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
     cognitive_base = getattr(ctx, "_cognitive_base", "")
@@ -106,9 +105,8 @@ def _run_plan_real(ctx: RunContext, analyst: dict, feedback: str = "") -> tuple[
     )
     fb = f"\n\nFeedback do usuário no checkpoint (replaneje atendendo-o): {feedback}" if feedback else ""
     user = (
-        "analyst_output.json:\n```json\n"
-        + json.dumps(analyst, indent=2, ensure_ascii=False)
-        + "\n```"
+        "## Contexto do Analyst\n\n"
+        + analyst_md
         + cb_section
         + "\nProduza o plan_output.json conforme sua base cognitiva." + fb
     )
@@ -128,7 +126,13 @@ async def planejar(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s4", StepStatus.RUNNING)
     ctx.log("s4", LogLevel.INFO, "Gerando plano de implementação...")
 
+    # Lê contexto do Analyst (.md) — fallback para JSON se não existir
+    analyst_md = ctx.read_context("analyst_context.md")
     analyst = ctx.run.outputs.get("analyst_output.json", {"impacted_files": [], "scope": ti.title})
+
+    if analyst_md:
+        ctx.log("s4", LogLevel.INFO,
+                f'Lendo contexto: <span class="file">analyst_context.md</span>')
 
     feedback = getattr(ctx, "plan_feedback", "") or ""
     if feedback:
@@ -139,9 +143,8 @@ async def planejar(ctx: RunContext) -> Optional[str]:
         tokens = estimate_tokens(json.dumps(analyst), json.dumps(data))
     else:
         try:
-            # Offload da chamada bloqueante do CLI para uma thread, senão o event
-            # loop congela durante o (re)planejamento e o SSE/checkpoint travam.
-            data, tokens = await asyncio.to_thread(_run_plan_real, ctx, analyst, feedback)
+            data, tokens = await asyncio.to_thread(
+                _run_plan_real, ctx, analyst_md or json.dumps(analyst, indent=2), feedback)
             if not data.get("steps"):
                 data = _simulate_plan(ctx, analyst, feedback)
         except Exception as exc:
@@ -152,7 +155,7 @@ async def planejar(ctx: RunContext) -> Optional[str]:
     plan = PlanOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id})
     ctx.add_tokens(tokens)
     if feedback:
-        ctx.plan_feedback = ""  # type: ignore[attr-defined]  (consumido)
+        ctx.plan_feedback = ""  # type: ignore[attr-defined]
 
     for s in plan.steps:
         ctx.log("s4", LogLevel.INFO,
@@ -161,6 +164,10 @@ async def planejar(ctx: RunContext) -> Optional[str]:
     ctx.log("s4", LogLevel.OK,
             f"Plano finalizado — {len(plan.steps)} passos — aguardando aprovação")
 
-    ctx.save_output("plan_output.json", json.loads(plan.model_dump_json()))
+    plan_data = json.loads(plan.model_dump_json())
+    ctx.save_output("plan_output.json", plan_data)
+    ctx.save_context("planner_context.md", planner_to_md(plan_data))
+    ctx.log("s4", LogLevel.OK,
+            f'Contexto salvo: <span class="file">planner_context.md</span>')
     ctx.set_status("s4", StepStatus.DONE)
     return CONTINUE

@@ -1,8 +1,7 @@
 """Task-06 · Etapa ⑦ Codar + testes unitários (Agent 3: Coder).
 
-Sessão isolada: recebe o ``plan_output.json`` (ou ``delta_task.json`` no retry) +
-base cognitiva própria e implementa os arquivos + testes, produzindo
-``coder_output.json`` e atualizando a aba Diff.
+Sessão isolada: recebe o ``planner_context.md`` (via path) + base cognitiva
+própria e implementa os arquivos + testes, produzindo ``coder_context.md``.
 """
 from __future__ import annotations
 
@@ -20,6 +19,7 @@ from app.pipeline.agents.base import (
     resolve_system_prompt,
     run_agent,
 )
+from app.pipeline.context import coder_to_md
 from app.pipeline.engine import CONTINUE, RunContext, register
 from app.processes import toolchain as toolchain_mod
 
@@ -32,7 +32,6 @@ def _is_test(path: str) -> bool:
 
 
 def _stub_content(path: str, action: str, title: str) -> str:
-    """Gera um esboço plausível de arquivo (modo simulado)."""
     ext = path.rsplit(".", 1)[-1] if "." in path else ""
     name = Path(path).stem
     if _is_test(path):
@@ -44,7 +43,6 @@ def _stub_content(path: str, action: str, title: str) -> str:
                 f"describe('{name}', () => {{\n"
                 f"  it('happy path', () => {{ expect(true).toBe(true); }});\n"
                 f"  it('error case', () => {{ expect(true).toBe(true); }});\n}});\n")
-    # arquivo de código
     if ext == "py":
         return (f'"""{title}\n\n{action}\n"""\n\n\n'
                 f"def {name}(*args, **kwargs):\n    # TODO: implementar\n    raise NotImplementedError\n")
@@ -67,7 +65,7 @@ def _simulate_coder(ctx: RunContext, plan: dict) -> tuple[list[dict], str]:
     return files, pr
 
 
-def _run_coder_real(ctx: RunContext, plan: dict, detected: dict) -> tuple[list[dict], str, dict, int]:
+def _run_coder_real(ctx: RunContext, planner_md: str, plan: dict, detected: dict) -> tuple[list[dict], str, dict, int]:
     system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
     cognitive_base = getattr(ctx, "_cognitive_base", "")
     cb_section = (
@@ -75,9 +73,8 @@ def _run_coder_real(ctx: RunContext, plan: dict, detected: dict) -> tuple[list[d
         if cognitive_base else ""
     )
     user = (
-        "plan_output.json:\n```json\n"
-        + json.dumps(plan, indent=2, ensure_ascii=False)
-        + "\n```"
+        "## Contexto do Planner\n\n"
+        + planner_md
         + cb_section
         + "\n\n## Toolchain detectada no repositório (palpite — ajuste se necessário)\n```json\n"
         + json.dumps(detected, indent=2, ensure_ascii=False)
@@ -86,8 +83,7 @@ def _run_coder_real(ctx: RunContext, plan: dict, detected: dict) -> tuple[list[d
         + " saída, além de `files` e `pr_description`, DECIDA a toolchain do projeto no"
         + " campo `toolchain` com as chaves: name (ex.: python, node, go) e os comandos"
         + " build, test, format, lint — cada um como lista de argumentos (ex.:"
-        + " [\"pytest\", \"-q\"]) ou null quando não se aplicar. Baseie-se no que você de"
-        + " fato implementou, não só nos manifestos."
+        + " [\"pytest\", \"-q\"]) ou null quando não se aplicar."
     )
     result = run_agent(ctx.task_input.model, system, user,
                        effort=ctx.task_input.effort, max_tokens=8192)
@@ -123,17 +119,21 @@ async def codar(ctx: RunContext) -> Optional[str]:
             ctx.log("s7", LogLevel.WARN, f"Gap a corrigir: {gap}")
 
     plan = ctx.run.outputs.get("plan_output.json", {"steps": []})
+    planner_md = ctx.read_context("planner_context.md")
     detected = toolchain_mod.detect(ctx.workspace) if ctx.workspace else None
     chosen: dict = {}
+
+    if planner_md:
+        ctx.log("s7", LogLevel.INFO,
+                f'Lendo contexto: <span class="file">planner_context.md</span>')
 
     if is_simulated():
         files, pr = _simulate_coder(ctx, plan)
         tokens = estimate_tokens(json.dumps(plan), *[f["content"] for f in files])
     else:
         try:
-            # Offload da chamada bloqueante do CLI para uma thread (não congela o loop).
             files, pr, chosen, tokens = await asyncio.to_thread(
-                _run_coder_real, ctx, plan, detected or {})
+                _run_coder_real, ctx, planner_md or json.dumps(plan, indent=2), plan, detected or {})
             if not files:
                 files, pr = _simulate_coder(ctx, plan)
         except Exception as exc:
@@ -141,7 +141,6 @@ async def codar(ctx: RunContext) -> Optional[str]:
             files, pr = _simulate_coder(ctx, plan)
             tokens = estimate_tokens(json.dumps(plan))
 
-    # Toolchain DECIDIDA pelo Coder: a escolha do agente vence; a detecção completa.
     tc = toolchain_mod.choose(detected, chosen) or {}
     if tc:
         test_cmd = " ".join(tc.get("test") or []) or "—"
@@ -156,13 +155,12 @@ async def codar(ctx: RunContext) -> Optional[str]:
         verb = "Escrevendo testes em" if f.get("is_test") else "Criando"
         ctx.log("s7", LogLevel.INFO, f'{verb} <span class="file">{path}</span>...')
         lines_added += content.count("\n") + 1
-        if ctx.workspace is not None:  # execução real: grava no repo clonado
+        if ctx.workspace is not None:
             fp = ctx.workspace / path
             fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text(content, encoding="utf-8")
         diff_parts.append(_new_file_diff(path, content))
 
-    # Diff: real (git) quando houver workspace, senão sintético.
     if ctx.workspace is not None:
         from app.processes import git_ops
         git_ops.run_cmd(["git", "-C", str(ctx.workspace), "add", "-A"])
@@ -185,10 +183,14 @@ async def codar(ctx: RunContext) -> Optional[str]:
         cognitive_base=cognitive_base_path(AGENT),
         task_ref=ctx.run.task_id,
     )
-    ctx.save_output("coder_output.json", json.loads(out.model_dump_json()))
+    coder_data = json.loads(out.model_dump_json())
+    ctx.save_output("coder_output.json", coder_data)
+    ctx.save_context("coder_context.md", coder_to_md(coder_data))
     ctx.add_tokens(tokens)
 
     ctx.log("s7", LogLevel.OK,
             f"{len(files)} arquivo(s) modificado(s), {lines_added} linha(s) adicionada(s)")
+    ctx.log("s7", LogLevel.OK,
+            f'Contexto salvo: <span class="file">coder_context.md</span>')
     ctx.set_status("s7", StepStatus.DONE)
     return CONTINUE
