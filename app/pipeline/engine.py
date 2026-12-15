@@ -1,14 +1,19 @@
 """Engine da esteira: estado da execução, registro de etapas e laço de execução.
 
-A engine percorre as 11 etapas na ordem. Cada etapa é um *handler* assíncrono
+A engine percorre as etapas na ordem. Cada etapa é um *handler* assíncrono
 registrado por seu módulo (``app/pipeline/steps/stepNN_*.py``). Etapas ainda não
 implementadas simplesmente não têm handler — a engine encerra ao atingir a
 fronteira implementada. Isso mantém cada branch (task) coeso e incremental.
+
+Arquitetura de contexto: cada agente grava um arquivo .md na pasta de contexto
+do run (``data/runs/<task_id>/context/``). O próximo agente recebe apenas o PATH
+— todo o contexto fica no .md.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -25,8 +30,6 @@ from app.models import (
     TaskInput,
 )
 
-# As 6 fases da esteira (espelham o fluxo aprovado). Cada etapa pertence a uma
-# fase; a UI agrupa as etapas sob a sua fase.
 PHASE_DEFS: list[dict[str, str]] = [
     {"id": "inicio", "num": "1", "title": "Início do processamento", "icon": "player-play"},
     {"id": "ambiente", "num": "2", "title": "Ambiente", "icon": "git-branch"},
@@ -36,11 +39,10 @@ PHASE_DEFS: list[dict[str, str]] = [
     {"id": "concluida", "num": "6", "title": "Concluída", "icon": "flag-check"},
 ]
 
-# Definição estática das etapas, já na ORDEM DE EXECUÇÃO das fases. A branch é
-# criada no Ambiente (antes do Agente), por isso s6 vem logo após s1.
 STEP_DEFS: list[dict[str, str]] = [
     {"id": "s1", "phase": "inicio", "title": "Receber tarefa", "desc": "Início do processamento", "type": "ui"},
     {"id": "s6", "phase": "ambiente", "title": "Clonar repo e criar branch", "desc": "git clone + checkout -b", "type": "process"},
+    {"id": "s6b", "phase": "ambiente", "title": "Preparar ambiente Docker", "desc": "docker build (Dockerfile)", "type": "process"},
     {"id": "s2", "phase": "agente", "title": "Leitura e análise da tarefa", "desc": "Agent 1: Analyst", "type": "agent"},
     {"id": "s3", "phase": "agente", "title": "Leitura da skill do agente", "desc": "Agent 1: Analyst", "type": "agent"},
     {"id": "s4", "phase": "agente", "title": "Planejamento", "desc": "Agent 2: Planner", "type": "agent"},
@@ -54,10 +56,9 @@ STEP_DEFS: list[dict[str, str]] = [
     {"id": "s13", "phase": "concluida", "title": "Concluída", "desc": "PR aprovado e mesclado", "type": "process"},
 ]
 
-# Sinais de controle que um handler pode retornar para a engine.
 CONTINUE = "continue"
-STOP = "stop"            # encerra o pipeline com erro/escalada
-GOTO_PREFIX = "goto:"    # ex.: "goto:s7" reinicia a partir da etapa s7 (retry)
+STOP = "stop"
+GOTO_PREFIX = "goto:"
 
 
 StepHandler = Callable[["RunContext"], Awaitable[Optional[str]]]
@@ -65,12 +66,9 @@ HANDLERS: dict[str, StepHandler] = {}
 
 
 def register(step_id: str) -> Callable[[StepHandler], StepHandler]:
-    """Decorator para um módulo de etapa registrar seu handler."""
-
     def deco(fn: StepHandler) -> StepHandler:
         HANDLERS[step_id] = fn
         return fn
-
     return deco
 
 
@@ -80,12 +78,12 @@ class RunContext:
     def __init__(self, task_input: TaskInput) -> None:
         self.task_input = task_input
         self.bus = EventBus()
-        self.workspace: Optional[Path] = None   # repo clonado (definido na task-05+)
-        self.task: Optional[asyncio.Task] = None  # handle da engine em background
+        self.workspace: Optional[Path] = None
+        self.task: Optional[asyncio.Task] = None
         self.stopped = False
         self._checkpoint: Optional[asyncio.Future] = None
-        self._cognitive_base: str = ""   # conteúdo buscado da URL de base cognitiva (s1)
-        self._agent_prompts: dict = {}   # skills customizadas por agente (UI)
+        self._cognitive_base: str = ""
+        self._agent_prompts: dict = {}
         self.run = RunState(
             task_id=task_input.task_id,
             title=task_input.title,
@@ -100,6 +98,46 @@ class RunContext:
                 for d in STEP_DEFS
             ],
         )
+
+    # ---- pasta de contexto (.md) ----
+    @property
+    def context_dir(self) -> Path:
+        d = RUNS_DIR / self.run.task_id / "context"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def save_context(self, name: str, content: str) -> Path:
+        """Grava um .md de contexto e emite evento para a UI."""
+        path = self.context_dir / name
+        path.write_text(content, encoding="utf-8")
+        self.run.outputs[f"_context:{name}"] = content
+        self.bus.publish({"type": "context", "name": name, "content": content})
+        return path
+
+    def read_context(self, name: str) -> str:
+        """Lê um .md de contexto (disco ou memória)."""
+        in_mem = self.run.outputs.get(f"_context:{name}")
+        if in_mem is not None:
+            return in_mem
+        path = RUNS_DIR / self.run.task_id / "context" / name
+        if path.exists():
+            return path.read_text(encoding="utf-8")
+        return ""
+
+    def list_context_files(self) -> list[dict[str, str]]:
+        """Lista os .md de contexto com nome e conteúdo."""
+        files = []
+        ctx = RUNS_DIR / self.run.task_id / "context"
+        if ctx.exists():
+            for f in sorted(ctx.iterdir()):
+                if f.is_file() and f.suffix == ".md":
+                    files.append({"name": f.name, "content": f.read_text(encoding="utf-8")})
+        # fallback: in-memory
+        if not files:
+            for key, val in self.run.outputs.items():
+                if key.startswith("_context:") and isinstance(val, str):
+                    files.append({"name": key.split(":", 1)[1], "content": val})
+        return files
 
     # ---- emissão de eventos ----
     def emit_run(self) -> None:
@@ -157,7 +195,6 @@ class RunContext:
         self.run.tokens += max(0, int(n))
         self.emit_run()
 
-    # ---- artefatos para abas da UI ----
     def emit_diff(self, diff_text: str) -> None:
         self.run.outputs["_diff"] = diff_text
         self.bus.publish({"type": "diff", "diff": diff_text})
@@ -178,13 +215,12 @@ class RunContext:
             return True
         return False
 
-    # ---- parada manual (botão 'Parar execução') ----
     def request_stop(self) -> None:
         self.stopped = True
         if self._checkpoint and not self._checkpoint.done():
             self._checkpoint.set_result({"decision": "stop"})
 
-    # ---- persistência de artefatos de handoff ----
+    # ---- persistência de artefatos JSON (uso interno da engine) ----
     def save_output(self, name: str, data: dict[str, Any]) -> Path:
         ensure_dirs()
         run_dir = RUNS_DIR / self.run.task_id
@@ -193,6 +229,21 @@ class RunContext:
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         self.run.outputs[name] = data
         return path
+
+    # ---- cleanup ao encerrar ----
+    def cleanup(self) -> None:
+        """Remove workspace, container Docker e arquivos de contexto do disco."""
+        from app.processes import docker_ops
+        if self.workspace and self.workspace.exists():
+            shutil.rmtree(self.workspace, ignore_errors=True)
+            self.workspace = None
+        docker_ops.cleanup(self.run.task_id)
+        ctx_dir = RUNS_DIR / self.run.task_id / "context"
+        if ctx_dir.exists():
+            shutil.rmtree(ctx_dir, ignore_errors=True)
+        run_dir = RUNS_DIR / self.run.task_id
+        if run_dir.exists():
+            shutil.rmtree(run_dir, ignore_errors=True)
 
 
 class PipelineEngine:
@@ -204,7 +255,7 @@ class PipelineEngine:
 
         order = [d["id"] for d in STEP_DEFS]
         i = 0
-        max_hops = 100  # proteção contra laços de retry
+        max_hops = 100
         hops = 0
         try:
             while i < len(order) and hops < max_hops:
@@ -221,8 +272,6 @@ class PipelineEngine:
                 step_id = order[i]
                 handler = HANDLERS.get(step_id)
                 if handler is None:
-                    # Etapa ainda não implementada nesta branch: deixa pendente e
-                    # segue (não encerra), para as fases futuras aparecerem na UI.
                     i += 1
                     continue
                 signal = await handler(ctx)
@@ -242,17 +291,17 @@ class PipelineEngine:
                 ctx.run.status = RunStatus.DONE
                 ctx.run.ended_at = time.time()
                 ctx.emit_run()
-        except Exception as exc:  # pragma: no cover - salvaguarda
+        except Exception as exc:
             ctx.run.status = RunStatus.ERROR
             ctx.run.ended_at = time.time()
             if ctx.run.steps:
                 ctx.log(order[min(i, len(order) - 1)], LogLevel.ERR, f"Erro inesperado: {exc}")
             ctx.emit_run()
         finally:
+            ctx.cleanup()
             ctx.bus.close()
 
 
-# ──────────────────────── registro de execuções ────────────────────────
 RUNS: dict[str, RunContext] = {}
 
 
@@ -268,6 +317,5 @@ def get_run(task_id: str) -> Optional[RunContext]:
 
 
 async def start_pipeline(ctx: RunContext) -> None:
-    """Dispara a engine em background (task asyncio)."""
     engine = PipelineEngine()
     await engine.run(ctx)

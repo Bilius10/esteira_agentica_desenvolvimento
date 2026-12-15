@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Esteira Agêntica Local</title>
-<link rel="stylesheet" href="/styles.css?v=4">
+<link rel="stylesheet" href="/styles.css?v=5">
 </head>
 <body>
 
@@ -132,12 +132,14 @@
       <div class="tab" data-tab="logs">Logs completos</div>
       <div class="tab" data-tab="ci">CI / GitHub</div>
       <div class="tab" data-tab="diff">Diff</div>
+      <div class="tab" data-tab="artifacts">Artefatos</div>
     </div>
 
     <div class="tab-content active" id="tab-pipeline"><div class="steps" id="stepsContainer"></div></div>
     <div class="tab-content" id="tab-logs"><div class="log-view" style="max-height:none; height:100%;" id="fullLogs"></div></div>
     <div class="tab-content" id="tab-ci"><div id="ciContainer"><div class="placeholder">Aguardando abertura do Pull Request para monitorar o CI...</div></div></div>
     <div class="tab-content" id="tab-diff"><div id="diffContainer"><div class="placeholder">Diff disponível após a etapa de codificação.</div></div></div>
+    <div class="tab-content" id="tab-artifacts"><div id="artifactsContainer"><div class="placeholder">Arquivos de contexto (.md) gerados pelos agentes aparecerão aqui.</div></div></div>
 
   </div>
 </div>
@@ -239,6 +241,6 @@
   </div>
 </div>
 
-<script src="/app.js?v=7"></script>
+<script src="/app.js?v=8"></script>
 </body>
 </html>

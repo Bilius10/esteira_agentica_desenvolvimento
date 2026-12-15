@@ -27,6 +27,7 @@ const state = {
   startMs: null,
   ci: null,
   diff: null,
+  artifacts: [],
   skillDefaults: {},      // {agente: system_prompt_default} vindo do backend
   cpActive: false,        // modal de checkpoint aberto?
 };
@@ -294,6 +295,7 @@ function handleEvent(ev) {
     case 'log':  applyLog(ev.step_id, ev.line); break;
     case 'ci':   state.ci = ev.ci; renderCI(); break;
     case 'diff': state.diff = ev.diff; renderDiff(); break;
+    case 'context': applyContext(ev.name, ev.content); break;
     case 'end':  if (state.es) state.es.close(); break;
   }
 }
@@ -666,3 +668,51 @@ function init() {
   $('runBtn').addEventListener('click', () => { state.running ? stopRun() : startRun(); });
 }
 document.addEventListener('DOMContentLoaded', init);
+
+/* ───────────────────────── artifacts (contexto .md) ───────────────────────── */
+function applyContext(name, content) {
+  const existing = state.artifacts.findIndex((a) => a.name === name);
+  if (existing >= 0) state.artifacts[existing].content = content;
+  else state.artifacts.push({ name, content });
+  renderArtifacts();
+}
+
+function renderArtifacts() {
+  const el = $('artifactsContainer');
+  if (!state.artifacts.length) {
+    el.innerHTML = '<div class="placeholder">Arquivos de contexto (.md) gerados pelos agentes aparecerão aqui.</div>';
+    return;
+  }
+  el.innerHTML = state.artifacts.map((a) => {
+    const icon = a.name.includes('analyst') ? '🔍' :
+                 a.name.includes('planner') ? '📋' :
+                 a.name.includes('coder') ? '💻' :
+                 a.name.includes('test') ? '🧪' : '📄';
+    const title = a.name.replace('.md', '').replace(/_/g, ' ');
+    return `
+      <div class="artifact-card">
+        <div class="artifact-header" data-artifact="${a.name}">
+          <span class="artifact-icon">${icon}</span>
+          <span class="artifact-title">${escapeHtml(title)}</span>
+          <span class="artifact-name">${escapeHtml(a.name)}</span>
+          <span class="artifact-chevron">▶</span>
+        </div>
+        <div class="artifact-body hidden" id="artifact-${a.name.replace('.', '-')}">
+          <pre class="artifact-content">${escapeHtml(a.content)}</pre>
+        </div>
+      </div>`;
+  }).join('');
+
+  el.querySelectorAll('.artifact-header').forEach((h) => {
+    h.addEventListener('click', () => {
+      const name = h.getAttribute('data-artifact');
+      const bodyId = 'artifact-' + name.replace('.', '-');
+      const body = $(bodyId);
+      const chevron = h.querySelector('.artifact-chevron');
+      if (body) {
+        body.classList.toggle('hidden');
+        if (chevron) chevron.classList.toggle('open', !body.classList.contains('hidden'));
+      }
+    });
+  });
+}
