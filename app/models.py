@@ -102,6 +102,22 @@ class PlanOutput(BaseModel):
     task_ref: str = ""
 
 
+class CoderOutput(BaseModel):
+    """``coder_output.json`` — saída da task-06 (Agent 3 → testes/Reviewer)."""
+
+    task_id: str
+    files_changed: list[str] = Field(default_factory=list)
+    tests_written: list[str] = Field(default_factory=list)
+    pr_description: str = ""
+    attempt: int = 1
+    test_result: str = "pending"
+    # Toolchain DECIDIDA pelo Coder: {name, build, test, format, lint} (argv).
+    # Consumida por s8 (testes) e s10 (lint) via toolchain.resolve().
+    toolchain: dict = Field(default_factory=dict)
+    cognitive_base: str = "agents/coder/CLAUDE.md"
+    task_ref: str = ""
+
+
 # ──────────────────────── estado de execução ────────────────────────
 class LogLine(BaseModel):
     ts: str
