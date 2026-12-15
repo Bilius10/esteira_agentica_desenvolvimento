@@ -397,3 +397,46 @@ select.input-field { cursor: pointer; }
 .drawer-row-info { flex: 1; }
 .drawer-row-name { font-size: 12px; color: var(--text); }
 .drawer-row-hint { font-size: 10px; color: var(--dim); margin-top: 2px; line-height: 1.4; }
+
+/* ───────────────────────── Artefatos (.md context files) ───────────────────────── */
+.artifact-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 8px;
+  overflow: hidden;
+}
+.artifact-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  cursor: pointer;
+  background: var(--card);
+  transition: background .15s;
+}
+.artifact-header:hover { background: var(--card-hover, #2a2a2a); }
+.artifact-icon { font-size: 16px; }
+.artifact-title { font-weight: 600; font-size: 13px; text-transform: capitalize; }
+.artifact-name { color: var(--muted); font-size: 11px; margin-left: auto; font-family: var(--mono); }
+.artifact-chevron {
+  font-size: 10px;
+  color: var(--muted);
+  transition: transform .2s;
+  margin-left: 8px;
+}
+.artifact-chevron.open { transform: rotate(90deg); }
+.artifact-body {
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+.artifact-body.hidden { display: none; }
+.artifact-content {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  color: var(--fg);
+  margin: 0;
+}
