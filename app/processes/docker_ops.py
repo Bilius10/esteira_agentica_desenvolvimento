@@ -1,6 +1,7 @@
 """Operações Docker determinísticas via subprocess."""
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -17,6 +18,10 @@ def run_cmd(args: list[str], cwd: Optional[Path] = None, timeout: int = 600) -> 
         return 127, f"comando não encontrado: {args[0]}"
     except subprocess.TimeoutExpired:
         return 124, f"timeout após {timeout}s: {' '.join(args)}"
+
+
+def docker_available() -> bool:
+    return shutil.which("docker") is not None
 
 
 def has_dockerfile(repo: Path) -> bool:

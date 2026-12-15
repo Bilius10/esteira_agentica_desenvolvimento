@@ -26,6 +26,15 @@ async def preparar_docker(ctx: RunContext) -> Optional[str]:
         ctx.set_status("s6b", StepStatus.DONE)
         return CONTINUE
 
+    # Verificar se Docker está instalado
+    if not docker_ops.docker_available():
+        ctx.log("s6b", LogLevel.ERR,
+                "Docker não está instalado neste ambiente. "
+                "Instale o Docker para que a esteira possa preparar o ambiente de execução.\n"
+                "Veja: https://docs.docker.com/engine/install/")
+        ctx.set_status("s6b", StepStatus.ERROR)
+        return STOP
+
     ctx.log("s6b", LogLevel.INFO, "Verificando Dockerfile no repositório...")
 
     if not docker_ops.has_dockerfile(ctx.workspace):
