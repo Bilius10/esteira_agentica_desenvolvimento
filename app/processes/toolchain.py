@@ -14,6 +14,35 @@ from typing import Optional
 _CMD_KEYS = ("build", "test", "format", "lint")
 
 
+def _find_in_subdir(repo: Path) -> Optional[dict]:
+    """Procura build files em subdiretórios de primeiro nível."""
+    if not repo or not repo.is_dir():
+        return None
+    for sub in sorted(repo.iterdir()):
+        if not sub.is_dir() or sub.name.startswith("."):
+            continue
+        if (sub / "pom.xml").exists():
+            prefix = sub.name
+            wrapper = f"./{prefix}/mvnw" if (sub / "mvnw").exists() else "mvn"
+            return {"name": "maven",
+                    "build": [wrapper, "compile", "-f", f"{prefix}/pom.xml"],
+                    "test": [wrapper, "test", "-f", f"{prefix}/pom.xml"],
+                    "format": None, "lint": None}
+        if (sub / "build.gradle").exists() or (sub / "build.gradle.kts").exists():
+            prefix = sub.name
+            wrapper = f"./{prefix}/gradlew" if (sub / "gradlew").exists() else "gradle"
+            return {"name": "gradle",
+                    "build": [wrapper, "-p", prefix, "build", "-x", "test"],
+                    "test": [wrapper, "-p", prefix, "test"],
+                    "format": None, "lint": None}
+        if (sub / "package.json").exists():
+            return {"name": "node",
+                    "build": ["npm", "run", "build", "--if-present", "--prefix", sub.name],
+                    "test": ["npm", "test", "--prefix", sub.name],
+                    "format": None, "lint": None}
+    return None
+
+
 def detect(repo: Path) -> Optional[dict]:
     """Detecta o toolchain. Retorna dict com nome + comandos, ou None."""
     def has(*names: str) -> bool:
@@ -49,6 +78,10 @@ def detect(repo: Path) -> Optional[dict]:
     if has("build.gradle", "build.gradle.kts"):
         return {"name": "gradle", "build": ["./gradlew", "build", "-x", "test"],
                 "test": ["./gradlew", "test"], "format": None, "lint": None}
+    # Procurar em subdiretórios comuns (api/, app/, backend/, server/, service/)
+    sub = _find_in_subdir(repo)
+    if sub:
+        return sub
     if has("Cargo.toml"):
         return {"name": "cargo", "build": ["cargo", "build"], "test": ["cargo", "test"],
                 "format": ["cargo", "fmt"], "lint": ["cargo", "clippy", "--fix", "--allow-dirty"]}

@@ -45,7 +45,7 @@ def _run_cmd(ctx: RunContext, cmd: list[str], timeout: int = 600) -> tuple[int, 
     docker_tag = getattr(ctx, "docker_build_tag", None)
     if docker_tag and ctx.workspace:
         from app.processes import docker_ops
-        return docker_ops.run_in_container(docker_tag, cmd, mount=ctx.workspace, timeout=timeout)
+        return docker_ops.run_in_container(docker_tag, cmd, cwd="/workspace", mount=ctx.workspace, timeout=timeout)
     from app.processes import git_ops
     return git_ops.run_cmd(cmd, cwd=ctx.workspace, timeout=timeout)
 

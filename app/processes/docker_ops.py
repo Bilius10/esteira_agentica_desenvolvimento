@@ -42,7 +42,7 @@ def run_in_container(tag: str, cmd: list[str], cwd: str = "/app",
                      timeout: int = 900) -> tuple[int, str]:
     args = ["docker", "run", "--rm", "-w", cwd]
     if mount:
-        args += ["-v", f"{mount}:/app"]
+        args += ["-v", f"{mount}:/workspace"]
     args.append(tag)
     args += cmd
     return run_cmd(args, timeout=timeout)
