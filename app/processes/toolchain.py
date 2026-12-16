@@ -23,17 +23,23 @@ def _find_in_subdir(repo: Path) -> Optional[dict]:
             continue
         if (sub / "pom.xml").exists():
             prefix = sub.name
-            wrapper = f"./{prefix}/mvnw" if (sub / "mvnw").exists() else "mvn"
-            return {"name": "maven",
-                    "build": [wrapper, "compile", "-f", f"{prefix}/pom.xml"],
-                    "test": [wrapper, "test", "-f", f"{prefix}/pom.xml"],
+            if (sub / "mvnw").exists():
+                build_cmd = ["sh", f"./{prefix}/mvnw", "compile", "-f", f"{prefix}/pom.xml"]
+                test_cmd  = ["sh", f"./{prefix}/mvnw", "test",    "-f", f"{prefix}/pom.xml"]
+            else:
+                build_cmd = ["mvn", "compile", "-f", f"{prefix}/pom.xml"]
+                test_cmd  = ["mvn", "test",    "-f", f"{prefix}/pom.xml"]
+            return {"name": "maven", "build": build_cmd, "test": test_cmd,
                     "format": None, "lint": None}
         if (sub / "build.gradle").exists() or (sub / "build.gradle.kts").exists():
             prefix = sub.name
-            wrapper = f"./{prefix}/gradlew" if (sub / "gradlew").exists() else "gradle"
-            return {"name": "gradle",
-                    "build": [wrapper, "-p", prefix, "build", "-x", "test"],
-                    "test": [wrapper, "-p", prefix, "test"],
+            if (sub / "gradlew").exists():
+                build_cmd = ["sh", f"./{prefix}/gradlew", "-p", prefix, "build", "-x", "test"]
+                test_cmd  = ["sh", f"./{prefix}/gradlew", "-p", prefix, "test"]
+            else:
+                build_cmd = ["gradle", "-p", prefix, "build", "-x", "test"]
+                test_cmd  = ["gradle", "-p", prefix, "test"]
+            return {"name": "gradle", "build": build_cmd, "test": test_cmd,
                     "format": None, "lint": None}
         if (sub / "package.json").exists():
             return {"name": "node",
