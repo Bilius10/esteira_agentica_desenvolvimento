@@ -28,17 +28,27 @@ def has_dockerfile(repo: Path) -> bool:
     return (repo / "Dockerfile").exists() or (repo / "dockerfile").exists()
 
 
-def build(repo: Path, tag: str) -> tuple[bool, str]:
-    code, out = run_cmd(["docker", "build", "-t", tag, "."], cwd=repo, timeout=600)
+def build(repo: Path, tag: str, target: Optional[str] = None) -> tuple[bool, str]:
+    args = ["docker", "build", "-t", tag]
+    if target:
+        args += ["--target", target]
+    args.append(".")
+    code, out = run_cmd(args, cwd=repo, timeout=600)
     return code == 0, out
 
 
 def run_in_container(tag: str, cmd: list[str], cwd: str = "/app",
+                     mount: Optional[Path] = None,
                      timeout: int = 900) -> tuple[int, str]:
-    args = ["docker", "run", "--rm", "-w", cwd, tag] + cmd
+    args = ["docker", "run", "--rm", "-w", cwd]
+    if mount:
+        args += ["-v", f"{mount}:/app"]
+    args.append(tag)
+    args += cmd
     return run_cmd(args, timeout=timeout)
 
 
 def cleanup(task_id: str) -> None:
     tag = f"esteira-{task_id[:12]}"
     run_cmd(["docker", "rmi", "-f", tag], timeout=30)
+    run_cmd(["docker", "rmi", "-f", f"{tag}-build"], timeout=30)

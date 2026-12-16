@@ -40,27 +40,39 @@ def _simulate_tests(ctx: RunContext) -> TestResult:
     )
 
 
+def _run_cmd(ctx: RunContext, cmd: list[str], timeout: int = 600) -> tuple[int, str]:
+    """Roda comando no Docker (se disponível) ou direto no host."""
+    docker_tag = getattr(ctx, "docker_build_tag", None)
+    if docker_tag and ctx.workspace:
+        from app.processes import docker_ops
+        return docker_ops.run_in_container(docker_tag, cmd, mount=ctx.workspace, timeout=timeout)
+    from app.processes import git_ops
+    return git_ops.run_cmd(cmd, cwd=ctx.workspace, timeout=timeout)
+
+
 def _real_tests(ctx: RunContext) -> TestResult:
     repo = ctx.workspace
-    # Usa a toolchain DECIDIDA pelo Coder (coder_output.json); detecção como fallback.
     coder = ctx.run.outputs.get("coder_output.json")
     tc = toolchain.resolve(coder, repo)
     if not tc or not tc.get("test"):
         return _simulate_tests(ctx)
-    from app.processes import git_ops
 
     name = tc.get("name", "desconhecida")
+    docker_tag = getattr(ctx, "docker_build_tag", None)
+    if docker_tag:
+        ctx.log("s8", LogLevel.INFO, f"Executando no container Docker: {docker_tag}")
+
     build_cmd = tc.get("build")
     if build_cmd:
         ctx.log("s8", LogLevel.INFO, f"$ {' '.join(build_cmd)}")
-        bcode, bout = git_ops.run_cmd(build_cmd, cwd=repo, timeout=600)
+        bcode, bout = _run_cmd(ctx, build_cmd, timeout=600)
         if bcode != 0:
             ctx.log("s8", LogLevel.ERR, "Build falhou")
             return TestResult(task_id=ctx.run.task_id, status="build_error", build_ok=False,
                               errors=[bout.strip()[:500]], raw_output=bout[-4000:], toolchain=name)
         ctx.log("s8", LogLevel.OK, "Build OK")
     ctx.log("s8", LogLevel.INFO, f"$ {' '.join(tc['test'])}")
-    tcode, tout = git_ops.run_cmd(tc["test"], cwd=repo, timeout=900)
+    tcode, tout = _run_cmd(ctx, tc["test"], timeout=900)
     cov = toolchain.parse_coverage(tout)
     status = "pass" if tcode == 0 else "fail"
     return TestResult(
