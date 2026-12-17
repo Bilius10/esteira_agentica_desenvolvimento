@@ -15,7 +15,7 @@ from app.config import WEB_DIR, ensure_dirs, settings
 from app.models import TaskInput, TaskInputRequest
 from app.pipeline import steps  # noqa: F401
 from app.pipeline.agents.base import is_simulated
-from app.pipeline.engine import STEP_DEFS, create_run, get_run, start_pipeline
+from app.pipeline.engine import create_run, get_run, start_pipeline
 
 app = FastAPI(title="Esteira Agêntica Local", version="0.2.0")
 
@@ -67,66 +67,6 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
     data = json.loads(ctx.run.model_dump_json())
     data["last_event_id"] = ctx.bus._seq
     return JSONResponse(data)
-
-
-@app.post("/api/runs/{task_id}/resume/{step_id}")
-async def resume_endpoint(task_id: str, step_id: str) -> JSONResponse:
-    """Reexecuta a esteira a partir de uma etapa específica.
-
-    Cria um novo run reaproveitando o workspace do anterior. As etapas ANTERIORES
-    ao ponto escolhido são preservadas como já concluídas; a etapa escolhida e
-    todas as seguintes voltam a "aguardando" e são refeitas.
-    """
-    old_ctx = get_run(task_id)
-    if old_ctx is None:
-        raise HTTPException(status_code=404, detail="run não encontrado")
-    order = [d["id"] for d in STEP_DEFS]
-    if step_id not in order:
-        raise HTTPException(status_code=400, detail="step_id inválido")
-
-    old = old_ctx.task_input
-    new_input = TaskInput(
-        title=old.title, description=old.description, attachments=old.attachments,
-        repo_url=old.repo_url, base_branch=old.base_branch, model=old.model,
-        effort=old.effort, cognitive_base_url=old.cognitive_base_url,
-        agent_prompts=old.agent_prompts, settings=old.settings,
-    )
-    ctx = create_run(new_input)
-
-    # Herda workspace existente (preservado por não ter sido deletado em erro)
-    if old_ctx.workspace and old_ctx.workspace.exists():
-        ctx.workspace = old_ctx.workspace
-
-    # Copia outputs e contextos do run anterior
-    ctx.run.outputs.update({
-        k: v for k, v in old_ctx.run.outputs.items()
-        if not k.startswith("_") or k.startswith("_context:")
-    })
-    ctx._cognitive_base = old_ctx._cognitive_base
-    ctx._agent_prompts = old_ctx._agent_prompts
-
-    # Preserva as etapas ANTERIORES ao ponto de reexecução com o estado que já
-    # tinham (status/logs/tempos), para aparecerem como concluídas. A etapa
-    # escolhida e as seguintes continuam "aguardando" e serão refeitas.
-    start_idx = order.index(step_id)
-    prior_ids = set(order[:start_idx])
-    old_by_id = {s.id: s for s in old_ctx.run.steps}
-    for step in ctx.run.steps:
-        src = old_by_id.get(step.id)
-        if step.id in prior_ids and src is not None:
-            step.status = src.status
-            step.logs = list(src.logs)
-            step.extra = dict(src.extra)
-            step.started_at = src.started_at
-            step.ended_at = src.ended_at
-            step.attempt = src.attempt
-
-    ctx.start_at = step_id
-    ctx.task = asyncio.create_task(start_pipeline(ctx))
-    return JSONResponse({
-        "task_id": new_input.task_id,
-        "task_input": json.loads(new_input.model_dump_json()),
-    })
 
 
 @app.post("/api/runs/{task_id}/stop")

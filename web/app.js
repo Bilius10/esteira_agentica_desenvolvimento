@@ -391,11 +391,6 @@ function stepCardEl(step) {
   if (step.extra && step.extra.fail_badge) flag = `<div class="step-flag flag-fail">FALHA</div>`;
   if (st === 'running' && step.attempt > 1) flag = `<div class="step-flag flag-retry">attempt ${step.attempt}</div>`;
 
-  const canRerun = (st === 'done' || st === 'error') && state.taskId && !state.running;
-  const resumeBtn = canRerun
-    ? `<button class="btn-resume-step" data-resume-step="${step.id}" title="Reexecutar a esteira a partir desta etapa">🔁 Reexecutar</button>`
-    : '';
-
   const card = document.createElement('div');
   card.className = 'step-card ' + st;
   card.innerHTML = `
@@ -406,7 +401,6 @@ function stepCardEl(step) {
         <div class="step-desc">${step.desc}</div>
       </div>
       ${flag}
-      ${resumeBtn}
       <div class="step-badge ${b.cls}">${b.label}</div>
       <div class="step-time">${time}</div>
       ${hasBody ? `<div class="step-chevron ${open ? 'open' : ''}">▶</div>` : '<div style="width:16px"></div>'}
@@ -622,29 +616,6 @@ function setupCheckpointModal() {
     if (step && step.extra && step.extra.checkpoint) openCheckpointModal(step);
   });
 
-  // Retomar pipeline a partir de um step com erro.
-  document.addEventListener('click', async (e) => {
-    const btn = e.target.closest('[data-resume-step]');
-    if (!btn || state.running || !state.taskId) return;
-    const stepId = btn.getAttribute('data-resume-step');
-    let res;
-    try { res = await fetch('/api/runs/' + state.taskId + '/resume/' + stepId, { method: 'POST' }); }
-    catch (err) { return; }
-    if (!res.ok) return;
-    const data = await res.json();
-
-    state.ci = null; state.diff = null; state.artifacts = [];
-    state.taskId = data.task_id;
-    $('topTaskName').textContent = data.task_input.title || '';
-    setFormEnabled(false);
-    setRunning(true);
-
-    const snap = await (await fetch('/api/runs/' + state.taskId)).json();
-    state.steps = snap.steps; state.logs = {};
-    snap.steps.forEach((s) => { state.logs[s.id] = s.logs || []; });
-    renderSteps(); updateStats();
-    openEventStream(snap.last_event_id || 0);
-  });
 }
 
 /* ───────────────────────── misc ───────────────────────── */

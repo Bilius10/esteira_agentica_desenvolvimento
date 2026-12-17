@@ -44,11 +44,15 @@ async def push_pr(ctx: RunContext) -> Optional[str]:
     base = ctx.task_input.base_branch
 
     if settings.execute and ctx.workspace is not None:
-        ctx.log("s11", LogLevel.INFO, f"$ git add {' '.join(files) if files else '-A'}")
+        ctx.log("s11", LogLevel.INFO, "$ git add -A")
         ctx.log("s11", LogLevel.INFO, f'$ git commit -m "{title}"')
-        ok, out = git_ops.add_commit(ctx.workspace, files, title)
-        if not ok and "nothing to commit" not in out.lower():
-            ctx.log("s11", LogLevel.ERR, f"Falha no commit: {out.strip()[:200]}")
+        ok, out = git_ops.add_commit(ctx.workspace, [], title)
+        if not ok:
+            if "nothing to commit" in out.lower():
+                ctx.log("s11", LogLevel.ERR,
+                        "Nenhuma alteração encontrada para commitar — verifique se o Coder escreveu os arquivos no workspace correto.")
+            else:
+                ctx.log("s11", LogLevel.ERR, f"Falha no commit: {out.strip()[:200]}")
             ctx.set_status("s11", StepStatus.ERROR)
             return STOP
         sha = git_ops.head_sha(ctx.workspace)

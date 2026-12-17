@@ -256,10 +256,10 @@ class RunContext:
 
     # ---- cleanup ao encerrar ----
     def cleanup(self) -> None:
-        """Preserva o workspace (permite reexecutar a esteira a partir de qualquer
-        etapa, reaproveitando o repositório clonado); limpa apenas o Docker."""
         from app.processes import docker_ops
         docker_ops.cleanup(self.run.task_id)
+        if self.workspace and self.workspace.exists():
+            shutil.rmtree(self.workspace, ignore_errors=True)
 
 
 class PipelineEngine:
