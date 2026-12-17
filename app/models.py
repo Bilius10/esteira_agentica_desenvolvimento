@@ -133,6 +133,30 @@ class TestResult(BaseModel):
     toolchain: str = ""
 
 
+class ReviewOutput(BaseModel):
+    """``review_output.json`` — saída da task-08 quando completo."""
+
+    task_id: str
+    complete: bool = True
+    attempt: int = 1
+    gaps: list[str] = Field(default_factory=list)
+    pr_description: str = ""
+    verified_files: list[str] = Field(default_factory=list)
+    cognitive_base: str = "agents/reviewer/CLAUDE.md"
+    task_ref: str = ""
+
+
+class DeltaTask(BaseModel):
+    """``delta_task.json`` — saída da task-08 no retry (Agent 4 → Agent 3)."""
+
+    task_id: str
+    attempt: int
+    gaps: list[str] = Field(default_factory=list)
+    files_to_revisit: list[str] = Field(default_factory=list)
+    original_plan_ref: str = "plan_output.json"
+    task_ref: str = ""
+
+
 # ──────────────────────── estado de execução ────────────────────────
 class LogLine(BaseModel):
     ts: str

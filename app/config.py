@@ -50,6 +50,15 @@ class Settings:
     # Apenas a suíte de testes desliga isto (conftest) para rodar offline.
     execute: bool = os.environ.get("ESTEIRA_EXECUTE", "1").strip() in ("1", "true", "yes")
 
+    # Demo: nº de tentativas iniciais que "falham" nos testes simulados, para
+    # exercitar o laço de retry do Reviewer na UI. 0 = sempre passa.
+    force_fail: int = int(os.environ.get("ESTEIRA_FORCE_FAIL", "0") or "0")
+
+    @property
+    def simulated(self) -> bool:
+        """Quando não há chave da Anthropic, os agentes rodam em modo simulado."""
+        return not os.environ.get("ANTHROPIC_API_KEY", "").strip()
+
 settings = Settings()
 
 
