@@ -3,16 +3,42 @@
 Detecta o toolchain, executa build + testes e produz ``test_result.json`` (que
 alimenta o Reviewer). Falha de teste não interrompe a esteira — o resultado
 segue para o Reviewer decidir sobre retry.
+
+Quando algo falha, o objetivo é SEMPRE devolver ao usuário o motivo real
+(linhas de erro do runner), nunca uma mensagem genérica ou um resultado
+simulado.
 """
 from __future__ import annotations
 
 import json
+import re
 from typing import Optional
 
 from app.config import settings
 from app.models import LogLevel, StepStatus, TestResult
 from app.pipeline.engine import CONTINUE, RunContext, register
 from app.processes import toolchain
+
+# Linhas que indicam a causa real de uma falha (compile/test/contexto).
+_ERROR_MARKERS = (
+    "[ERROR]",
+    "BUILD FAILURE",
+    "FAILED",
+    "<<< ERROR",
+    "<<< FAILURE",
+    "AssertionError",
+    "Caused by:",
+    "Failed to load ApplicationContext",
+    "No tests were executed",
+    "Exception",
+    "Error:",
+    "error:",
+    "E   ",          # pytest
+    "panic:",        # go
+)
+
+# Quantas linhas de erro mostrar no log da UI (o raw_output completo vai no JSON).
+_MAX_ERR_LINES = 10
 
 
 def _guess_toolchain_name(ctx: RunContext) -> str:
@@ -40,6 +66,48 @@ def _simulate_tests(ctx: RunContext) -> TestResult:
     )
 
 
+def _extract_error_lines(output: str) -> list[str]:
+    """Seleciona as linhas de erro mais relevantes do output do runner.
+
+    Mantém a ordem, remove duplicatas e limita a ``_MAX_ERR_LINES``. Se nada
+    casar com os marcadores, devolve as últimas linhas não vazias (fallback).
+    """
+    picked: list[str] = []
+    seen: set[str] = set()
+    for raw in output.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if any(marker in line for marker in _ERROR_MARKERS):
+            if stripped not in seen:
+                seen.add(stripped)
+                picked.append(stripped)
+
+    if picked:
+        return picked[-_MAX_ERR_LINES:]
+
+    # Fallback: nenhuma linha marcada — devolve o final do output cru.
+    tail = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    return tail[-_MAX_ERR_LINES:]
+
+
+def _parse_test_counts(output: str) -> tuple[int, int]:
+    """Soma ``Tests run: X, Failures: Y, Errors: Z`` do output do Maven/Surefire.
+
+    Retorna ``(tests_run, tests_failed)``. Para runners sem esse formato
+    (pytest/go/jest) devolve ``(0, 0)`` — nesse caso o status ainda reflete o
+    exit code e as linhas de erro vêm de ``_extract_error_lines``.
+    """
+    total_run = total_failed = 0
+    for m in re.finditer(
+        r"Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+)", output
+    ):
+        total_run += int(m.group(1))
+        total_failed += int(m.group(2)) + int(m.group(3))
+    return total_run, total_failed
+
+
 def _run_cmd(ctx: RunContext, cmd: list[str], timeout: int = 600) -> tuple[int, str]:
     """Roda comando no Docker (se disponível) ou direto no host."""
     docker_tag = getattr(ctx, "docker_build_tag", None)
@@ -55,7 +123,15 @@ def _real_tests(ctx: RunContext) -> TestResult:
     coder = ctx.run.outputs.get("coder_output.json")
     tc = toolchain.resolve(coder, repo)
     if not tc or not tc.get("test"):
-        return _simulate_tests(ctx)
+        # Sem toolchain de teste resolvível: não dá para rodar nada de verdade.
+        # NÃO simulamos sucesso — isso mascararia a realidade. Reportamos falha
+        # explícita para o usuário/Reviewer decidirem.
+        return TestResult(
+            task_id=ctx.run.task_id, status="build_error", build_ok=False,
+            errors=["Toolchain de testes não detectada — nenhum comando de teste "
+                    "para executar (ver detecção em app/processes/toolchain.py)."],
+            raw_output="", toolchain=(tc or {}).get("name", "desconhecida"),
+        )
 
     name = tc.get("name", "desconhecida")
     docker_tag = getattr(ctx, "docker_build_tag", None)
@@ -67,19 +143,54 @@ def _real_tests(ctx: RunContext) -> TestResult:
         ctx.log("s8", LogLevel.INFO, f"$ {' '.join(build_cmd)}")
         bcode, bout = _run_cmd(ctx, build_cmd, timeout=600)
         if bcode != 0:
-            ctx.log("s8", LogLevel.ERR, "Build falhou")
-            return TestResult(task_id=ctx.run.task_id, status="build_error", build_ok=False,
-                              errors=[bout.strip()[:500]], raw_output=bout[-4000:], toolchain=name)
+            return TestResult(
+                task_id=ctx.run.task_id, status="build_error", build_ok=False,
+                errors=_extract_error_lines(bout), raw_output=bout[-4000:], toolchain=name,
+            )
         ctx.log("s8", LogLevel.OK, "Build OK")
+
     ctx.log("s8", LogLevel.INFO, f"$ {' '.join(tc['test'])}")
     tcode, tout = _run_cmd(ctx, tc["test"], timeout=900)
     cov = toolchain.parse_coverage(tout)
-    status = "pass" if tcode == 0 else "fail"
+
+    if tcode != 0:
+        t_run, t_failed = _parse_test_counts(tout)
+        return TestResult(
+            task_id=ctx.run.task_id, status="fail", build_ok=True,
+            coverage=cov, tests_run=t_run, tests_passed=max(t_run - t_failed, 0),
+            tests_failed=t_failed, errors=_extract_error_lines(tout),
+            raw_output=tout[-4000:], toolchain=name,
+        )
+
+    t_run, t_failed = _parse_test_counts(tout)
     return TestResult(
-        task_id=ctx.run.task_id, status=status, build_ok=True,
-        coverage=cov, errors=[] if tcode == 0 else [tout.strip()[-500:]],
-        raw_output=tout[-4000:], toolchain=name,
+        task_id=ctx.run.task_id, status="pass", build_ok=True,
+        coverage=cov, tests_run=t_run, tests_passed=t_run, tests_failed=t_failed,
+        errors=[], raw_output=tout[-4000:], toolchain=name,
     )
+
+
+def _log_failure(ctx: RunContext, result: TestResult) -> None:
+    """Emite no log da UI o motivo real da falha, linha a linha."""
+    if result.status == "build_error":
+        headline = "Build falhou"
+    elif result.tests_failed > 0:
+        total = f" de {result.tests_run}" if result.tests_run else ""
+        headline = f"{result.tests_failed}{total} teste(s) falharam"
+    elif result.tests_run == 0:
+        # Exit code != 0 mas nenhum teste chegou a rodar: erro ao iniciar a
+        # suíte (ex.: contexto Spring não sobe, dependência externa indisponível).
+        headline = "Nenhum teste concluiu — erro ao iniciar a suíte (detalhes abaixo)"
+    else:
+        headline = "Testes falharam"
+    ctx.log("s8", LogLevel.ERR, headline)
+
+    if result.errors:
+        for line in result.errors[:_MAX_ERR_LINES]:
+            ctx.log("s8", LogLevel.ERR, line)
+    else:
+        ctx.log("s8", LogLevel.WARN,
+                "Sem detalhes capturados do runner — ver raw_output em test_result.json")
 
 
 @register("s8")
@@ -101,8 +212,7 @@ async def rodar_testes(ctx: RunContext) -> Optional[str]:
         ctx.log("s8", LogLevel.OK, f"Cobertura: {result.coverage}% (lines)")
         ctx.set_status("s8", StepStatus.DONE)
     else:
-        label = "Build falhou" if result.status == "build_error" else f"{result.tests_failed} teste(s) falharam"
-        ctx.log("s8", LogLevel.ERR, label)
+        _log_failure(ctx, result)
         ctx.set_extra("s8", {"fail_badge": True})
         ctx.set_status("s8", StepStatus.ERROR)  # não interrompe — segue para o Reviewer
 
