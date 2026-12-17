@@ -11,7 +11,9 @@ import asyncio
 import json
 from typing import Optional
 
+from app.config import settings
 from app.models import DeltaTask, LogLevel, ReviewOutput, StepStatus
+from app.pipeline.retry import retry_agent_call
 from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
@@ -56,9 +58,17 @@ async def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict
         )
         # Offload só da chamada bloqueante do CLI; as emissões (add_tokens/log)
         # ficam no event loop, pois a fila do SSE não é thread-safe.
-        result = await asyncio.to_thread(
-            run_agent, ctx.task_input.model, system, user,
-            effort=ctx.task_input.effort,
+        result = await retry_agent_call(
+            lambda: asyncio.to_thread(
+                run_agent, ctx.task_input.model, system, user,
+                effort=ctx.task_input.effort,
+            ),
+            max_attempts=settings.max_retries,
+            wait_s=settings.retry_wait_s,
+            on_retry=lambda a, m, w: ctx.log(
+                "s9", LogLevel.WARN,
+                f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
+            ),
         )
         ctx.add_tokens(result.total_tokens)
         data = extract_json(result.text) or {}

@@ -11,7 +11,9 @@ import json
 import re
 from typing import Optional
 
+from app.config import settings
 from app.models import LogLevel, PlanOutput, PlanStep, StepStatus
+from app.pipeline.retry import retry_agent_call
 from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
@@ -144,8 +146,16 @@ async def planejar(ctx: RunContext) -> Optional[str]:
         tokens = estimate_tokens(json.dumps(analyst), json.dumps(data))
     else:
         try:
-            data, tokens = await asyncio.to_thread(
-                _run_plan_real, ctx, analyst_md or json.dumps(analyst, indent=2), feedback)
+            data, tokens = await retry_agent_call(
+                lambda: asyncio.to_thread(
+                    _run_plan_real, ctx, analyst_md or json.dumps(analyst, indent=2), feedback),
+                max_attempts=settings.max_retries,
+                wait_s=settings.retry_wait_s,
+                on_retry=lambda a, m, w: ctx.log(
+                    "s4", LogLevel.WARN,
+                    f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
+                ),
+            )
             if not data.get("steps"):
                 data = _simulate_plan(ctx, analyst, feedback)
         except Exception as exc:

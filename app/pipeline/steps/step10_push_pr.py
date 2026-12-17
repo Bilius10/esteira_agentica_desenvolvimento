@@ -12,6 +12,7 @@ from typing import Optional
 from app.config import settings
 from app.models import LogLevel, PrResult, StepStatus
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
+from app.pipeline.retry import retry_git
 from app.processes import git_ops, github
 
 
@@ -52,7 +53,15 @@ async def push_pr(ctx: RunContext) -> Optional[str]:
             return STOP
         sha = git_ops.head_sha(ctx.workspace)
         ctx.log("s11", LogLevel.INFO, f"$ git push origin {branch}")
-        pok, pout = git_ops.push(ctx.workspace, branch)
+        pok, pout = retry_git(
+            lambda: git_ops.push(ctx.workspace, branch),
+            max_attempts=settings.max_retries,
+            wait_s=settings.retry_git_wait_s,
+            on_retry=lambda a, m, w: ctx.log(
+                "s11", LogLevel.WARN,
+                f"Push falhou (rede) — aguardando {w:.0f}s (tentativa {a}/{m})",
+            ),
+        )
         if not pok:
             ctx.log("s11", LogLevel.ERR, f"Falha no push: {pout.strip()[:200]}")
             ctx.set_status("s11", StepStatus.ERROR)

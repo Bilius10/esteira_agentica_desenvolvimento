@@ -57,6 +57,13 @@ class Settings:
     # Demo: força o CI simulado a falhar (para exercitar o desfecho de erro).
     force_ci_fail: bool = os.environ.get("ESTEIRA_CI_FAIL", "0").strip() in ("1", "true", "yes")
 
+    # Retry: número máximo de tentativas para erros transientes (LLM e git).
+    max_retries: int = int(os.environ.get("ESTEIRA_MAX_RETRIES", "3") or "3")
+    # Retry: espera (s) entre tentativas por quota/rate-limit do LLM (pode ser longo).
+    retry_wait_s: float = float(os.environ.get("ESTEIRA_RETRY_WAIT_S", "60") or "60")
+    # Retry: espera (s) entre tentativas por erro de rede em ops git/gh (curto).
+    retry_git_wait_s: float = float(os.environ.get("ESTEIRA_RETRY_GIT_WAIT_S", "10") or "10")
+
     # Intervalo de polling do CI (segundos) no modo real.
     ci_poll_interval: float = float(os.environ.get("ESTEIRA_CI_POLL", "10") or "10")
 

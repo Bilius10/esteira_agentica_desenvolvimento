@@ -12,6 +12,7 @@ from typing import Optional
 
 from app.config import settings
 from app.models import AnalystOutput, LogLevel, StepStatus
+from app.pipeline.retry import retry_agent_call
 from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
@@ -103,7 +104,15 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
         tokens = estimate_tokens(ti.title, ti.description, json.dumps(data))
     else:
         try:
-            data, tokens = await asyncio.to_thread(_run_analyst_real, ctx)
+            data, tokens = await retry_agent_call(
+                lambda: asyncio.to_thread(_run_analyst_real, ctx),
+                max_attempts=settings.max_retries,
+                wait_s=settings.retry_wait_s,
+                on_retry=lambda a, m, w: ctx.log(
+                    "s2", LogLevel.WARN,
+                    f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
+                ),
+            )
             if not data.get("impacted_files"):
                 data = _simulate_analyst(ctx)
         except Exception as exc:

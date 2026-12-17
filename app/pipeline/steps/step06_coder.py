@@ -11,7 +11,9 @@ import json
 from pathlib import Path
 from typing import Optional
 
+from app.config import settings
 from app.models import CoderOutput, LogLevel, StepStatus
+from app.pipeline.retry import retry_agent_call
 from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
@@ -133,8 +135,16 @@ async def codar(ctx: RunContext) -> Optional[str]:
         tokens = estimate_tokens(json.dumps(plan), *[f["content"] for f in files])
     else:
         try:
-            files, pr, chosen, tokens = await asyncio.to_thread(
-                _run_coder_real, ctx, planner_md or json.dumps(plan, indent=2), plan, detected or {})
+            files, pr, chosen, tokens = await retry_agent_call(
+                lambda: asyncio.to_thread(
+                    _run_coder_real, ctx, planner_md or json.dumps(plan, indent=2), plan, detected or {}),
+                max_attempts=settings.max_retries,
+                wait_s=settings.retry_wait_s,
+                on_retry=lambda a, m, w: ctx.log(
+                    "s7", LogLevel.WARN,
+                    f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
+                ),
+            )
             if not files:
                 files, pr = _simulate_coder(ctx, plan)
         except Exception as exc:

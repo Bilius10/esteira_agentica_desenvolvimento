@@ -14,6 +14,7 @@ from typing import Optional
 from app.config import WORKSPACES_DIR, settings
 from app.models import LogLevel, StepStatus
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
+from app.pipeline.retry import retry_git
 from app.processes import git_ops
 
 
@@ -35,7 +36,15 @@ async def criar_branch(ctx: RunContext) -> Optional[str]:
         if ctx.workspace is None:
             dest = WORKSPACES_DIR / ctx.run.task_id
             ctx.log("s6", LogLevel.INFO, f"$ git clone {ctx.task_input.repo_url} {dest.name}")
-            ok, out = git_ops.clone(ctx.task_input.repo_url, dest)
+            ok, out = retry_git(
+                lambda: git_ops.clone(ctx.task_input.repo_url, dest),
+                max_attempts=settings.max_retries,
+                wait_s=settings.retry_git_wait_s,
+                on_retry=lambda a, m, w: ctx.log(
+                    "s6", LogLevel.WARN,
+                    f"Clone falhou (rede) — aguardando {w:.0f}s (tentativa {a}/{m})",
+                ),
+            )
             if not ok:
                 ctx.log("s6", LogLevel.ERR, f"Falha ao clonar: {out.strip()[:300]}")
                 ctx.set_status("s6", StepStatus.ERROR)
