@@ -256,12 +256,9 @@ class RunContext:
 
     # ---- cleanup ao encerrar ----
     def cleanup(self) -> None:
-        """Remove workspace somente em runs concluídos; em erros preserva para resume."""
+        """Preserva o workspace (permite reexecutar a esteira a partir de qualquer
+        etapa, reaproveitando o repositório clonado); limpa apenas o Docker."""
         from app.processes import docker_ops
-        if (self.workspace and self.workspace.exists()
-                and self.run.status.value == "done"):
-            shutil.rmtree(self.workspace, ignore_errors=True)
-            self.workspace = None
         docker_ops.cleanup(self.run.task_id)
 
 
@@ -298,7 +295,6 @@ class PipelineEngine:
                     i += 1
                     continue
                 signal = await handler(ctx)
-                _save_run_state(ctx)
                 if signal and signal.startswith(GOTO_PREFIX):
                     target = signal[len(GOTO_PREFIX):]
                     if target in order:
@@ -333,107 +329,11 @@ class PipelineEngine:
                 ctx.log(order[min(i, len(order) - 1)], LogLevel.ERR, f"Erro inesperado: {exc}")
             ctx.emit_run()
         finally:
-            _save_run_state(ctx)
             ctx.cleanup()
             ctx.bus.close()
 
 
 RUNS: dict[str, RunContext] = {}
-
-
-# ──────────────────────────── persistência ────────────────────────────
-
-def _save_run_state(ctx: RunContext) -> None:
-    """Serializa o estado atual do run para data/runs/<task_id>/run_state.json."""
-    try:
-        run_dir = RUNS_DIR / ctx.run.task_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        state = {
-            "task_input": json.loads(ctx.task_input.model_dump_json()),
-            "run": json.loads(ctx.run.model_dump_json()),
-            "workspace_path": str(ctx.workspace) if ctx.workspace else None,
-        }
-        (run_dir / "run_state.json").write_text(
-            json.dumps(state, ensure_ascii=False), encoding="utf-8"
-        )
-    except Exception:
-        pass  # nunca deixar uma falha de IO derrubar o pipeline
-
-
-def _replay_into_bus(ctx: RunContext) -> None:
-    """Popula o EventBus com o histórico reconstituído do estado carregado do disco.
-
-    Clientes que conectam via SSE em um run histórico recebem o replay completo
-    (Last-Event-ID=0 no subscribe) e conseguem reconstruir a UI normalmente.
-    """
-    bus = ctx.bus
-    bus.publish({"type": "run", "run": ctx._run_summary()})
-    for step in ctx.run.steps:
-        step_dict = json.loads(step.model_dump_json())
-        bus.publish({"type": "step", "step": step_dict})
-        for line in step.logs:
-            bus.publish({
-                "type": "log", "step_id": step.id,
-                "line": json.loads(line.model_dump_json()),
-            })
-    diff = ctx.run.outputs.get("_diff")
-    if diff:
-        bus.publish({"type": "diff", "diff": diff})
-    ci = ctx.run.outputs.get("_ci")
-    if ci:
-        bus.publish({"type": "ci", "ci": ci})
-    bus.close()
-
-
-def load_persisted_runs() -> None:
-    """Carrega de disco os runs de execuções anteriores e os coloca em RUNS.
-
-    Chamado no startup do servidor. Runs que estavam RUNNING quando o processo
-    morreu são marcados como ERROR (interrompidos).
-    """
-    from app.models import RunStatus, StepStatus  # local para evitar ciclo
-
-    if not RUNS_DIR.exists():
-        return
-    for run_dir in sorted(RUNS_DIR.iterdir()):
-        if not run_dir.is_dir():
-            continue
-        state_file = run_dir / "run_state.json"
-        if not state_file.exists():
-            continue
-        try:
-            data = json.loads(state_file.read_text(encoding="utf-8"))
-            task_input = TaskInput.model_validate(data["task_input"])
-            run_state = RunState.model_validate(data["run"])
-
-            if run_state.task_id in RUNS:
-                continue  # run ativo já registrado
-
-            # Runs interrompidos no meio → marca como ERROR
-            if run_state.status == RunStatus.RUNNING:
-                run_state.status = RunStatus.ERROR
-                for step in run_state.steps:
-                    if step.status == StepStatus.RUNNING:
-                        step.status = StepStatus.ERROR
-
-            ctx = object.__new__(RunContext)
-            ctx.task_input = task_input
-            ctx.run = run_state
-            ctx.bus = EventBus()
-            ctx.workspace = None
-            ctx.task = None
-            ctx.stopped = True
-            ctx._checkpoint = None
-            ctx._cognitive_base = ""
-            ctx._agent_prompts = {}
-            ctx.start_at = None
-            wp = data.get("workspace_path")
-            ctx.workspace = Path(wp) if wp else None
-
-            _replay_into_bus(ctx)
-            RUNS[task_input.task_id] = ctx
-        except Exception:
-            pass  # arquivo corrompido; ignora silenciosamente
 
 
 def create_run(task_input: TaskInput) -> RunContext:
