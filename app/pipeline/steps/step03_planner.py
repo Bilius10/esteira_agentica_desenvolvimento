@@ -1,7 +1,8 @@
 """Task-03 · Etapa ④ Planejamento (Agent 2: Planner).
 
-Sessão isolada: recebe o ``analyst_context.md`` (via path) + base cognitiva
-própria e produz o ``planner_context.md``.
+Sessão isolada: recebe o conteúdo do ``analyst_context.md`` (injetado no prompt,
+com o nome do arquivo de origem) + base cognitiva própria e produz o
+``planner_context.md``.
 """
 from __future__ import annotations
 
@@ -105,7 +106,7 @@ def _run_plan_real(ctx: RunContext, analyst_md: str, feedback: str = "") -> tupl
     )
     fb = f"\n\nFeedback do usuário no checkpoint (replaneje atendendo-o): {feedback}" if feedback else ""
     user = (
-        "## Contexto do Analyst\n\n"
+        "## Contexto do Analyst (origem: analyst_context.md)\n\n"
         + analyst_md
         + cb_section
         + "\nProduza o plan_output.json conforme sua base cognitiva." + fb

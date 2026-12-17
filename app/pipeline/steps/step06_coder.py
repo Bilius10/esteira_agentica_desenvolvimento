@@ -1,7 +1,8 @@
 """Task-06 · Etapa ⑦ Codar + testes unitários (Agent 3: Coder).
 
-Sessão isolada: recebe o ``planner_context.md`` (via path) + base cognitiva
-própria e implementa os arquivos + testes, produzindo ``coder_context.md``.
+Sessão isolada: recebe o conteúdo do ``planner_context.md`` (injetado no prompt,
+com o nome do arquivo de origem) + base cognitiva própria e implementa os
+arquivos + testes, produzindo ``coder_context.md``.
 """
 from __future__ import annotations
 
@@ -73,7 +74,7 @@ def _run_coder_real(ctx: RunContext, planner_md: str, plan: dict, detected: dict
         if cognitive_base else ""
     )
     user = (
-        "## Contexto do Planner\n\n"
+        "## Contexto do Planner (origem: planner_context.md)\n\n"
         + planner_md
         + cb_section
         + "\n\n## Toolchain detectada no repositório (palpite — ajuste se necessário)\n```json\n"

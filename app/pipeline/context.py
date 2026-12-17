@@ -1,7 +1,8 @@
 """Geração de arquivos .md de contexto para handoff entre agentes.
 
-Cada agente produz um arquivo .md na pasta de contexto do run. O próximo
-agente recebe apenas o PATH desse arquivo — o conteúdo completo fica lá.
+Cada agente produz um arquivo .md na pasta de contexto do run — o artefato
+canônico do handoff (legível e exibido na UI). O orquestrador lê esse .md e
+injeta o conteúdo no prompt do próximo agente, citando o arquivo de origem.
 """
 from __future__ import annotations
 

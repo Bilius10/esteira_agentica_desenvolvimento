@@ -8,8 +8,9 @@ e acompanha tudo em uma **tela em tempo real**.
 
 - Cada agente roda em **sessão isolada**, com sua própria base cognitiva
   (`agents/<agente>/CLAUDE.md`) e recebe apenas o contexto da etapa anterior.
-- O **handoff** entre agentes é feito por arquivos `.md` de contexto gravados por
-  execução — o próximo agente recebe o caminho do arquivo, não um blob de texto.
+- O **handoff** entre agentes usa arquivos `.md` de contexto (artefato canônico,
+  legível e exibido na UI): o orquestrador lê o `.md` e injeta seu conteúdo no
+  prompt do próximo agente, citando o arquivo de origem para rastreabilidade.
 - A esteira é **agnóstica de linguagem**: a toolchain (build/test/lint/format) é
   **detectada no repositório** e decidida pelo Coder, não fixada em código.
 

@@ -6,8 +6,10 @@ implementadas simplesmente não têm handler — a engine encerra ao atingir a
 fronteira implementada. Isso mantém cada branch (task) coeso e incremental.
 
 Arquitetura de contexto: cada agente grava um arquivo .md na pasta de contexto
-do run (``data/runs/<task_id>/context/``). O próximo agente recebe apenas o PATH
-— todo o contexto fica no .md.
+do run (``data/runs/<task_id>/context/``) como artefato canônico do handoff
+(legível e exibido na aba Artefatos da UI). O orquestrador lê esse .md e injeta
+o conteúdo no prompt do próximo agente, citando o arquivo de origem — assim o
+handoff é determinístico e cada agente permanece isolado (sem acesso a disco).
 """
 from __future__ import annotations
 
