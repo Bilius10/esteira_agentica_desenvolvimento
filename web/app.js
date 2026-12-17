@@ -245,7 +245,7 @@ async function startRun() {
   snap.steps.forEach((s) => { state.logs[s.id] = s.logs || []; });
   renderSteps();
   updateStats();
-  openEventStream();
+  openEventStream(snap.last_event_id || 0);
 }
 
 function setRunning(running) {
@@ -276,9 +276,10 @@ function tickTimer() {
     String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
 }
 
-function openEventStream() {
+function openEventStream(lastId) {
   if (state.es) state.es.close();
-  const es = new EventSource('/api/runs/' + state.taskId + '/events');
+  const url = '/api/runs/' + state.taskId + '/events' + (lastId ? '?last_id=' + lastId : '');
+  const es = new EventSource(url);
   state.es = es;
   es.onmessage = (ev) => {
     let event; try { event = JSON.parse(ev.data); } catch (e) { return; }

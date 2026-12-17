@@ -14,6 +14,41 @@ from typing import Optional
 _CMD_KEYS = ("build", "test", "format", "lint")
 
 
+def _find_in_subdir(repo: Path) -> Optional[dict]:
+    """Procura build files em subdiretórios de primeiro nível."""
+    if not repo or not repo.is_dir():
+        return None
+    for sub in sorted(repo.iterdir()):
+        if not sub.is_dir() or sub.name.startswith("."):
+            continue
+        if (sub / "pom.xml").exists():
+            prefix = sub.name
+            if (sub / "mvnw").exists():
+                build_cmd = ["sh", f"./{prefix}/mvnw", "compile", "-f", f"{prefix}/pom.xml"]
+                test_cmd  = ["sh", f"./{prefix}/mvnw", "test",    "-f", f"{prefix}/pom.xml"]
+            else:
+                build_cmd = ["mvn", "compile", "-f", f"{prefix}/pom.xml"]
+                test_cmd  = ["mvn", "test",    "-f", f"{prefix}/pom.xml"]
+            return {"name": "maven", "build": build_cmd, "test": test_cmd,
+                    "format": None, "lint": None}
+        if (sub / "build.gradle").exists() or (sub / "build.gradle.kts").exists():
+            prefix = sub.name
+            if (sub / "gradlew").exists():
+                build_cmd = ["sh", f"./{prefix}/gradlew", "-p", prefix, "build", "-x", "test"]
+                test_cmd  = ["sh", f"./{prefix}/gradlew", "-p", prefix, "test"]
+            else:
+                build_cmd = ["gradle", "-p", prefix, "build", "-x", "test"]
+                test_cmd  = ["gradle", "-p", prefix, "test"]
+            return {"name": "gradle", "build": build_cmd, "test": test_cmd,
+                    "format": None, "lint": None}
+        if (sub / "package.json").exists():
+            return {"name": "node",
+                    "build": ["npm", "run", "build", "--if-present", "--prefix", sub.name],
+                    "test": ["npm", "test", "--prefix", sub.name],
+                    "format": None, "lint": None}
+    return None
+
+
 def detect(repo: Path) -> Optional[dict]:
     """Detecta o toolchain. Retorna dict com nome + comandos, ou None."""
     def has(*names: str) -> bool:
@@ -49,6 +84,10 @@ def detect(repo: Path) -> Optional[dict]:
     if has("build.gradle", "build.gradle.kts"):
         return {"name": "gradle", "build": ["./gradlew", "build", "-x", "test"],
                 "test": ["./gradlew", "test"], "format": None, "lint": None}
+    # Procurar em subdiretórios comuns (api/, app/, backend/, server/, service/)
+    sub = _find_in_subdir(repo)
+    if sub:
+        return sub
     if has("Cargo.toml"):
         return {"name": "cargo", "build": ["cargo", "build"], "test": ["cargo", "test"],
                 "format": ["cargo", "fmt"], "lint": ["cargo", "clippy", "--fix", "--allow-dirty"]}

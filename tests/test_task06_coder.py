@@ -24,7 +24,8 @@ def test_coder_output_contract():
     assert "coder_output.json" in ctx.run.outputs
     out = ctx.run.outputs["coder_output.json"]
     assert out["attempt"] == 1
-    assert out["test_result"] == "pending"
+    # O Coder marca "pending"; a task-07 preenche depois (pass/fail/build_error).
+    assert out["test_result"] in ("pending", "pass", "fail", "build_error")
     assert out["files_changed"]          # ao menos um arquivo de código
     assert out["tests_written"]          # ao menos um arquivo de teste
     assert out["cognitive_base"] == "agents/coder/CLAUDE.md"

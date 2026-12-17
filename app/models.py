@@ -118,6 +118,21 @@ class CoderOutput(BaseModel):
     task_ref: str = ""
 
 
+class TestResult(BaseModel):
+    """``test_result.json`` — saída da task-07 (→ Reviewer)."""
+
+    task_id: str
+    status: str = "pass"           # pass | fail | build_error
+    build_ok: bool = True
+    tests_run: int = 0
+    tests_passed: int = 0
+    tests_failed: int = 0
+    coverage: float = 0.0
+    errors: list[str] = Field(default_factory=list)
+    raw_output: str = ""
+    toolchain: str = ""
+
+
 # ──────────────────────── estado de execução ────────────────────────
 class LogLine(BaseModel):
     ts: str
