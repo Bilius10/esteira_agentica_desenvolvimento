@@ -44,6 +44,12 @@ async def push_pr(ctx: RunContext) -> Optional[str]:
     base = ctx.task_input.base_branch
 
     if settings.execute and ctx.workspace is not None:
+        # Diagnóstico: branch atual e arquivos pendentes antes de commitar
+        _, cur_branch = git_ops.run_cmd(["git", "-C", str(ctx.workspace), "branch", "--show-current"])
+        _, status_out = git_ops.run_cmd(["git", "-C", str(ctx.workspace), "status", "--short"])
+        ctx.log("s11", LogLevel.INFO, f"[diag] branch atual: {cur_branch.strip()}")
+        ctx.log("s11", LogLevel.INFO, f"[diag] git status: {status_out.strip()[:300] or '(nada pendente)'}")
+
         ctx.log("s11", LogLevel.INFO, "$ git add -A")
         ctx.log("s11", LogLevel.INFO, f'$ git commit -m "{title}"')
         ok, out = git_ops.add_commit(ctx.workspace, [], title)
@@ -55,6 +61,8 @@ async def push_pr(ctx: RunContext) -> Optional[str]:
                 ctx.log("s11", LogLevel.ERR, f"Falha no commit: {out.strip()[:200]}")
             ctx.set_status("s11", StepStatus.ERROR)
             return STOP
+        _, log_out = git_ops.run_cmd(["git", "-C", str(ctx.workspace), "log", "--oneline", "-3"])
+        ctx.log("s11", LogLevel.INFO, f"[diag] git log: {log_out.strip()}")
         sha = git_ops.head_sha(ctx.workspace)
         ctx.log("s11", LogLevel.INFO, f"$ git push origin {branch}")
         pok, pout = retry_git(
