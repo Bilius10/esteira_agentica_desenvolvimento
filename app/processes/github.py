@@ -3,10 +3,26 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 from typing import Optional
 
 from app.processes.git_ops import run_cmd
+
+
+def _gh_path() -> str:
+    """Resolve o binário do gh CLI (o PATH de alguns shells não inclui ~/.local/bin)."""
+    found = shutil.which("gh")
+    if found:
+        return found
+    for cand in (
+        Path.home() / ".local" / "bin" / "gh",
+        Path("/usr/bin/gh"),
+        Path("/usr/local/bin/gh"),
+    ):
+        if cand.exists():
+            return str(cand)
+    return "gh"  # fallback: deixa o erro aparecer na saída do run_cmd
 
 
 def owner_repo(repo_url: str) -> tuple[str, str]:
@@ -21,7 +37,7 @@ def owner_repo(repo_url: str) -> tuple[str, str]:
 def create_pr(repo: Path, title: str, body: str, base: str, head: str) -> tuple[bool, str]:
     """Cria o PR via gh. Retorna (ok, url_ou_erro)."""
     code, out = run_cmd(
-        ["gh", "pr", "create", "--title", title, "--body", body,
+        [_gh_path(), "pr", "create", "--title", title, "--body", body,
          "--base", base, "--head", head],
         cwd=repo,
     )
@@ -39,7 +55,7 @@ def pr_number_from_url(url: str) -> int:
 def checks_status(repo: Path, pr_number: int) -> Optional[list[dict]]:
     """Lê os checks de CI do PR via gh (JSON)."""
     code, out = run_cmd(
-        ["gh", "pr", "checks", str(pr_number), "--json",
+        [_gh_path(), "pr", "checks", str(pr_number), "--json",
          "name,state,bucket,link,completedAt,startedAt"],
         cwd=repo,
     )
@@ -58,7 +74,7 @@ def review_decision(repo: Path, pr_number: int) -> Optional[dict]:
     "state": ..., "reviews": [{"author","state","body"}, ...]}`` ou None em erro.
     """
     code, out = run_cmd(
-        ["gh", "pr", "view", str(pr_number), "--json", "reviewDecision,state,reviews"],
+        [_gh_path(), "pr", "view", str(pr_number), "--json", "reviewDecision,state,reviews"],
         cwd=repo,
     )
     if code != 0:
@@ -97,7 +113,7 @@ def latest_change_request(reviews: list[dict]) -> str:
 def merge_pr(repo: Path, pr_number: int) -> tuple[bool, str]:
     """Mescla o PR via gh (merge commit). Retorna (ok, saída/erro)."""
     code, out = run_cmd(
-        ["gh", "pr", "merge", str(pr_number), "--merge"],
+        [_gh_path(), "pr", "merge", str(pr_number), "--merge"],
         cwd=repo,
     )
     return code == 0, out.strip()

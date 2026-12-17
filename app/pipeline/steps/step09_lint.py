@@ -33,7 +33,8 @@ async def lint_format(ctx: RunContext) -> Optional[str]:
 
     # Usa a toolchain DECIDIDA pelo Coder (coder_output.json); detecção como fallback.
     tc = toolchain.resolve(coder, ctx.workspace) if (settings.execute and ctx.workspace) else None
-    if settings.execute and ctx.workspace and tc and tc.get("format"):
+    has_cmds = tc and any(tc.get(k) for k in ("format", "lint"))
+    if settings.execute and ctx.workspace and tc and has_cmds:
         from app.processes import git_ops
         name = tc["name"]
         ctx.log("s10", LogLevel.INFO, f"Toolchain encontrado: {name}")
@@ -51,6 +52,12 @@ async def lint_format(ctx: RunContext) -> Optional[str]:
                             files_formatted=files, warnings=warnings)
         ctx.log("s10", LogLevel.OK, f"{len(files)} arquivo(s) formatado(s), {len(warnings)} aviso(s)")
         ctx.set_status("s10", StepStatus.DONE)
+    elif settings.execute and ctx.workspace and tc and not has_cmds:
+        # Toolchain reconhecido mas sem comandos de format/lint (ex.: Maven, Gradle).
+        name = tc.get("name", "desconhecida")
+        ctx.log("s10", LogLevel.INFO, f"Toolchain {name}: sem format/lint configurado — etapa pulada")
+        result = LintResult(task_id=ctx.run.task_id, toolchain=name, skipped=True)
+        ctx.set_status("s10", StepStatus.SKIPPED)
     elif is_simulated() or not settings.execute:
         # Simulado: assume prettier/eslint ou black/ruff conforme extensão.
         name = "prettier + eslint"

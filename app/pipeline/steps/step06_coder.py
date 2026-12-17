@@ -126,6 +126,14 @@ async def codar(ctx: RunContext) -> Optional[str]:
     detected = toolchain_mod.detect(ctx.workspace) if ctx.workspace else None
     chosen: dict = {}
 
+    # Em retry: cria um commit wip da tentativa anterior para que git diff --cached
+    # mostre somente o que mudou entre tentativas, em vez de todo o arquivo como novo.
+    if attempt > 1 and ctx.workspace is not None:
+        from app.processes import git_ops as _git
+        _git.run_cmd(["git", "-C", str(ctx.workspace), "add", "-A"])
+        _git.run_cmd(["git", "-C", str(ctx.workspace), "commit",
+                      "-m", f"wip: attempt {attempt - 1}", "--no-verify", "--allow-empty"])
+
     if planner_md:
         ctx.log("s7", LogLevel.INFO,
                 f'Lendo contexto: <span class="file">planner_context.md</span>')
