@@ -91,6 +91,35 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
     return JSONResponse(data)
 
 
+@app.post("/api/runs/{task_id}/rerun")
+async def rerun_endpoint(task_id: str) -> JSONResponse:
+    """Cria uma nova execução com os mesmos parâmetros de um run anterior."""
+    old_ctx = get_run(task_id)
+    if old_ctx is None:
+        raise HTTPException(status_code=404, detail="run não encontrado")
+    old = old_ctx.task_input
+    new_input = TaskInput(
+        title=old.title,
+        description=old.description,
+        attachments=old.attachments,
+        repo_url=old.repo_url,
+        base_branch=old.base_branch,
+        model=old.model,
+        effort=old.effort,
+        cognitive_base_url=old.cognitive_base_url,
+        agent_prompts=old.agent_prompts,
+        settings=old.settings,
+    )
+    ctx = create_run(new_input)
+    if old_ctx._agent_prompts:
+        ctx._agent_prompts = old_ctx._agent_prompts
+    ctx.task = asyncio.create_task(start_pipeline(ctx))
+    return JSONResponse({
+        "task_id": new_input.task_id,
+        "task_input": json.loads(new_input.model_dump_json()),
+    })
+
+
 @app.post("/api/runs/{task_id}/stop")
 async def stop_run_endpoint(task_id: str) -> JSONResponse:
     ctx = get_run(task_id)

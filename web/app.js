@@ -269,6 +269,67 @@ async function stopRun() {
   try { await fetch('/api/runs/' + state.taskId + '/stop', { method: 'POST' }); } catch (e) {}
 }
 
+async function rerun() {
+  if (!state.taskId || state.running) return;
+  let res;
+  try { res = await fetch('/api/runs/' + state.taskId + '/rerun', { method: 'POST' }); } catch (e) { return; }
+  if (!res.ok) return;
+  const data = await res.json();
+
+  $('rerunBtn').classList.add('hidden');
+  state.ci = null; state.diff = null; state.artifacts = [];
+  state.taskId = data.task_id;
+  $('topTaskName').textContent = data.task_input.title || '';
+  setFormEnabled(false);
+  setRunning(true);
+
+  const snap = await (await fetch('/api/runs/' + state.taskId)).json();
+  state.steps = snap.steps; state.logs = {};
+  snap.steps.forEach((s) => { state.logs[s.id] = s.logs || []; });
+  renderSteps(); updateStats();
+  openEventStream(snap.last_event_id || 0);
+}
+
+async function loadRun(taskId) {
+  if (state.running) return;
+  if (state.es) state.es.close();
+  state.taskId = taskId; state.ci = null; state.diff = null; state.artifacts = [];
+
+  const snap = await (await fetch('/api/runs/' + taskId)).json();
+  state.steps = snap.steps; state.logs = {};
+  snap.steps.forEach((s) => { state.logs[s.id] = s.logs || []; });
+
+  applyRun({ status: snap.status, title: snap.title, tokens: snap.tokens,
+              started_at: snap.started_at, ended_at: snap.ended_at });
+  renderSteps(); updateStats(); renderCI(); renderDiff(); renderArtifacts();
+  openEventStream(0);
+}
+
+async function loadHistory() {
+  let runs;
+  try { runs = await (await fetch('/api/runs')).json(); } catch (e) { return; }
+  if (!runs || !runs.length) return;
+
+  const STATUS_ICON_H = { done: '✓', error: '✕', running: '●', idle: '–' };
+  const el = $('historyList');
+  if (!el) return;
+
+  el.innerHTML = runs.slice(0, 8).map((r) => {
+    const date = r.started_at
+      ? new Date(r.started_at * 1000).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })
+      : '';
+    return `<div class="history-item ${r.status}" data-id="${r.task_id}">` +
+      `<span class="history-st">${STATUS_ICON_H[r.status] || '–'}</span>` +
+      `<span class="history-title">${escapeHtml(r.title)}</span>` +
+      `<span class="history-date">${date}</span></div>`;
+  }).join('');
+
+  $('historySection').classList.remove('hidden');
+  el.querySelectorAll('.history-item').forEach((item) => {
+    item.addEventListener('click', () => loadRun(item.dataset.id));
+  });
+}
+
 function tickTimer() {
   if (!state.startMs) return;
   const s = Math.floor((Date.now() - state.startMs) / 1000);
@@ -319,6 +380,9 @@ function applyRun(run) {
     if (run.status === 'done') toast('✅ Esteira concluída', false);
     if (run.status === 'error') toast('❌ Esteira interrompida com erro', true);
     setFormEnabled(true);
+    if (state.taskId) $('rerunBtn').classList.remove('hidden');
+  } else {
+    $('rerunBtn').classList.add('hidden');
   }
 }
 
@@ -679,6 +743,8 @@ function init() {
     $('warnCognitive').style.display = $('cognitiveBaseUrl').value.trim() ? 'none' : '';
   });
   $('runBtn').addEventListener('click', () => { state.running ? stopRun() : startRun(); });
+  $('rerunBtn').addEventListener('click', rerun);
+  loadHistory();
 }
 document.addEventListener('DOMContentLoaded', init);
 

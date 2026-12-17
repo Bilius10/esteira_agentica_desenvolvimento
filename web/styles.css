@@ -440,3 +440,51 @@ select.input-field { cursor: pointer; }
   color: var(--fg);
   margin: 0;
 }
+
+/* ───── rerun button + run-actions ───── */
+.run-actions { display: flex; gap: 8px; align-items: center; }
+.btn-rerun {
+  flex-shrink: 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s;
+  white-space: nowrap;
+}
+.btn-rerun:hover { background: var(--card-hover, #2a2a2a); }
+.btn-rerun.hidden { display: none; }
+.btn-run { flex: 1; }
+
+/* ───── history section ───── */
+.history-section { margin-top: 16px; }
+.history-section.hidden { display: none; }
+.history-header {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.history-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: background .15s;
+  margin-bottom: 2px;
+}
+.history-item:hover { background: var(--card); }
+.history-st { font-size: 11px; width: 14px; text-align: center; }
+.history-item.done .history-st { color: var(--green); }
+.history-item.error .history-st { color: var(--red); }
+.history-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-date { color: var(--muted); font-size: 11px; white-space: nowrap; }
