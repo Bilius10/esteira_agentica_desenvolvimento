@@ -14,3 +14,4 @@ from app.pipeline.steps import step07_tests  # noqa: F401
 from app.pipeline.steps import step08_reviewer  # noqa: F401
 from app.pipeline.steps import step09_lint  # noqa: F401
 from app.pipeline.steps import step10_push_pr  # noqa: F401
+from app.pipeline.steps import step11_ci  # noqa: F401

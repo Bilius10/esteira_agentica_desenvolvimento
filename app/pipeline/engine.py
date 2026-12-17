@@ -64,12 +64,21 @@ GOTO_PREFIX = "goto:"
 StepHandler = Callable[["RunContext"], Awaitable[Optional[str]]]
 HANDLERS: dict[str, StepHandler] = {}
 
+# Hooks executados após o pipeline de etapas (ex.: monitor de CI — task-11).
+POST_HOOKS: list[StepHandler] = []
+
 
 def register(step_id: str) -> Callable[[StepHandler], StepHandler]:
     def deco(fn: StepHandler) -> StepHandler:
         HANDLERS[step_id] = fn
         return fn
     return deco
+
+
+def register_post_hook(fn: StepHandler) -> StepHandler:
+    """Registra um hook pós-pipeline (executado após a última etapa)."""
+    POST_HOOKS.append(fn)
+    return fn
 
 
 class RunContext:
@@ -298,6 +307,17 @@ class PipelineEngine:
                     ctx.emit_run()
                     return
                 i += 1
+
+            # Hooks pós-pipeline (monitor de CI etc.) só rodam se chegamos ao fim ok.
+            reached_end = i >= len(order)
+            if ctx.run.status == RunStatus.RUNNING and reached_end and not ctx.stopped:
+                for hook in POST_HOOKS:
+                    sig = await hook(ctx)
+                    if sig == STOP:
+                        ctx.run.status = RunStatus.ERROR
+                        ctx.run.ended_at = time.time()
+                        ctx.emit_run()
+                        return
 
             if ctx.run.status == RunStatus.RUNNING:
                 ctx.run.status = RunStatus.DONE

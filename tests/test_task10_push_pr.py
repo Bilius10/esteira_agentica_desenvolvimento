@@ -39,5 +39,5 @@ def test_ci_panel_initialized():
     asyncio.run(PipelineEngine().run(ctx))
     ci = ctx.run.outputs.get("_ci")
     assert ci is not None
+    # O painel de CI é inicializado com build/test/lint (a task-11 os progride depois).
     assert {j["name"] for j in ci["jobs"]} == {"build", "test", "lint"}
-    assert all(j["status"] == "wait" for j in ci["jobs"])

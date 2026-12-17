@@ -54,6 +54,18 @@ class Settings:
     # exercitar o laço de retry do Reviewer na UI. 0 = sempre passa.
     force_fail: int = int(os.environ.get("ESTEIRA_FORCE_FAIL", "0") or "0")
 
+    # Demo: força o CI simulado a falhar (para exercitar o desfecho de erro).
+    force_ci_fail: bool = os.environ.get("ESTEIRA_CI_FAIL", "0").strip() in ("1", "true", "yes")
+
+    # Intervalo de polling do CI (segundos) no modo real.
+    ci_poll_interval: float = float(os.environ.get("ESTEIRA_CI_POLL", "10") or "10")
+
+    # Validação: tempo máximo (s) aguardando a decisão de review do PR no modo real.
+    review_timeout: float = float(os.environ.get("ESTEIRA_REVIEW_TIMEOUT", "1200") or "1200")
+
+    # Concluída: mesclar o PR automaticamente após aprovação (ação externa — opt-in).
+    auto_merge: bool = os.environ.get("ESTEIRA_AUTO_MERGE", "0").strip() in ("1", "true", "yes")
+
     @property
     def simulated(self) -> bool:
         """Quando não há chave da Anthropic, os agentes rodam em modo simulado."""
