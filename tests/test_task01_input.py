@@ -14,7 +14,7 @@ def _task_input() -> TaskInput:
         description="Token RS256, expira 24h, validar sub/iat/exp, com testes.",
         repo_url="https://github.com/acme/api",
         base_branch="main",
-        model="claude-sonnet-4-5",
+        model="default",
     )
     ti = TaskInput(**req.model_dump())
     ti.settings.checkpoint_enabled = False  # auto-aprova: evita pausa no checkpoint

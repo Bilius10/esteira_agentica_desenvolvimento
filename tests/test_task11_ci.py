@@ -13,7 +13,7 @@ def _ctx():
     req = TaskInputRequest(
         title="Adicionar auth JWT",
         description="RS256, 24h, com testes.",
-        repo_url="https://github.com/Bilius10/esteira_agentica_desenvolvimento",
+        repo_url="https://github.com/acme/api",
     )
     ti = TaskInput(**req.model_dump())
     ti.settings.checkpoint_enabled = False

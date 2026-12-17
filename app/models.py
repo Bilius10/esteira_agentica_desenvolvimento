@@ -224,7 +224,7 @@ class RunState(BaseModel):
     tokens: int = 0
     started_at: float = Field(default_factory=time.time)
     ended_at: Optional[float] = None
-    model: str = "claude-sonnet-4-5"
+    model: str = "default"
     repo_url: str = ""
     base_branch: str = "main"
     outputs: dict[str, Any] = Field(default_factory=dict)  # artefatos JSON de handoff

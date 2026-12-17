@@ -13,17 +13,16 @@ from pydantic import BaseModel
 
 from app.config import WEB_DIR, ensure_dirs, settings
 from app.models import TaskInput, TaskInputRequest
-
-
-class CheckpointDecision(BaseModel):
-    decision: str
-    feedback: str = ""
-
 from app.pipeline import steps  # noqa: F401
 from app.pipeline.agents.base import is_simulated
 from app.pipeline.engine import create_run, get_run, start_pipeline
 
 app = FastAPI(title="Esteira Agêntica Local", version="0.2.0")
+
+
+class CheckpointDecision(BaseModel):
+    decision: str
+    feedback: str = ""
 
 
 @app.on_event("startup")

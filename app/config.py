@@ -66,10 +66,6 @@ class Settings:
     # Concluída: mesclar o PR automaticamente após aprovação (ação externa — opt-in).
     auto_merge: bool = os.environ.get("ESTEIRA_AUTO_MERGE", "0").strip() in ("1", "true", "yes")
 
-    @property
-    def simulated(self) -> bool:
-        """Quando não há chave da Anthropic, os agentes rodam em modo simulado."""
-        return not os.environ.get("ANTHROPIC_API_KEY", "").strip()
 
 settings = Settings()
 
