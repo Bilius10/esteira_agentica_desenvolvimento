@@ -15,7 +15,7 @@ from app.config import WEB_DIR, ensure_dirs, settings
 from app.models import TaskInput, TaskInputRequest
 from app.pipeline import steps  # noqa: F401
 from app.pipeline.agents.base import is_simulated
-from app.pipeline.engine import create_run, get_run, start_pipeline
+from app.pipeline.engine import RUNS, create_run, get_run, load_persisted_runs, start_pipeline
 
 app = FastAPI(title="Esteira Agêntica Local", version="0.2.0")
 
@@ -28,6 +28,7 @@ class CheckpointDecision(BaseModel):
 @app.on_event("startup")
 async def _startup() -> None:
     ensure_dirs()
+    load_persisted_runs()
 
 
 @app.get("/api/health")
@@ -57,6 +58,27 @@ async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
         "task_id": task_input.task_id,
         "task_input": json.loads(task_input.model_dump_json()),
     })
+
+
+@app.get("/api/runs")
+async def list_runs_endpoint() -> JSONResponse:
+    """Lista todos os runs (ativos e históricos carregados do disco)."""
+    runs = []
+    for ctx in RUNS.values():
+        r = ctx.run
+        runs.append({
+            "task_id": r.task_id,
+            "title": r.title,
+            "status": r.status.value,
+            "tokens": r.tokens,
+            "started_at": r.started_at,
+            "ended_at": r.ended_at,
+            "model": r.model,
+            "repo_url": r.repo_url,
+            "base_branch": r.base_branch,
+        })
+    runs.sort(key=lambda x: x["started_at"], reverse=True)
+    return JSONResponse(runs)
 
 
 @app.get("/api/runs/{task_id}")
