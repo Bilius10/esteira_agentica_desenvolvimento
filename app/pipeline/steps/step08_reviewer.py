@@ -11,12 +11,12 @@ import asyncio
 import json
 from typing import Optional
 
-from app.config import settings
 from app.models import DeltaTask, LogLevel, ReviewOutput, StepStatus
 from app.pipeline.agents.base import (
     cognitive_base_path,
     estimate_tokens,
     extract_json,
+    is_simulated,
     resolve_system_prompt,
     run_agent,
 )
@@ -34,7 +34,7 @@ def _requirements(analyst: dict, ti_desc: str) -> list[str]:
 
 async def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict) -> tuple[bool, list[str]]:
     tests_pass = test_result.get("status") == "pass"
-    if settings.simulated:
+    if is_simulated():
         if tests_pass:
             return True, []
         return False, [f"Testes falharam ({test_result.get('tests_failed', 1)}) — corrigir a implementação"]
@@ -84,7 +84,7 @@ async def revisar(ctx: RunContext) -> Optional[str]:
     reqs = _requirements(analyst, ctx.task_input.description)
 
     complete, gaps = await _decide(ctx, analyst, coder, test_result)
-    if settings.simulated:
+    if is_simulated():
         ctx.add_tokens(estimate_tokens(json.dumps(analyst), json.dumps(coder)))
 
     if complete:

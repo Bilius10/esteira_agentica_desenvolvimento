@@ -157,6 +157,18 @@ class DeltaTask(BaseModel):
     task_ref: str = ""
 
 
+class LintResult(BaseModel):
+    """``lint_result.json`` — saída da task-09 (best-effort)."""
+
+    task_id: str
+    toolchain: Optional[str] = None
+    skipped: bool = False
+    files_formatted: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
+
 # ──────────────────────── estado de execução ────────────────────────
 class LogLine(BaseModel):
     ts: str
