@@ -64,9 +64,9 @@ def add_commit(repo: Path, files: list[str], message: str) -> tuple[bool, str]:
 
 
 def push(repo: Path, branch: str) -> tuple[bool, str]:
-    # --force-with-lease: sobrescreve o remoto somente se ninguém mais pusou depois
-    # do último fetch; seguro para branches exclusivas da esteira que podem já existir
-    # de execuções anteriores da pipeline.
+    # Atualiza o tracking ref antes do force-with-lease para evitar "stale info"
+    # quando o remote já teve a branch em execuções anteriores.
+    run_cmd(["git", "-C", str(repo), "fetch", "origin", branch])
     code, out = run_cmd(["git", "-C", str(repo), "push", "--force-with-lease", "-u", "origin", branch])
     return code == 0, out
 

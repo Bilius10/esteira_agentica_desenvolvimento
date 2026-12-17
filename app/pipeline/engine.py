@@ -95,6 +95,7 @@ class RunContext:
         self._checkpoint: Optional[asyncio.Future] = None
         self._cognitive_base: str = ""
         self._agent_prompts: dict = {}
+        self.start_at: Optional[str] = None  # step_id para iniciar (resume)
         self.run = RunState(
             task_id=task_input.task_id,
             title=task_input.title,
@@ -255,9 +256,10 @@ class RunContext:
 
     # ---- cleanup ao encerrar ----
     def cleanup(self) -> None:
-        """Remove workspace (clone) e container Docker; mantém artefatos do run em disco."""
+        """Remove workspace somente em runs concluídos; em erros preserva para resume."""
         from app.processes import docker_ops
-        if self.workspace and self.workspace.exists():
+        if (self.workspace and self.workspace.exists()
+                and self.run.status.value == "done"):
             shutil.rmtree(self.workspace, ignore_errors=True)
             self.workspace = None
         docker_ops.cleanup(self.run.task_id)
@@ -271,7 +273,11 @@ class PipelineEngine:
         ctx.emit_run()
 
         order = [d["id"] for d in STEP_DEFS]
-        i = 0
+        # Resume: pula etapas anteriores ao start_at
+        if ctx.start_at and ctx.start_at in order:
+            i = order.index(ctx.start_at)
+        else:
+            i = 0
         max_hops = 100
         hops = 0
         try:
@@ -345,6 +351,7 @@ def _save_run_state(ctx: RunContext) -> None:
         state = {
             "task_input": json.loads(ctx.task_input.model_dump_json()),
             "run": json.loads(ctx.run.model_dump_json()),
+            "workspace_path": str(ctx.workspace) if ctx.workspace else None,
         }
         (run_dir / "run_state.json").write_text(
             json.dumps(state, ensure_ascii=False), encoding="utf-8"
@@ -419,6 +426,9 @@ def load_persisted_runs() -> None:
             ctx._checkpoint = None
             ctx._cognitive_base = ""
             ctx._agent_prompts = {}
+            ctx.start_at = None
+            wp = data.get("workspace_path")
+            ctx.workspace = Path(wp) if wp else None
 
             _replay_into_bus(ctx)
             RUNS[task_input.task_id] = ctx
