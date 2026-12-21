@@ -14,10 +14,7 @@ e acompanha tudo em uma **tela em tempo real**.
 - A esteira é **agnóstica de linguagem**: a toolchain (build/test/lint/format) é
   **detectada no repositório** e decidida pelo Coder, não fixada em código.
 
-
-## Demonstração
-
-<video src="./esteira_video_demonstracao.mp4" controls width="720"></video>
+---
 
 ## Requisitos
 
