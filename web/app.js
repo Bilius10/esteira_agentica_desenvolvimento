@@ -319,6 +319,7 @@ function applyRun(run) {
     if (run.status === 'done') toast('✅ Esteira concluída', false);
     if (run.status === 'error') toast('❌ Esteira interrompida com erro', true);
     setFormEnabled(true);
+    renderSteps();
   }
 }
 
