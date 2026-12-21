@@ -329,7 +329,8 @@ class PipelineEngine:
                 ctx.log(order[min(i, len(order) - 1)], LogLevel.ERR, f"Erro inesperado: {exc}")
             ctx.emit_run()
         finally:
-            ctx.cleanup()
+            if ctx.run.status == RunStatus.DONE:
+                ctx.cleanup()
             ctx.bus.close()
 
 
@@ -348,5 +349,26 @@ def get_run(task_id: str) -> Optional[RunContext]:
 
 
 async def start_pipeline(ctx: RunContext) -> None:
+    engine = PipelineEngine()
+    await engine.run(ctx)
+
+
+async def resume_pipeline(ctx: RunContext, step_id: str) -> None:
+    """Retoma a pipeline a partir de um step específico (retry manual)."""
+    order = [d["id"] for d in STEP_DEFS]
+    if step_id not in order:
+        return
+    ctx.reset_step(step_id)
+    for s in ctx.run.steps:
+        idx_s = order.index(s.id) if s.id in order else -1
+        idx_target = order.index(step_id)
+        if idx_s > idx_target:
+            ctx.reset_step(s.id)
+    ctx.stopped = False
+    ctx.start_at = step_id
+    ctx.run.status = RunStatus.RUNNING
+    ctx.run.ended_at = None
+    ctx.bus = EventBus()
+    ctx.emit_run()
     engine = PipelineEngine()
     await engine.run(ctx)

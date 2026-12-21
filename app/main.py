@@ -15,7 +15,7 @@ from app.config import WEB_DIR, ensure_dirs, settings
 from app.models import TaskInput, TaskInputRequest
 from app.pipeline import steps  # noqa: F401
 from app.pipeline.agents.base import is_simulated
-from app.pipeline.engine import create_run, get_run, start_pipeline
+from app.pipeline.engine import create_run, get_run, start_pipeline, resume_pipeline
 
 app = FastAPI(title="Esteira Agêntica Local", version="0.2.0")
 
@@ -85,6 +85,22 @@ async def checkpoint_endpoint(task_id: str, body: CheckpointDecision) -> JSONRes
         raise HTTPException(status_code=404, detail="run não encontrado")
     ok = ctx.resolve_checkpoint({"decision": body.decision, "feedback": body.feedback})
     return JSONResponse({"ok": ok})
+
+
+@app.post("/api/runs/{task_id}/retry/{step_id}")
+async def retry_step_endpoint(task_id: str, step_id: str) -> JSONResponse:
+    ctx = get_run(task_id)
+    if ctx is None:
+        raise HTTPException(status_code=404, detail="run não encontrado")
+    step = ctx.run.step(step_id)
+    if step is None:
+        raise HTTPException(status_code=404, detail=f"step {step_id} não encontrado")
+    if step.status.value != "error":
+        raise HTTPException(status_code=400, detail=f"step {step_id} não está em erro (status: {step.status.value})")
+    if ctx.run.status.value == "running":
+        raise HTTPException(status_code=409, detail="run já está em execução")
+    ctx.task = asyncio.create_task(resume_pipeline(ctx, step_id))
+    return JSONResponse({"ok": True, "task_id": task_id, "step_id": step_id})
 
 
 @app.get("/api/runs/{task_id}/context")

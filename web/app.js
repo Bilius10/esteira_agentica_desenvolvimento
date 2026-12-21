@@ -391,6 +391,10 @@ function stepCardEl(step) {
   if (step.extra && step.extra.fail_badge) flag = `<div class="step-flag flag-fail">FALHA</div>`;
   if (st === 'running' && step.attempt > 1) flag = `<div class="step-flag flag-retry">attempt ${step.attempt}</div>`;
 
+  const retryBtn = (st === 'error' && !state.running)
+    ? `<button class="btn-retry-step" data-retry-step="${step.id}" title="Tentar novamente esta etapa">↻ Retry</button>`
+    : '';
+
   const card = document.createElement('div');
   card.className = 'step-card ' + st;
   card.innerHTML = `
@@ -401,6 +405,7 @@ function stepCardEl(step) {
         <div class="step-desc">${step.desc}</div>
       </div>
       ${flag}
+      ${retryBtn}
       <div class="step-badge ${b.cls}">${b.label}</div>
       <div class="step-time">${time}</div>
       ${hasBody ? `<div class="step-chevron ${open ? 'open' : ''}">▶</div>` : '<div style="width:16px"></div>'}
@@ -432,10 +437,17 @@ function renderSteps() {
     c.appendChild(wrap);
   });
   c.querySelectorAll('.step-header').forEach((h) => {
-    h.addEventListener('click', () => {
+    h.addEventListener('click', (e) => {
+      if (e.target.closest('.btn-retry-step')) return;
       const id = h.getAttribute('data-step');
       if (state.openSteps.has(id)) state.openSteps.delete(id); else state.openSteps.add(id);
       renderSteps();
+    });
+  });
+  c.querySelectorAll('.btn-retry-step').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      retryStep(btn.getAttribute('data-retry-step'));
     });
   });
 }
@@ -616,6 +628,30 @@ function setupCheckpointModal() {
     if (step && step.extra && step.extra.checkpoint) openCheckpointModal(step);
   });
 
+}
+
+/* ───────────────────────── retry por etapa ───────────────────────── */
+async function retryStep(stepId) {
+  if (!state.taskId || state.running) return;
+  try {
+    const res = await fetch(`/api/runs/${state.taskId}/retry/${stepId}`, { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      toast('Falha no retry: ' + (err.detail || res.status), true);
+      return;
+    }
+    setRunning(true);
+    const snap = await (await fetch('/api/runs/' + state.taskId)).json();
+    state.steps = snap.steps;
+    state.logs = {};
+    snap.steps.forEach((s) => { state.logs[s.id] = s.logs || []; });
+    renderSteps();
+    updateStats();
+    openEventStream(snap.last_event_id || 0);
+    toast('Retry iniciado: ' + stepId, false);
+  } catch (e) {
+    toast('Erro ao iniciar retry', true);
+  }
 }
 
 /* ───────────────────────── misc ───────────────────────── */
