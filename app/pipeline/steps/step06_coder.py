@@ -69,13 +69,25 @@ def _simulate_coder(ctx: RunContext, plan: dict) -> tuple[list[dict], str]:
     return files, pr
 
 
-def _run_coder_real(ctx: RunContext, planner_md: str, plan: dict, detected: dict) -> tuple[list[dict], str, dict, int]:
+def _run_coder_real(
+    ctx: RunContext, planner_md: str, plan: dict, detected: dict,
+    delta: Optional[dict] = None,
+) -> tuple[list[dict], str, dict, int]:
     system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
     cognitive_base = getattr(ctx, "_cognitive_base", "")
     cb_section = (
         "\n\n## Contexto do projeto (base cognitiva)\n\n" + cognitive_base
         if cognitive_base else ""
     )
+    delta_section = ""
+    if delta and delta.get("gaps"):
+        gaps_text = "\n".join(f"- {g}" for g in delta["gaps"])
+        delta_section = (
+            "\n\n## AJUSTE OBRIGATÓRIO (feedback do review)\n"
+            "Os seguintes problemas foram encontrados na implementação anterior. "
+            "Corrija-os SEM remover código existente que não foi mencionado:\n"
+            + gaps_text
+        )
     tree_section = ""
     files_section = ""
     if ctx.workspace and ctx.workspace.exists():
@@ -87,12 +99,15 @@ def _run_coder_real(ctx: RunContext, planner_md: str, plan: dict, detected: dict
             if content:
                 files_section = (
                     "\n\n## Conteúdo atual dos arquivos a modificar\n"
-                    "Modifique estes arquivos existentes em vez de criá-los do zero.\n\n"
+                    "IMPORTANTE: Preserve TODO o código existente nestes arquivos. "
+                    "Apenas ADICIONE ou MODIFIQUE o que o plano pede — NÃO remova "
+                    "campos, métodos ou imports que já existem.\n\n"
                     + content
                 )
     user = (
         "## Contexto do Planner (origem: planner_context.md)\n\n"
         + planner_md
+        + delta_section
         + tree_section
         + files_section
         + cb_section
@@ -162,7 +177,7 @@ async def codar(ctx: RunContext) -> Optional[str]:
         try:
             files, pr, chosen, tokens = await retry_agent_call(
                 lambda: asyncio.to_thread(
-                    _run_coder_real, ctx, planner_md or json.dumps(plan, indent=2), plan, detected or {}),
+                    _run_coder_real, ctx, planner_md or json.dumps(plan, indent=2), plan, detected or {}, delta),
                 max_attempts=settings.max_retries,
                 wait_s=settings.retry_wait_s,
                 on_retry=lambda a, m, w: ctx.log(

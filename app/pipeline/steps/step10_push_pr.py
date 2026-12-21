@@ -54,6 +54,13 @@ async def push_pr(ctx: RunContext) -> Optional[str]:
         ctx.log("s11", LogLevel.INFO, f'$ git commit -m "{title}"')
         ok, out = git_ops.add_commit(ctx.workspace, [], title)
         if not ok:
+            existing = ctx.run.outputs.get("pr_result.json")
+            if "nothing to commit" in out.lower() and existing and existing.get("pr_url"):
+                ctx.log("s11", LogLevel.INFO,
+                        "Nenhuma alteração nova — PR já contém as mudanças anteriores.")
+                ctx.save_output("pr_result.json", existing)
+                ctx.set_status("s11", StepStatus.DONE)
+                return CONTINUE
             if "nothing to commit" in out.lower():
                 ctx.log("s11", LogLevel.ERR,
                         "Nenhuma alteração encontrada para commitar — verifique se o Coder escreveu os arquivos no workspace correto.")
