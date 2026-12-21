@@ -71,7 +71,7 @@ def branch_exists_on_remote(repo: Path, branch: str) -> bool:
 def push(repo: Path, branch: str) -> tuple[bool, str]:
     if branch_exists_on_remote(repo, branch):
         run_cmd(["git", "-C", str(repo), "fetch", "origin", branch])
-        _, remote_sha = run_cmd(["git", "-C", str(repo), "rev-parse", f"origin/{branch}"])
+        _, remote_sha = run_cmd(["git", "-C", str(repo), "rev-parse", "FETCH_HEAD"])
         remote_sha = remote_sha.strip()[:40]
         code, out = run_cmd([
             "git", "-C", str(repo), "push",
