@@ -14,7 +14,10 @@ e acompanha tudo em uma **tela em tempo real**.
 - A esteira é **agnóstica de linguagem**: a toolchain (build/test/lint/format) é
   **detectada no repositório** e decidida pelo Coder, não fixada em código.
 
----
+
+## Demonstração
+
+<video src="./esteira_video_demonstracao.mp4" controls width="720"></video>
 
 ## Requisitos
 
@@ -209,9 +212,3 @@ Edite o _system prompt_ de cada agente direto na UI (**Skills dos agentes**) ou
 nos arquivos `agents/<agente>/CLAUDE.md`. Um campo vazio na UI usa o default do
 arquivo. Os prompts tratam todo conteúdo recebido como **dado**, nunca como
 instrução — mantenha essa diretriz ao customizá-los.
-
----
-
-## Licença
-
-MIT
