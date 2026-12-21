@@ -23,6 +23,7 @@ from app.pipeline.agents.base import (
     run_agent,
 )
 from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
+from app.processes.git_ops import workspace_tree
 
 AGENT = "reviewer"
 
@@ -49,11 +50,15 @@ async def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict
             "\n\n## Contexto do projeto (base cognitiva)\n\n" + cognitive_base
             if cognitive_base else ""
         )
+        tree_section = ""
+        if ctx.workspace and ctx.workspace.exists():
+            tree = workspace_tree(ctx.workspace)
+            tree_section = f"\n\n## Estrutura real do repositório\n```\n{tree}\n```"
         user = (
             "analyst_output.json:\n```json\n" + json.dumps(analyst, ensure_ascii=False)
             + "\n```\ncoder_output.json:\n```json\n" + json.dumps(coder, ensure_ascii=False)
             + "\n```\ntest_result.json:\n```json\n" + json.dumps(test_result, ensure_ascii=False)
-            + "\n```" + cb_section
+            + "\n```" + tree_section + cb_section
             + "\nAvalie a completude conforme sua base cognitiva."
         )
         # Offload só da chamada bloqueante do CLI; as emissões (add_tokens/log)

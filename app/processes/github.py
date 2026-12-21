@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
-from app.processes.git_ops import run_cmd
+from app.processes.git_ops import branch_exists_on_remote, run_cmd
 
 
 def _gh_path() -> str:
@@ -47,6 +48,32 @@ def create_pr(repo: Path, title: str, body: str, base: str, head: str) -> tuple[
     return False, out.strip()
 
 
+_PR_RACE_PATTERNS = ("head sha can't be blank", "base sha can't be blank",
+                     "base ref must be a branch", "no commits between")
+
+
+def _is_race_condition_error(msg: str) -> bool:
+    low = msg.lower()
+    return any(p in low for p in _PR_RACE_PATTERNS)
+
+
+def create_pr_with_retry(
+    repo: Path, title: str, body: str, base: str, head: str,
+    *, max_attempts: int = 4, wait_s: float = 5.0,
+    on_retry: Optional[Callable[[int, int, float], None]] = None,
+) -> tuple[bool, str]:
+    """Cria PR com retry para race conditions pós-push do GitHub."""
+    if not branch_exists_on_remote(repo, head):
+        return False, f"branch '{head}' não encontrada no remoto após push"
+    for attempt in range(1, max_attempts + 1):
+        ok, out = create_pr(repo, title, body, base, head)
+        if ok or attempt >= max_attempts or not _is_race_condition_error(out):
+            return ok, out
+        if on_retry:
+            on_retry(attempt, max_attempts, wait_s)
+        time.sleep(wait_s)
+
+
 def pr_number_from_url(url: str) -> int:
     m = re.search(r"/pull/(\d+)", url)
     return int(m.group(1)) if m else 0
@@ -71,10 +98,11 @@ def review_decision(repo: Path, pr_number: int) -> Optional[dict]:
     """Lê a decisão de review do PR via gh.
 
     Retorna ``{"decision": "APPROVED"|"CHANGES_REQUESTED"|"REVIEW_REQUIRED"|"",
-    "state": ..., "reviews": [{"author","state","body"}, ...]}`` ou None em erro.
+    "state": ..., "reviews": [...], "comments": [...]}`` ou None em erro.
     """
     code, out = run_cmd(
-        [_gh_path(), "pr", "view", str(pr_number), "--json", "reviewDecision,state,reviews"],
+        [_gh_path(), "pr", "view", str(pr_number), "--json",
+         "reviewDecision,state,reviews,comments"],
         cwd=repo,
     )
     if code != 0:
@@ -91,19 +119,29 @@ def review_decision(repo: Path, pr_number: int) -> Optional[dict]:
         }
         for r in (data.get("reviews") or [])
     ]
+    comments = [
+        {
+            "author": (c.get("author") or {}).get("login", ""),
+            "body": c.get("body", ""),
+        }
+        for c in (data.get("comments") or [])
+    ]
     return {
         "decision": data.get("reviewDecision") or "",
         "state": data.get("state") or "",
         "reviews": reviews,
+        "comments": comments,
     }
 
 
-def latest_change_request(reviews: list[dict]) -> str:
-    """Texto do pedido de ajustes mais recente (CHANGES_REQUESTED com corpo)."""
+def latest_change_request(reviews: list[dict], comments: Optional[list[dict]] = None) -> str:
+    """Texto do pedido de ajustes mais recente (review ou comentário com corpo)."""
     for r in reversed(reviews or []):
-        if r.get("state") == "CHANGES_REQUESTED" and r.get("body", "").strip():
+        if r.get("state") in ("CHANGES_REQUESTED", "COMMENTED") and r.get("body", "").strip():
             return r["body"].strip()
-    # fallback: qualquer review com corpo
+    for c in reversed(comments or []):
+        if c.get("body", "").strip():
+            return c["body"].strip()
     for r in reversed(reviews or []):
         if r.get("body", "").strip():
             return r["body"].strip()

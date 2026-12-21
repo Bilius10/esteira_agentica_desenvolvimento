@@ -63,11 +63,17 @@ def add_commit(repo: Path, files: list[str], message: str) -> tuple[bool, str]:
     return code == 0, out
 
 
+def branch_exists_on_remote(repo: Path, branch: str) -> bool:
+    code, out = run_cmd(["git", "-C", str(repo), "ls-remote", "--heads", "origin", branch])
+    return code == 0 and branch in out
+
+
 def push(repo: Path, branch: str) -> tuple[bool, str]:
-    # Atualiza o tracking ref antes do force-with-lease para evitar "stale info"
-    # quando o remote já teve a branch em execuções anteriores.
-    run_cmd(["git", "-C", str(repo), "fetch", "origin", branch])
-    code, out = run_cmd(["git", "-C", str(repo), "push", "--force-with-lease", "-u", "origin", branch])
+    if branch_exists_on_remote(repo, branch):
+        run_cmd(["git", "-C", str(repo), "fetch", "origin", branch])
+        code, out = run_cmd(["git", "-C", str(repo), "push", "--force-with-lease", "-u", "origin", branch])
+    else:
+        code, out = run_cmd(["git", "-C", str(repo), "push", "-u", "origin", branch])
     return code == 0, out
 
 
@@ -82,3 +88,55 @@ def diff(repo: Path, staged: bool = False) -> str:
         args.append("--cached")
     _, out = run_cmd(args)
     return out
+
+
+def workspace_tree(repo: Path, max_depth: int = 4, max_entries: int = 300) -> str:
+    """Árvore de diretórios do workspace, excluindo ruído (.git, node_modules, etc.)."""
+    _EXCLUDE = {
+        ".git", "node_modules", "__pycache__", ".mvn", "target", "build",
+        "dist", ".gradle", ".idea", ".vscode", ".settings", "venv", ".venv",
+        ".pytest_cache", ".mypy_cache", ".tox", "coverage", ".nyc_output",
+    }
+    lines: list[str] = []
+
+    def _walk(path: Path, prefix: str, depth: int) -> None:
+        if depth > max_depth or len(lines) >= max_entries:
+            return
+        try:
+            entries = sorted(path.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower()))
+        except (PermissionError, OSError):
+            return
+        for entry in entries:
+            if len(lines) >= max_entries:
+                lines.append(f"{prefix}... (truncado)")
+                return
+            if entry.is_dir():
+                if entry.name in _EXCLUDE:
+                    continue
+                lines.append(f"{prefix}{entry.name}/")
+                _walk(entry, prefix + "  ", depth + 1)
+            else:
+                lines.append(f"{prefix}{entry.name}")
+
+    _walk(repo, "", 0)
+    return "\n".join(lines) if lines else "(repositório vazio ou inacessível)"
+
+
+def read_workspace_files(repo: Path, paths: list[str], max_total_chars: int = 50000) -> str:
+    """Lê o conteúdo dos arquivos listados no workspace."""
+    sections: list[str] = []
+    total = 0
+    for p in paths:
+        fp = repo / p
+        if not fp.exists() or not fp.is_file():
+            continue
+        try:
+            content = fp.read_text(encoding="utf-8", errors="replace")
+        except (PermissionError, OSError):
+            continue
+        if total + len(content) > max_total_chars:
+            sections.append(f"### {p}\n(truncado — limite de caracteres atingido)")
+            break
+        sections.append(f"### {p}\n```\n{content}\n```")
+        total += len(content)
+    return "\n\n".join(sections) if sections else ""

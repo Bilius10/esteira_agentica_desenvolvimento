@@ -84,11 +84,13 @@ async def _ci_real(ctx: RunContext, pr: dict) -> bool:
     deadline = 60 * 20  # 20 min
     waited = 0.0
     final = "pending"
+    no_checks_count = 0
     jobs: list[dict] = [{"name": n, "status": "wait", "duration_s": 0} for n in JOB_NAMES]
 
     while waited < deadline:
         checks = github.checks_status(ctx.workspace, number)
         if checks:
+            no_checks_count = 0
             jobs = [{
                 "name": c.get("name", "check"),
                 "status": _bucket_to_status(c),
@@ -101,6 +103,14 @@ async def _ci_real(ctx: RunContext, pr: dict) -> bool:
                 final = "success"
             else:
                 final = "pending"
+        else:
+            no_checks_count += 1
+            if no_checks_count >= 3:
+                ctx.log("s12", LogLevel.INFO,
+                        "Nenhum check de CI detectado no repositório — prosseguindo sem CI.")
+                final = "success"
+                jobs = []
+                break
         ctx.emit_ci({"branch_name": branch, "pr_url": pr_url, "status": final, "jobs": jobs})
         if final in ("success", "failure"):
             break
@@ -140,27 +150,97 @@ def _retry_from_review(ctx: RunContext, body: str) -> Optional[str]:
     return GOTO_PREFIX + "s7"
 
 
-async def _await_review_real(ctx: RunContext, pr: dict) -> Optional[str]:
-    """Aguarda a decisão de review do PR no GitHub."""
+async def _await_review_real(
+    ctx: RunContext, pr: dict,
+    initial_counts: Optional[dict] = None,
+) -> Optional[str]:
+    """Aguarda a decisão de review do PR no GitHub.
+
+    Reage a: APPROVED, CHANGES_REQUESTED, MERGED, CLOSED, e também comentários
+    simples (COMMENTED review ou PR comment) — cobre o caso do próprio autor do
+    PR, que não pode usar Request Changes no GitHub.
+
+    ``initial_counts`` (capturado antes do CI) serve de baseline para detectar
+    comentários novos — assim comentários feitos *durante* o CI não são perdidos.
+    """
     from app.processes import github
 
     number = pr["pr_number"]
     waited = 0.0
     interval = max(1.0, settings.ci_poll_interval)
-    ctx.log("s12", LogLevel.INFO, "Aguardando aprovação/reprovação do PR no GitHub...")
+    initial_review_count: Optional[int] = (
+        initial_counts["reviews"] if initial_counts else None
+    )
+    initial_comment_count: Optional[int] = (
+        initial_counts["comments"] if initial_counts else None
+    )
+    consecutive_failures = 0
+    ctx.log("s12", LogLevel.INFO, "Aguardando review, comentário ou aprovação no PR...")
     while waited < settings.review_timeout:
         info = github.review_decision(ctx.workspace, number)
-        if info:
-            if info["state"] in ("MERGED", "CLOSED"):
-                ctx.log("s12", LogLevel.OK, f"PR {info['state'].lower()}.")
-                ctx.set_status("s12", StepStatus.DONE)
-                return CONTINUE
-            if info["decision"] == "APPROVED":
-                ctx.log("s12", LogLevel.OK, "PR aprovado no review.")
-                ctx.set_status("s12", StepStatus.DONE)
-                return CONTINUE
-            if info["decision"] == "CHANGES_REQUESTED":
-                return _retry_from_review(ctx, github.latest_change_request(info["reviews"]))
+        if info is None:
+            consecutive_failures += 1
+            if consecutive_failures >= 3:
+                ctx.log("s12", LogLevel.WARN,
+                        f"gh pr view falhou {consecutive_failures}x seguidas — verificando via API direta...")
+                owner, repo = github.owner_repo(ctx.task_input.repo_url)
+                from app.processes.git_ops import run_cmd
+                code, out = run_cmd(
+                    [github._gh_path(), "api", f"repos/{owner}/{repo}/pulls/{number}",
+                     "--jq", ".state"])
+                if code == 0:
+                    api_state = out.strip().upper()
+                    if api_state == "CLOSED":
+                        from app.processes.git_ops import run_cmd as _rc
+                        code2, out2 = _rc(
+                            [github._gh_path(), "api", f"repos/{owner}/{repo}/pulls/{number}",
+                             "--jq", ".merged"])
+                        if code2 == 0 and out2.strip() == "true":
+                            api_state = "MERGED"
+                    if api_state in ("MERGED", "CLOSED"):
+                        ctx.log("s12", LogLevel.OK, f"PR {api_state.lower()} (detectado via API).")
+                        ctx.set_status("s12", StepStatus.DONE)
+                        return CONTINUE
+            await asyncio.sleep(interval)
+            waited += interval
+            continue
+        consecutive_failures = 0
+
+        if info["state"] in ("MERGED", "CLOSED"):
+            ctx.log("s12", LogLevel.OK, f"PR {info['state'].lower()}.")
+            ctx.set_status("s12", StepStatus.DONE)
+            return CONTINUE
+        if info["decision"] == "APPROVED":
+            ctx.log("s12", LogLevel.OK, "PR aprovado no review.")
+            ctx.set_status("s12", StepStatus.DONE)
+            return CONTINUE
+        if info["decision"] == "CHANGES_REQUESTED":
+            return _retry_from_review(
+                ctx, github.latest_change_request(info["reviews"], info.get("comments")))
+
+        reviews = info.get("reviews") or []
+        comments = info.get("comments") or []
+        if initial_review_count is None:
+            initial_review_count = len(reviews)
+            initial_comment_count = len(comments)
+        else:
+            new_reviews = reviews[initial_review_count:]
+            new_comments = comments[initial_comment_count:]
+            feedback = ""
+            for r in reversed(new_reviews):
+                if r.get("body", "").strip():
+                    feedback = r["body"].strip()
+                    break
+            if not feedback:
+                for c in reversed(new_comments):
+                    if c.get("body", "").strip():
+                        feedback = c["body"].strip()
+                        break
+            if feedback:
+                ctx.log("s12", LogLevel.INFO,
+                        "Comentário detectado no PR — tratando como pedido de ajuste.")
+                return _retry_from_review(ctx, feedback)
+
         await asyncio.sleep(interval)
         waited += interval
 
@@ -177,6 +257,16 @@ async def validar_pr(ctx: RunContext) -> Optional[str]:
         return CONTINUE
     ctx.set_status("s12", StepStatus.RUNNING)
 
+    initial_counts: Optional[dict] = None
+    if settings.execute and ctx.workspace is not None:
+        from app.processes import github as _gh
+        info = _gh.review_decision(ctx.workspace, pr["pr_number"])
+        if info:
+            initial_counts = {
+                "reviews": len(info.get("reviews") or []),
+                "comments": len(info.get("comments") or []),
+            }
+
     ci_ok = await (_ci_real(ctx, pr) if (settings.execute and ctx.workspace is not None)
                    else _ci_sim(ctx, pr))
     if not ci_ok:
@@ -186,7 +276,7 @@ async def validar_pr(ctx: RunContext) -> Optional[str]:
         return STOP
 
     if settings.execute and ctx.workspace is not None:
-        return await _await_review_real(ctx, pr)
+        return await _await_review_real(ctx, pr, initial_counts)
 
     # Simulado: review auto-aprovado para a demo concluir.
     ctx.log("s12", LogLevel.OK, "PR aprovado (simulado).")

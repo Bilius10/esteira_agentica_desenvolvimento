@@ -87,7 +87,14 @@ async def push_pr(ctx: RunContext) -> Optional[str]:
                               branch_name=branch, commit_sha=sha)
         else:
             ctx.log("s11", LogLevel.INFO, f'$ gh pr create --title "{title}" --base {base}')
-            prok, url = github.create_pr(ctx.workspace, title, body, base, branch)
+            prok, url = github.create_pr_with_retry(
+                ctx.workspace, title, body, base, branch,
+                max_attempts=4, wait_s=5.0,
+                on_retry=lambda a, m, w: ctx.log(
+                    "s11", LogLevel.WARN,
+                    f"PR create falhou (race condition pós-push) — aguardando {w:.0f}s (tentativa {a}/{m})",
+                ),
+            )
             if not prok:
                 ctx.log("s11", LogLevel.ERR, f"Falha ao criar PR: {url[:200]}")
                 ctx.set_status("s11", StepStatus.ERROR)

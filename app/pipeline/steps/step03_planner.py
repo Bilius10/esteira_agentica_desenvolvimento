@@ -24,6 +24,7 @@ from app.pipeline.agents.base import (
 )
 from app.pipeline.context import planner_to_md
 from app.pipeline.engine import CONTINUE, RunContext, register
+from app.processes.git_ops import workspace_tree
 
 AGENT = "planner"
 
@@ -106,10 +107,19 @@ def _run_plan_real(ctx: RunContext, analyst_md: str, feedback: str = "") -> tupl
         "\n\n## Contexto do projeto (base cognitiva)\n\n" + cognitive_base
         if cognitive_base else ""
     )
+    tree_section = ""
+    if ctx.workspace and ctx.workspace.exists():
+        tree = workspace_tree(ctx.workspace)
+        tree_section = (
+            "\n\n## Estrutura real do repositório\n"
+            "Use APENAS caminhos que existem abaixo — NÃO invente caminhos.\n"
+            f"```\n{tree}\n```"
+        )
     fb = f"\n\nFeedback do usuário no checkpoint (replaneje atendendo-o): {feedback}" if feedback else ""
     user = (
         "## Contexto do Analyst (origem: analyst_context.md)\n\n"
         + analyst_md
+        + tree_section
         + cb_section
         + "\nProduza o plan_output.json conforme sua base cognitiva." + fb
     )

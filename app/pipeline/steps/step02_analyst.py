@@ -24,6 +24,7 @@ from app.pipeline.agents.base import (
 )
 from app.pipeline.context import analyst_to_md
 from app.pipeline.engine import CONTINUE, RunContext, register
+from app.processes.git_ops import workspace_tree
 
 AGENT = "analyst"
 
@@ -76,10 +77,19 @@ def _run_analyst_real(ctx: RunContext) -> tuple[dict, int]:
         "\n\n## Contexto do projeto (base cognitiva)\n\n" + cognitive_base
         if cognitive_base else ""
     )
+    tree_section = ""
+    if ctx.workspace and ctx.workspace.exists():
+        tree = workspace_tree(ctx.workspace)
+        tree_section = (
+            "\n\n## Estrutura real do repositório\n"
+            "Use APENAS caminhos que existem abaixo — NÃO invente caminhos.\n"
+            f"```\n{tree}\n```"
+        )
     user = (
         "task_input.json:\n```json\n"
         + json.dumps(json.loads(ti.model_dump_json()), indent=2, ensure_ascii=False)
         + "\n```"
+        + tree_section
         + cb_section
         + "\nProduza o analyst_output.json conforme sua base cognitiva."
     )

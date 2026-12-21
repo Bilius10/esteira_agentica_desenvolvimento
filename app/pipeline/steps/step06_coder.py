@@ -25,6 +25,7 @@ from app.pipeline.agents.base import (
 from app.pipeline.context import coder_to_md
 from app.pipeline.engine import CONTINUE, RunContext, register
 from app.processes import toolchain as toolchain_mod
+from app.processes.git_ops import read_workspace_files, workspace_tree
 
 AGENT = "coder"
 
@@ -75,9 +76,25 @@ def _run_coder_real(ctx: RunContext, planner_md: str, plan: dict, detected: dict
         "\n\n## Contexto do projeto (base cognitiva)\n\n" + cognitive_base
         if cognitive_base else ""
     )
+    tree_section = ""
+    files_section = ""
+    if ctx.workspace and ctx.workspace.exists():
+        tree = workspace_tree(ctx.workspace)
+        tree_section = f"\n\n## Estrutura real do repositório\n```\n{tree}\n```"
+        plan_files = [s.get("file", "") for s in plan.get("steps", []) if s.get("file")]
+        if plan_files:
+            content = read_workspace_files(ctx.workspace, plan_files)
+            if content:
+                files_section = (
+                    "\n\n## Conteúdo atual dos arquivos a modificar\n"
+                    "Modifique estes arquivos existentes em vez de criá-los do zero.\n\n"
+                    + content
+                )
     user = (
         "## Contexto do Planner (origem: planner_context.md)\n\n"
         + planner_md
+        + tree_section
+        + files_section
         + cb_section
         + "\n\n## Toolchain detectada no repositório (palpite — ajuste se necessário)\n```json\n"
         + json.dumps(detected, indent=2, ensure_ascii=False)
