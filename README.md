@@ -46,8 +46,8 @@ ferramenta e para desenvolvimento.
 
 ```bash
 # 1. Clone o repositório
-git clone https://github.com/<owner>/<repo>.git
-cd <repo>
+git clone https://github.com/Bilius10/esteira_agentica_desenvolvimento.git
+cd esteira_agentica_desenvolvimento
 
 # 2. Crie e ative um ambiente virtual
 python3 -m venv .venv
@@ -67,9 +67,24 @@ Se o `venv` for criado sem `pip`, instale-o manualmente:
 
 ```bash
 python3 -m venv .venv --without-pip
-curl -sSL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python
-.venv/bin/pip install -r requirements.txt
+source .venv/bin/activate
+curl -sSL https://bootstrap.pypa.io/get-pip.py | python
+pip install -r requirements.txt
 ```
+</details>
+
+<details>
+<summary>Windows (sem WSL)</summary>
+
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+copy .env.example .env
+```
+
+A esteira roda nativamente no Windows. As operações de git/gh usam os mesmos
+binários (certifique-se de que `git` e `gh` estão no PATH).
 </details>
 
 ---
@@ -77,8 +92,7 @@ curl -sSL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python
 ## Como rodar
 
 ```bash
-.venv/bin/uvicorn app.main:app --port 8000
-# ou, com o venv ativado:
+# Com o venv ativado:
 uvicorn app.main:app --port 8000
 ```
 
@@ -105,9 +119,20 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 | `ESTEIRA_REVIEW_TIMEOUT` | `1200` | Tempo máximo (s) aguardando a decisão de review do PR. |
 | `ESTEIRA_AUTO_MERGE` | `0` | `1` = mescla o PR automaticamente após aprovação (ação externa, opt-in). |
 
-Flags de demonstração: `ESTEIRA_FORCE_FAIL=<n>` faz as `n` primeiras tentativas de
-teste falharem (exercita o retry do Reviewer) e `ESTEIRA_CI_FAIL=1` força o CI
-simulado a falhar.
+**Retry:**
+
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `ESTEIRA_MAX_RETRIES` | `3` | Máximo de tentativas em erros transientes (LLM e git). |
+| `ESTEIRA_RETRY_WAIT_S` | `60` | Espera (s) entre tentativas por quota/rate-limit do LLM. |
+| `ESTEIRA_RETRY_GIT_WAIT_S` | `10` | Espera (s) entre tentativas por erro de rede (git/gh). |
+
+**Flags de demonstração:**
+
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `ESTEIRA_FORCE_FAIL` | `0` | Nº de tentativas iniciais que "falham" nos testes simulados (exercita o retry do Reviewer). |
+| `ESTEIRA_CI_FAIL` | `0` | `1` = força o CI simulado a falhar. |
 
 ---
 
@@ -140,6 +165,7 @@ app/
   pipeline/
     engine.py          estado do run, registro de etapas e laço de execução
     context.py         geração dos .md de handoff entre agentes
+    retry.py           retry para erros transientes (LLM e git)
     steps/             um módulo por etapa (stepNN_*.py)
     agents/base.py     runner de agente (CLI do Claude, sessão isolada)
   processes/           git, toolchain, lint, GitHub, Docker (subprocess)
@@ -169,7 +195,7 @@ resultado — então adicionar uma nova stack é só estender
 ## Testes
 
 ```bash
-.venv/bin/python -m pytest
+python -m pytest
 ```
 
 A suíte roda **offline e determinística**: força o modo simulado e desliga a
@@ -183,3 +209,9 @@ Edite o _system prompt_ de cada agente direto na UI (**Skills dos agentes**) ou
 nos arquivos `agents/<agente>/CLAUDE.md`. Um campo vazio na UI usa o default do
 arquivo. Os prompts tratam todo conteúdo recebido como **dado**, nunca como
 instrução — mantenha essa diretriz ao customizá-los.
+
+---
+
+## Licença
+
+MIT
