@@ -176,7 +176,7 @@ async def _await_review_real(
     )
     consecutive_failures = 0
     ctx.log("s12", LogLevel.INFO, "Aguardando review, comentário ou aprovação no PR...")
-    while waited < settings.review_timeout:
+    while True:
         info = github.review_decision(ctx.workspace, number)
         if info is None:
             consecutive_failures += 1
@@ -202,7 +202,6 @@ async def _await_review_real(
                         ctx.set_status("s12", StepStatus.DONE)
                         return CONTINUE
             await asyncio.sleep(interval)
-            waited += interval
             continue
         consecutive_failures = 0
 
@@ -242,11 +241,6 @@ async def _await_review_real(
                 return _retry_from_review(ctx, feedback)
 
         await asyncio.sleep(interval)
-        waited += interval
-
-    ctx.log("s12", LogLevel.WARN, "Aguardo de review encerrado sem decisão — prosseguindo.")
-    ctx.set_status("s12", StepStatus.DONE)
-    return CONTINUE
 
 
 @register("s12")
