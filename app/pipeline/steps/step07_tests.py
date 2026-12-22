@@ -54,26 +54,6 @@ def _guess_toolchain_name(ctx: RunContext) -> str:
     return "npm (jest)"
 
 
-def _simulate_tests(ctx: RunContext) -> TestResult:
-    coder = ctx.run.outputs.get("coder_output.json", {})
-    n_tests = max(3, len(coder.get("tests_written", [])) * 4)
-    name = _guess_toolchain_name(ctx)
-    attempt = getattr(ctx, "attempt", 1)
-    # Demo de retry: as primeiras `force_fail` tentativas falham.
-    if settings.force_fail and attempt <= settings.force_fail:
-        return TestResult(
-            task_id=ctx.run.task_id, status="fail", build_ok=True,
-            tests_run=n_tests, tests_passed=n_tests - 1, tests_failed=1,
-            coverage=71.0, errors=[f"[simulado] 1 teste falhou (tentativa {attempt})"],
-            toolchain=name, raw_output=f"[simulado] {name}: 1 falha na tentativa {attempt}",
-        )
-    return TestResult(
-        task_id=ctx.run.task_id, status="pass", build_ok=True,
-        tests_run=n_tests, tests_passed=n_tests, tests_failed=0,
-        coverage=93.5, errors=[], toolchain=name,
-        raw_output=f"[simulado] {name}: {n_tests} testes, 0 falhas, cobertura 93.5%",
-    )
-
 
 def _extract_error_lines(output: str) -> list[str]:
     """Seleciona as linhas de erro mais relevantes do output do runner.
@@ -206,15 +186,18 @@ def _log_failure(ctx: RunContext, result: TestResult) -> None:
 async def rodar_testes(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s8", StepStatus.RUNNING)
 
-    if settings.execute and ctx.workspace is not None:
-        ctx.log("s8", LogLevel.INFO, "Detectando toolchain...")
-        result = _real_tests(ctx)
-    else:
-        result = _simulate_tests(ctx)
-        ctx.log("s8", LogLevel.INFO, f"Detectando toolchain... encontrado: {result.toolchain}")
-        ctx.log("s8", LogLevel.INFO, f"$ build ({result.toolchain})")
-        ctx.log("s8", LogLevel.OK, "Build OK — sem erros")
-        ctx.log("s8", LogLevel.INFO, f"$ test --coverage")
+    if not ctx.workspace:
+        ctx.log("s8", LogLevel.ERR, "Workspace não disponível — testes não podem rodar")
+        ctx.set_status("s8", StepStatus.ERROR)
+        result = TestResult(
+            task_id=ctx.run.task_id, status="fail", build_ok=False,
+            errors=["Workspace não disponível"], raw_output="",
+        )
+        ctx.save_output("test_result.json", json.loads(result.model_dump_json()))
+        return CONTINUE
+
+    ctx.log("s8", LogLevel.INFO, "Detectando toolchain...")
+    result = _real_tests(ctx)
 
     if result.status == "pass":
         ctx.log("s8", LogLevel.OK, f"{result.tests_passed} testes passaram, {result.tests_failed} falharam")
