@@ -18,7 +18,7 @@ from app.pipeline.agents.base import (
     cognitive_base_path,
     extract_json,
     resolve_system_prompt,
-    run_agent,
+    run_agent_async,
 )
 from app.pipeline.context import coder_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
@@ -53,7 +53,7 @@ def _stub_content(path: str, action: str, title: str) -> str:
 
 
 
-def _run_coder_real(
+async def _run_coder_real(
     ctx: RunContext, planner_md: str, plan: dict, detected: dict,
     delta: Optional[dict] = None,
 ) -> tuple[list[dict], str, dict, int]:
@@ -104,8 +104,8 @@ def _run_coder_real(
         + " build, test, format, lint — cada um como lista de argumentos (ex.:"
         + " [\"pytest\", \"-q\"]) ou null quando não se aplicar."
     )
-    result = run_agent(ctx.task_input.model, system, user,
-                       effort=ctx.task_input.effort, max_tokens=8192)
+    result = await run_agent_async(ctx.task_input.model, system, user,
+                                   effort=ctx.task_input.effort, max_tokens=8192, ctx=ctx)
     data = extract_json(result.text) or {}
     files = data.get("files", [])
     for f in files:
@@ -156,8 +156,7 @@ async def codar(ctx: RunContext) -> Optional[str]:
 
     try:
         files, pr, chosen, tokens = await retry_agent_call(
-            lambda: asyncio.to_thread(
-                _run_coder_real, ctx, planner_md or json.dumps(plan, indent=2), plan, detected or {}, delta),
+            lambda: _run_coder_real(ctx, planner_md or json.dumps(plan, indent=2), plan, detected or {}, delta),
             max_attempts=settings.max_retries,
             wait_s=settings.retry_wait_s,
             on_retry=lambda a, m, w: ctx.log(

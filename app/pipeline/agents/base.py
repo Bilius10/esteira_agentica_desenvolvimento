@@ -11,14 +11,16 @@ o que permite rodar/demonstrar a esteira inteira sem chamar agentes.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from app.config import AGENTS_DIR
 
@@ -145,6 +147,73 @@ def run_agent(
         input_tokens=int(usage.get("input_tokens", 0) or 0),
         output_tokens=int(usage.get("output_tokens", 0) or 0),
     )
+
+
+def _build_agent_args(model: str, system_prompt: str, effort: str) -> tuple[list[str], dict[str, str]]:
+    claude = claude_cli_path()
+    if not claude:
+        raise RuntimeError("CLI do Claude indisponível.")
+    args = [claude, "-p", "--system-prompt", system_prompt, "--output-format", "json"]
+    if model and model != "default":
+        args += ["--model", model]
+    if effort in _VALID_EFFORT:
+        args += ["--effort", effort]
+    env = {**os.environ, "PATH": os.environ.get("PATH", "") + ":" + str(Path(claude).parent)}
+    return args, env
+
+
+def _parse_agent_output(stdout: str, stderr: str, returncode: int) -> AgentResult:
+    if returncode != 0:
+        err = (stderr or stdout or "").strip()[:300]
+        raise RuntimeError(f"CLI do Claude falhou (rc={returncode}): {err}")
+    try:
+        envelope = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("resposta do CLI do Claude não é JSON válido") from exc
+    if envelope.get("is_error") or envelope.get("subtype") not in (None, "success"):
+        raise RuntimeError(f"CLI do Claude retornou erro: {str(envelope.get('result', ''))[:200]}")
+    usage = envelope.get("usage") or {}
+    return AgentResult(
+        text=envelope.get("result", "") or "",
+        input_tokens=int(usage.get("input_tokens", 0) or 0),
+        output_tokens=int(usage.get("output_tokens", 0) or 0),
+    )
+
+
+async def run_agent_async(
+    model: str,
+    system_prompt: str,
+    user_message: str,
+    effort: str = "medium",
+    max_tokens: int = 4096,
+    ctx: Any = None,
+) -> AgentResult:
+    """Versão assíncrona de run_agent que permite cancelamento via ctx.request_stop()."""
+    args, env = _build_agent_args(model, system_prompt, effort)
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    if ctx is not None:
+        ctx._agent_proc = proc
+    try:
+        stdout_bytes, stderr_bytes = await proc.communicate(input=user_message.encode())
+    except asyncio.CancelledError:
+        try:
+            proc.terminate()
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except (ProcessLookupError, asyncio.TimeoutError):
+            proc.kill()
+        raise
+    finally:
+        if ctx is not None:
+            ctx._agent_proc = None
+    stdout = stdout_bytes.decode(errors="replace")
+    stderr = stderr_bytes.decode(errors="replace")
+    return _parse_agent_output(stdout, stderr, proc.returncode)
 
 
 def extract_json(text: str) -> Optional[dict]:

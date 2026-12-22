@@ -120,6 +120,7 @@ class RunContext:
         self.task: Optional[asyncio.Task] = None
         self.stopped = False
         self._checkpoint: Optional[asyncio.Future] = None
+        self._agent_proc: Optional[Any] = None
         self._cognitive_base: str = ""
         self._agent_prompts: dict = {}
         self.start_at: Optional[str] = None  # step_id para iniciar (resume)
@@ -286,6 +287,13 @@ class RunContext:
         self.stopped = True
         if self._checkpoint and not self._checkpoint.done():
             self._checkpoint.set_result({"decision": "stop"})
+        if self._agent_proc is not None:
+            try:
+                self._agent_proc.terminate()
+            except ProcessLookupError:
+                pass
+        if self.task and not self.task.done():
+            self.task.cancel()
 
     # ---- persistência de artefatos JSON (uso interno da engine) ----
     def save_output(self, name: str, data: dict[str, Any]) -> Path:
@@ -365,6 +373,14 @@ class PipelineEngine:
                 ctx.run.status = RunStatus.DONE
                 ctx.run.ended_at = time.time()
                 ctx.emit_run()
+        except asyncio.CancelledError:
+            cur = ctx.run.step(order[min(i, len(order) - 1)])
+            if cur and cur.status == StepStatus.RUNNING:
+                ctx.set_status(cur.id, StepStatus.ERROR)
+            ctx.log(order[min(i, len(order) - 1)], LogLevel.WARN, "Execução interrompida pelo usuário")
+            ctx.run.status = RunStatus.ERROR
+            ctx.run.ended_at = time.time()
+            ctx.emit_run()
         except Exception as exc:
             ctx.run.status = RunStatus.ERROR
             ctx.run.ended_at = time.time()

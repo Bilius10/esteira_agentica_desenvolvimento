@@ -18,7 +18,7 @@ from app.pipeline.agents.base import (
     extract_json,
     load_cognitive_base,
     resolve_system_prompt,
-    run_agent,
+    run_agent_async,
 )
 from app.pipeline.context import analyst_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
@@ -41,7 +41,7 @@ def _key_files_section(ctx: RunContext) -> str:
     )
 
 
-def _run_analyst_real(ctx: RunContext) -> tuple[dict, int]:
+async def _run_analyst_real(ctx: RunContext) -> tuple[dict, int]:
     ti = ctx.task_input
     system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
     cognitive_base = getattr(ctx, "_cognitive_base", "")
@@ -66,7 +66,7 @@ def _run_analyst_real(ctx: RunContext) -> tuple[dict, int]:
         + cb_section
         + "\nProduza o analyst_output.json conforme sua base cognitiva."
     )
-    result = run_agent(ti.model, system, user, effort=ti.effort)
+    result = await run_agent_async(ti.model, system, user, effort=ti.effort, ctx=ctx)
     data = extract_json(result.text) or {}
     data.setdefault("task_id", ti.task_id)
     data.setdefault("task_ref", ti.task_id)
@@ -84,7 +84,7 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
 
     try:
         data, tokens = await retry_agent_call(
-            lambda: asyncio.to_thread(_run_analyst_real, ctx),
+            lambda: _run_analyst_real(ctx),
             max_attempts=settings.max_retries,
             wait_s=settings.retry_wait_s,
             on_retry=lambda a, m, w: ctx.log(

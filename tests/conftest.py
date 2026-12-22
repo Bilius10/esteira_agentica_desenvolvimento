@@ -103,6 +103,10 @@ def _mock_run_agent(model, system, user, effort="medium", max_tokens=4096):
     )
 
 
+async def _mock_run_agent_async(model, system, user, effort="medium", max_tokens=4096, ctx=None):
+    return _mock_run_agent(model, system, user, effort, max_tokens)
+
+
 # ── Mocks de processos (git, docker, GitHub) ─────────────────────────
 
 def _mock_run_cmd(cmd, cwd=None, timeout=120):
@@ -186,13 +190,14 @@ def _mock_review_decision(workspace, pr_number):
 
 @pytest.fixture(autouse=True)
 def _mock_external_deps(monkeypatch, tmp_path):
-    # LLM — patchar em cada módulo que importou run_agent diretamente
+    # LLM — patchar run_agent (sync, mantido para compat) e run_agent_async
     monkeypatch.setattr(agent_base, "run_agent", _mock_run_agent)
+    monkeypatch.setattr(agent_base, "run_agent_async", _mock_run_agent_async)
     monkeypatch.setattr(agent_base, "claude_cli_path", lambda: "/usr/bin/claude-mock")
-    monkeypatch.setattr(step02_mod, "run_agent", _mock_run_agent)
-    monkeypatch.setattr(step03_mod, "run_agent", _mock_run_agent)
-    monkeypatch.setattr(step06_mod, "run_agent", _mock_run_agent)
-    monkeypatch.setattr(step08_mod, "run_agent", _mock_run_agent)
+    monkeypatch.setattr(step02_mod, "run_agent_async", _mock_run_agent_async)
+    monkeypatch.setattr(step03_mod, "run_agent_async", _mock_run_agent_async)
+    monkeypatch.setattr(step06_mod, "run_agent_async", _mock_run_agent_async)
+    monkeypatch.setattr(step08_mod, "run_agent_async", _mock_run_agent_async)
 
     # Execução real habilitada (mocks substituem as operações externas)
     monkeypatch.setattr(app_config.settings, "execute", True)

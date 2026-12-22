@@ -18,7 +18,7 @@ from app.pipeline.agents.base import (
     cognitive_base_path,
     extract_json,
     resolve_system_prompt,
-    run_agent,
+    run_agent_async,
 )
 from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
 from app.processes.git_ops import workspace_tree, read_changed_files
@@ -90,9 +90,9 @@ async def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict
         # Offload só da chamada bloqueante do CLI; as emissões (add_tokens/log)
         # ficam no event loop, pois a fila do SSE não é thread-safe.
         result = await retry_agent_call(
-            lambda: asyncio.to_thread(
-                run_agent, ctx.task_input.model, system, user,
-                effort=ctx.task_input.effort,
+            lambda: run_agent_async(
+                ctx.task_input.model, system, user,
+                effort=ctx.task_input.effort, ctx=ctx,
             ),
             max_attempts=settings.max_retries,
             wait_s=settings.retry_wait_s,
