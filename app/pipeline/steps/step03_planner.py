@@ -23,7 +23,7 @@ from app.pipeline.agents.base import (
     run_agent,
 )
 from app.pipeline.context import planner_to_md
-from app.pipeline.engine import CONTINUE, RunContext, register
+from app.pipeline.engine import CONTINUE, STOP, RunContext, register
 from app.processes.git_ops import workspace_tree
 
 AGENT = "planner"
@@ -167,11 +167,13 @@ async def planejar(ctx: RunContext) -> Optional[str]:
                 ),
             )
             if not data.get("steps"):
-                data = _simulate_plan(ctx, analyst, feedback)
+                ctx.log("s4", LogLevel.ERR, "LLM não retornou plano — planejamento não gerado")
+                ctx.set_status("s4", StepStatus.ERROR)
+                return STOP
         except Exception as exc:
-            ctx.log("s4", LogLevel.WARN, f"Falha no LLM ({exc}) — usando plano heurístico")
-            data = _simulate_plan(ctx, analyst, feedback)
-            tokens = estimate_tokens(json.dumps(analyst))
+            ctx.log("s4", LogLevel.ERR, f"Falha no LLM ({exc}) — planejamento não gerado")
+            ctx.set_status("s4", StepStatus.ERROR)
+            return STOP
 
     plan = PlanOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id})
     ctx.add_tokens(tokens)
