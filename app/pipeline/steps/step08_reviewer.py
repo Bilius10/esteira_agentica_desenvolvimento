@@ -81,8 +81,8 @@ async def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict
         gaps = [] if complete else (data.get("gaps") or (["Testes não passaram"] if not tests_pass else ["Gaps identificados"]))
         return complete, gaps
     except Exception as exc:
-        ctx.log("s9", LogLevel.WARN, f"Falha no LLM ({exc}) — avaliando por heurística")
-        return tests_pass, ([] if tests_pass else ["Testes falharam"])
+        ctx.log("s9", LogLevel.WARN, f"Falha no LLM do Reviewer ({exc}) — usando resultado dos testes")
+        return tests_pass, ([] if tests_pass else [f"Testes falharam (reviewer indisponível: {exc})"])
 
 
 @register("s9")
