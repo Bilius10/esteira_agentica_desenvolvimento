@@ -71,7 +71,6 @@ def default_skills() -> dict:
 
 
 _VALID_EFFORT = {"low", "medium", "high", "xhigh", "max"}
-_CLI_TIMEOUT_S = 300
 
 
 def claude_cli_path() -> Optional[str]:
@@ -120,17 +119,13 @@ def run_agent(
     if effort in _VALID_EFFORT:
         args += ["--effort", effort]
 
-    try:
-        proc = subprocess.run(
+    proc = subprocess.run(
             args,
             input=user_message,
             capture_output=True,
             text=True,
-            timeout=_CLI_TIMEOUT_S,
             env={**os.environ, "PATH": os.environ.get("PATH", "") + ":" + str(Path(claude).parent)},
         )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"timeout ({_CLI_TIMEOUT_S}s) ao chamar o CLI do Claude") from exc
 
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[:300]
