@@ -23,7 +23,7 @@ from app.pipeline.agents.base import (
     run_agent,
 )
 from app.pipeline.context import coder_to_md
-from app.pipeline.engine import CONTINUE, RunContext, register
+from app.pipeline.engine import CONTINUE, STOP, RunContext, register
 from app.processes import toolchain as toolchain_mod
 from app.processes.git_ops import read_workspace_files, workspace_tree
 
@@ -188,9 +188,9 @@ async def codar(ctx: RunContext) -> Optional[str]:
             if not files:
                 files, pr = _simulate_coder(ctx, plan)
         except Exception as exc:
-            ctx.log("s7", LogLevel.WARN, f"Falha no LLM ({exc}) — usando implementação heurística")
-            files, pr = _simulate_coder(ctx, plan)
-            tokens = estimate_tokens(json.dumps(plan))
+            ctx.log("s7", LogLevel.ERR, f"Falha no LLM ({exc}) — implementação não gerada")
+            ctx.set_status("s7", StepStatus.ERROR)
+            return STOP
 
     tc = toolchain_mod.choose(detected, chosen) or {}
     if tc:

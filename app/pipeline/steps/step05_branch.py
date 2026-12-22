@@ -51,6 +51,26 @@ async def criar_branch(ctx: RunContext) -> Optional[str]:
                 return STOP
             ctx.workspace = dest
 
+        # Checkout da base_branch se diferente do default (ex.: multi_runs).
+        base = ctx.task_input.base_branch
+        if base and base not in ("main", "master"):
+            ctx.log("s6", LogLevel.INFO, f"$ git fetch origin {base} && git checkout {base}")
+            code_f, out_f = git_ops.run_cmd(
+                ["git", "-C", str(ctx.workspace), "fetch", "origin", base], timeout=60,
+            )
+            if code_f != 0:
+                ctx.log("s6", LogLevel.ERR, f"Falha ao fetch da base {base}: {out_f.strip()[:300]}")
+                ctx.set_status("s6", StepStatus.ERROR)
+                return STOP
+            code_c, out_c = git_ops.run_cmd(
+                ["git", "-C", str(ctx.workspace), "checkout", base],
+            )
+            if code_c != 0:
+                ctx.log("s6", LogLevel.ERR, f"Falha ao checkout da base {base}: {out_c.strip()[:300]}")
+                ctx.set_status("s6", StepStatus.ERROR)
+                return STOP
+            ctx.log("s6", LogLevel.OK, f"Base: {base}")
+
         ctx.log("s6", LogLevel.INFO, f"$ git checkout -b {branch}")
         status, out = git_ops.checkout_new_branch(ctx.workspace, branch)
         ctx.branch_name = branch  # type: ignore[attr-defined]

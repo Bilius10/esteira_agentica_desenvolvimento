@@ -120,6 +120,15 @@ async def revisar(ctx: RunContext) -> Optional[str]:
     for g in gaps:
         ctx.log("s9", LogLevel.WARN, f"Gap detectado: {g}")
 
+    # Escalar cedo se nenhum teste rodou — retry não vai resolver (ex.: pré-requisito ausente).
+    tests_run = test_result.get("tests_run", 0) or 0
+    if attempt > 1 and tests_run == 0:
+        ctx.log("s9", LogLevel.ERR,
+                "Nenhum teste rodou em 2+ tentativas — provável bloqueio de pré-requisito. Escalando.")
+        ctx.set_extra("s9", {"escalation": {"gaps": gaps, "reason": "zero_tests_on_retry"}})
+        ctx.set_status("s9", StepStatus.ERROR)
+        return STOP
+
     if attempt >= retry_max:
         # 3ª falha → escalada.
         ctx.log("s9", LogLevel.ERR, "Máximo de tentativas atingido — escalando para o usuário")
