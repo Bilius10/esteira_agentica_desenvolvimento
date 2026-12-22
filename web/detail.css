@@ -365,3 +365,15 @@
 .artifact-name { font-size: 13px; font-family: var(--font-mono); color: var(--accent); cursor: pointer; padding: 6px 8px; border-radius: 6px; }
 .artifact-name:hover { background: var(--surface-hover); }
 .artifact-content { font-size: 12px; font-family: var(--font-mono); background: var(--bg-code); border-radius: 6px; padding: 12px; margin: 4px 0 8px; max-height: 400px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; color: var(--text); border: 1px solid var(--border); }
+
+.diff-section { padding: 0 16px 12px; }
+.diff-header { font-size: 12px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); cursor: pointer; padding: 6px 0; }
+.diff-content { font-size: 12px; font-family: var(--font-mono); background: var(--bg-code); border-radius: 6px; padding: 12px; margin: 4px 0 8px; max-height: 500px; overflow-y: auto; white-space: pre; color: var(--text); border: 1px solid var(--border); line-height: 1.5; }
+.diff-add { color: #22c55e; }
+.diff-del { color: #ef4444; }
+.diff-hunk { color: #7F77DD; font-weight: 500; }
+
+.all-logs-toggle { margin: 12px 0 0; }
+.all-logs-header { font-size: 12px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); cursor: pointer; padding: 6px 0; }
+.all-logs-body { max-height: 600px; overflow-y: auto; background: var(--bg-code); border-radius: 6px; padding: 8px; margin-top: 4px; border: 1px solid var(--border); }
+.log-step-tag { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--surface-hover); color: var(--muted); margin-right: 6px; white-space: nowrap; }

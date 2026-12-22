@@ -42,6 +42,7 @@ export function initDrawer(containerEl, callbacks) {
       <div class="drawer-header" id="drawerHeader"></div>
       <div class="drawer-stats" id="drawerStats"></div>
       <div class="drawer-steps" id="drawerSteps"></div>
+      <div class="drawer-diff" id="drawerDiff"></div>
       <div class="drawer-artifacts" id="drawerArtifacts"></div>
       <div class="drawer-quick-actions" id="drawerActions"></div>
     </div>
@@ -81,12 +82,15 @@ export async function openDrawer(taskId) {
     renderQuickActions(run);
     renderArtifacts(taskId);
 
+    renderDiff(run);
+
     connectRunSSE(taskId, {
       onStep: onStepUpdate,
       onLog: onLogLine,
       onRun: onRunUpdate,
       onCheckpoint: onCheckpointEvent,
       onContext: (data) => renderArtifacts(_currentTaskId),
+      onDiff: (diff) => _updateDiff(diff),
     });
   } catch (e) {
     console.error('Failed to load run:', e);
@@ -228,8 +232,22 @@ function renderSteps(run) {
       </div>`;
     }
   }
+  html += `<details class="all-logs-toggle"><summary class="all-logs-header">Ver todos os logs</summary><div class="all-logs-body" id="allLogsBody"></div></details>`;
   el.innerHTML = html;
   _attachStepListeners();
+  const allLogsBody = el.querySelector('#allLogsBody');
+  if (allLogsBody) {
+    let allLogs = [];
+    for (const s of steps) {
+      const sid = s.id || s.step_id;
+      const sLogs = logs[sid] || s.logs || [];
+      for (const l of sLogs) allLogs.push({ ...l, _step: sid, _title: s.title });
+    }
+    allLogsBody.innerHTML = allLogs.map(l => {
+      const level = l.level || 'INFO';
+      return `<div class="log-line"><span class="log-ts">${escapeHtml(l.ts || '')}</span><span class="log-level ${level}">${level}</span><span class="log-step-tag">${escapeHtml(l._title)}</span><span class="log-msg">${_sanitizeLogHtml(l.msg || '')}</span></div>`;
+    }).join('');
+  }
 }
 
 function _phaseStatus(steps) {
@@ -316,6 +334,36 @@ function renderQuickActions(run) {
   el.querySelectorAll('button').forEach(btn => {
     btn.addEventListener('click', () => _handleAction(btn.dataset.action));
   });
+}
+
+function renderDiff(run) {
+  const el = _containerEl.querySelector('#drawerDiff');
+  if (!el) return;
+  const diff = (run.outputs && run.outputs._diff) || '';
+  if (!diff) { el.innerHTML = ''; return; }
+  el.innerHTML = `<details class="diff-section" open>
+    <summary class="diff-header">Diff das alterações</summary>
+    <pre class="diff-content">${_colorDiff(diff)}</pre>
+  </details>`;
+}
+
+function _updateDiff(diffText) {
+  const el = _containerEl.querySelector('#drawerDiff');
+  if (!el) return;
+  if (_runData) { if (!_runData.outputs) _runData.outputs = {}; _runData.outputs._diff = diffText; }
+  el.innerHTML = `<details class="diff-section" open>
+    <summary class="diff-header">Diff das alterações</summary>
+    <pre class="diff-content">${_colorDiff(diffText)}</pre>
+  </details>`;
+}
+
+function _colorDiff(text) {
+  return escapeHtml(text).split('\n').map(line => {
+    if (line.startsWith('+') && !line.startsWith('+++')) return `<span class="diff-add">${line}</span>`;
+    if (line.startsWith('-') && !line.startsWith('---')) return `<span class="diff-del">${line}</span>`;
+    if (line.startsWith('@@')) return `<span class="diff-hunk">${line}</span>`;
+    return line;
+  }).join('\n');
 }
 
 async function renderArtifacts(taskId) {
