@@ -20,13 +20,10 @@ from app.processes import docker_ops
 async def preparar_docker(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s6b", StepStatus.RUNNING)
 
-    if not settings.execute or ctx.workspace is None:
-        ctx.log("s6b", LogLevel.INFO, "Verificando Dockerfile no repositório...")
-        ctx.log("s6b", LogLevel.OK, "Dockerfile encontrado")
-        ctx.log("s6b", LogLevel.INFO, "$ docker build -t esteira-<id> .")
-        ctx.log("s6b", LogLevel.OK, "Imagem Docker construída com sucesso")
-        ctx.set_status("s6b", StepStatus.DONE)
-        return CONTINUE
+    if not ctx.workspace:
+        ctx.log("s6b", LogLevel.ERR, "Workspace não disponível — Docker não pode ser preparado")
+        ctx.set_status("s6b", StepStatus.ERROR)
+        return STOP
 
     if not docker_ops.docker_available():
         ctx.log("s6b", LogLevel.ERR,
