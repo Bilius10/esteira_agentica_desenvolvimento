@@ -71,7 +71,6 @@ async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
     ctx = create_run(task_input)
     if req.agent_prompts:
         ctx._agent_prompts = req.agent_prompts
-    ctx.task = asyncio.create_task(start_pipeline(ctx))
     return JSONResponse({
         "task_id": task_input.task_id,
         "task_input": json.loads(task_input.model_dump_json()),
@@ -119,6 +118,17 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
     if row is None:
         raise HTTPException(status_code=404, detail="run não encontrado")
     return JSONResponse(row)
+
+
+@app.post("/api/runs/{task_id}/start")
+async def start_run_endpoint(task_id: str) -> JSONResponse:
+    ctx = get_run(task_id)
+    if ctx is None:
+        raise HTTPException(status_code=404, detail="run não encontrado")
+    if ctx.run.status != RunStatus.IDLE:
+        raise HTTPException(status_code=409, detail=f"run já iniciada (status: {ctx.run.status.value})")
+    ctx.task = asyncio.create_task(start_pipeline(ctx))
+    return JSONResponse({"ok": True, "task_id": task_id})
 
 
 @app.post("/api/runs/{task_id}/stop")

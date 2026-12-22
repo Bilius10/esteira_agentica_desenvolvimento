@@ -285,7 +285,12 @@ function _attachStepListeners() {
 function renderQuickActions(run) {
   const el = _containerEl.querySelector('#drawerActions');
   const status = run.status || 'idle';
-  let html = `<button class="action-btn danger" data-action="stop">Parar</button>`;
+  let html = '';
+  if (status === 'idle') {
+    html += `<button class="action-btn primary" data-action="start">Iniciar execu\u00e7\u00e3o</button>`;
+  } else {
+    html += `<button class="action-btn danger" data-action="stop">Parar</button>`;
+  }
   if (status === 'waiting') {
     html += `<button class="action-btn primary" data-action="approve">Aprovar</button>`;
     html += `<button class="action-btn secondary" data-action="reject">Rejeitar</button>`;
@@ -301,6 +306,7 @@ function renderQuickActions(run) {
 
 function _handleAction(action) {
   if (!_currentTaskId) return;
+  if (action === 'start' && _callbacks.onStart) _callbacks.onStart(_currentTaskId);
   if (action === 'stop' && _callbacks.onStop) _callbacks.onStop(_currentTaskId);
   if (action === 'approve' && _callbacks.onCheckpoint) _callbacks.onCheckpoint(_currentTaskId, 'approve', '');
   if (action === 'reject' && _callbacks.onCheckpoint) _callbacks.onCheckpoint(_currentTaskId, 'reject', '');

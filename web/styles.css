@@ -277,3 +277,23 @@ body {
   .column { min-width: 200px; max-width: 220px; flex: 0 0 200px; }
   .board { gap: 8px; padding: 12px; }
 }
+
+.card-start-btn {
+  display: block;
+  width: 100%;
+  padding: 6px 0;
+  margin-top: 8px;
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  font-size: .75rem;
+  font-family: var(--font-body);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s;
+}
+.card-start-btn:hover { background: #3b5de7; }
+.card-start-btn:disabled { opacity: .5; cursor: wait; }
+
+.card.idle { border-left: 3px solid var(--dim); }

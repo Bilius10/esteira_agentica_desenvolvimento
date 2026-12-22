@@ -1,4 +1,5 @@
 import { formatElapsed, repoShortName, truncate } from './utils.js';
+import { startRun } from './api.js';
 
 const COLUMNS = [
   { id: 'col-backlog', title: 'Backlog', phase: 'backlog', color: 'var(--dim)' },
@@ -76,12 +77,22 @@ export function renderCard(run) {
     <div class="card-repo">${repoShortName(run.repo_url)}</div>
     <div class="card-substeps">${getSubStepDots(steps, stepsInPhase)}</div>
     <div class="card-substep-label">${getSubStepLabel(steps, stepsInPhase)}</div>
+    ${(run.status === 'idle') ? '<button class="card-start-btn" data-start-task="' + (run.task_id || run.id) + '">Iniciar</button>' : ''}
     <div class="card-footer">
       <span class="card-time" data-started="${run.started_at || ''}">${formatElapsed(run.started_at)}</span>
       <span class="card-model">${run.model || 'default'}</span>
     </div>
   `;
 
+  const startBtn = el.querySelector('[data-start-task]');
+  if (startBtn) {
+    startBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      startBtn.disabled = true;
+      startBtn.textContent = 'Iniciando...';
+      await startRun(startBtn.dataset.startTask);
+    });
+  }
   el.addEventListener('click', () => {
     if (_onCardClick) _onCardClick(el.dataset.taskId);
   });
@@ -90,12 +101,13 @@ export function renderCard(run) {
 }
 
 function _applyCardStatus(el, run) {
-  el.classList.remove('running', 'waiting', 'error', 'done');
+  el.classList.remove('idle', 'running', 'waiting', 'error', 'done');
   const status = run.status;
   if (status === 'running') el.classList.add('running');
   else if (status === 'waiting') el.classList.add('waiting');
   else if (status === 'error') el.classList.add('error');
   else if (status === 'done') el.classList.add('done');
+  else if (status === 'idle') el.classList.add('idle');
 }
 
 export function updateCard(taskId, data) {

@@ -2,7 +2,7 @@ import { initBoard, renderBoard, moveCard, updateCard, updateNotifBadge, highlig
 import { initDrawer, openDrawer, closeDrawer } from './drawer.js';
 import { initForm, openForm, closeForm } from './form.js';
 import { connectBoardSSE } from './sse.js';
-import { fetchRuns, fetchSummary, stopRun, resolveCheckpoint, retryStep } from './api.js';
+import { fetchRuns, fetchSummary, startRun, stopRun, resolveCheckpoint, retryStep } from './api.js';
 import { formatElapsed } from './utils.js';
 
 function init() {
@@ -17,6 +17,9 @@ function init() {
 
   initDrawer(drawerContainer, {
     onClose: (taskId) => highlightCard(null),
+    onStart: async (taskId) => {
+      await startRun(taskId);
+    },
     onStop: async (taskId) => {
       await stopRun(taskId);
     },

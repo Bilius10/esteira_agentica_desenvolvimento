@@ -47,6 +47,11 @@ export async function createRun(data) {
   });
 }
 
+export async function startRun(taskId) {
+  const res = await fetch(`/api/runs/${taskId}/start`, { method: "POST" });
+  return res.json();
+}
+
 export async function stopRun(taskId) {
   return _fetch(`/runs/${taskId}/stop`, { method: 'POST' });
 }

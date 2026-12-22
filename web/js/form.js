@@ -80,7 +80,7 @@ export function initForm(containerEl, callbacks) {
         </div>
         <div class="ntd-footer">
           <button class="btn-cancel" id="formCancel">Cancelar</button>
-          <button class="btn-start" id="formSubmit">Iniciar Execução</button>
+          <button class="btn-start" id="formSubmit">Criar Tarefa</button>
         </div>
       </div>
     </div>
@@ -182,6 +182,6 @@ async function submitForm() {
     errEl.textContent = `Erro: ${e.message}`;
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Iniciar Execução';
+    btn.textContent = 'Criar Tarefa';
   }
 }
