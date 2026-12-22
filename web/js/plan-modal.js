@@ -2,6 +2,8 @@ import { overlayOpened, dismissOverlay } from './overlay.js';
 import { escapeHtml } from './utils.js';
 
 let _overlay = null;
+let _taskId = null;
+const _drafts = new Map();  // ajuste digitado e ainda não enviado, por tarefa
 
 /** ``onDecision(decision, feedback)`` recebe 'approve' ou 'reject'. */
 export function initPlanModal(onDecision) {
@@ -18,7 +20,7 @@ export function initPlanModal(onDecision) {
       </div>
       <div class="plan-body" id="planBody"></div>
       <div class="plan-footer">
-        <textarea id="planFeedback" rows="3" placeholder="Para pedir um ajuste, descreva o que deve mudar no plano..."></textarea>
+        <textarea id="planFeedback" rows="3" aria-label="Ajuste no plano" placeholder="Para pedir um ajuste, descreva o que deve mudar no plano..."></textarea>
         <div class="plan-buttons">
           <button class="action-btn secondary" id="planReject">Pedir ajuste</button>
           <button class="action-btn primary" id="planApprove">Aprovar plano</button>
@@ -29,6 +31,7 @@ export function initPlanModal(onDecision) {
 
   _overlay.addEventListener('click', (e) => { if (e.target === _overlay) closePlanModal(); });
   _overlay.querySelector('#planClose').addEventListener('click', closePlanModal);
+  _overlay.querySelector('#planFeedback').addEventListener('input', (e) => _drafts.set(_taskId, e.target.value));
   _overlay.querySelector('#planApprove').addEventListener('click', () => {
     closePlanModal();
     onDecision('approve', '');
@@ -46,7 +49,8 @@ export function initPlanModal(onDecision) {
   });
 }
 
-export function openPlanModal({ steps = [], branch_name: branch = '' }) {
+export function openPlanModal(taskId, { steps = [], branch_name: branch = '' }) {
+  _taskId = taskId;
   _overlay.querySelector('#planBranch').textContent = branch ? `Branch: ${branch}` : '';
   _overlay.querySelector('#planBody').innerHTML = steps.map(s => `
     <div class="plan-step">
@@ -58,7 +62,7 @@ export function openPlanModal({ steps = [], branch_name: branch = '' }) {
       </div>
     </div>`).join('') || '<div class="pane-empty">O Planner não detalhou passos.</div>';
   const field = _overlay.querySelector('#planFeedback');
-  field.value = '';
+  field.value = _drafts.get(taskId) || '';
   field.classList.remove('invalid');
   _overlay.classList.add('open');
   overlayOpened(hidePlanModal);
@@ -72,6 +76,7 @@ function hidePlanModal() {
   _overlay.classList.remove('open');
 }
 
-export function isPlanModalOpen() {
-  return _overlay.classList.contains('open');
+/** Descarta o ajuste digitado, depois que o servidor aceitou a decisão. */
+export function clearPlanDraft(taskId) {
+  _drafts.delete(taskId);
 }

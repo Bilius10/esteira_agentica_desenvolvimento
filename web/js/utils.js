@@ -12,12 +12,6 @@ export function formatElapsed(startedAt, endedAt = null) {
   return `${h}h ${m}m`;
 }
 
-export function formatTime(ts) {
-  if (!ts) return '--';
-  const d = new Date(ts * 1000);
-  return d.toTimeString().slice(0, 8);
-}
-
 export function truncate(text, maxLen) {
   if (!text) return '';
   return text.length > maxLen ? text.slice(0, maxLen) + '...' : text;
@@ -41,6 +35,15 @@ export function prLink(url, className) {
   if (!/^https:\/\//.test(url || '')) return '';
   const number = (url.match(/\/pull\/(\d+)/) || [])[1];
   return `<a class="${className}" href="${escapeHtml(url)}" target="_blank" rel="noopener">Abrir PR${number ? ' #' + number : ''} \u2197</a>`;
+}
+
+/** Faz Enter e Espaço valerem como clique em ``el`` (não nos botões dentro dele). */
+export function clickOnKeys(el, selector) {
+  el.addEventListener('keydown', (e) => {
+    if ((e.key !== 'Enter' && e.key !== ' ') || !e.target.matches(selector)) return;
+    e.preventDefault();
+    e.target.click();
+  });
 }
 
 export function showToast(message) {

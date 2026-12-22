@@ -4,7 +4,9 @@ async function _fetch(path, opts = {}) {
   const res = await fetch(BASE + path, opts);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error(typeof body.detail === 'string' ? body.detail : `Erro ${res.status} no servidor`);
+    const error = new Error(typeof body.detail === 'string' ? body.detail : `Erro ${res.status} no servidor`);
+    error.status = res.status;
+    throw error;
   }
   return res.json();
 }
@@ -27,16 +29,8 @@ export async function fetchSummary() {
   return _fetch('/runs/summary');
 }
 
-export async function fetchAwaiting() {
-  return _fetch('/runs/awaiting');
-}
-
 export async function fetchContextFiles(taskId) {
   return _fetch(`/runs/${taskId}/context`);
-}
-
-export async function fetchAgentSkills() {
-  return _fetch('/agents/skills');
 }
 
 export async function createRun(data) {
@@ -63,6 +57,10 @@ export async function resolveCheckpoint(taskId, decision, feedback = '') {
   });
 }
 
-export async function retryStep(taskId, stepId) {
-  return _fetch(`/runs/${taskId}/retry/${stepId}`, { method: 'POST' });
+export async function retryRun(taskId) {
+  return _fetch(`/runs/${taskId}/retry`, { method: 'POST' });
+}
+
+export async function deleteRun(taskId) {
+  return _fetch(`/runs/${taskId}`, { method: 'DELETE' });
 }

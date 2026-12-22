@@ -50,7 +50,7 @@
   align-items: center;
   justify-content: center;
 }
-.ntd-close:hover { color: var(--text); border-color: var(--dim); }
+.ntd-close:hover { color: var(--text); border-color: var(--line); }
 
 .ntd-body {
   flex: 1;
@@ -128,7 +128,7 @@
   cursor: pointer;
   transition: all 0.2s;
 }
-.btn-cancel:hover { border-color: var(--dim); color: var(--text); }
+.btn-cancel:hover { border-color: var(--line); color: var(--text); }
 
 .btn-start {
   padding: 8px 24px;

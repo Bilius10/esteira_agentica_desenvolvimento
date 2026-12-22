@@ -1,8 +1,8 @@
-import { escapeHtml, formatElapsed, prLink, repoShortName, showToast, truncate } from './utils.js';
+import { clickOnKeys, escapeHtml, formatElapsed, prLink, repoShortName, showToast, truncate } from './utils.js';
 import { startRun } from './api.js';
 
 const COLUMNS = [
-  { id: 'col-backlog', title: 'Backlog', phase: 'backlog', color: 'var(--dim)' },
+  { id: 'col-backlog', title: 'Backlog', phase: 'backlog', color: 'var(--line)' },
   { id: 'col-ambiente', title: 'Ambiente', phase: 'ambiente', color: 'var(--accent)' },
   { id: 'col-analise', title: 'Análise & Planej.', phase: 'analise', color: 'var(--purple)' },
   { id: 'col-aprovacao', title: 'Aprovação', phase: 'aprovacao', color: 'var(--yellow)' },
@@ -30,6 +30,7 @@ export function initBoard(containerEl, onCardClick) {
   _onCardClick = onCardClick;
   containerEl.innerHTML = '';
   _containers = {};
+  clickOnKeys(containerEl, '.card');
 
   for (const col of COLUMNS) {
     const colEl = document.createElement('div');
@@ -62,56 +63,57 @@ export function renderBoard(runs) {
   updateColumnCounts();
 }
 
-export function renderCard(run) {
+function renderCard(run) {
+  const taskId = run.task_id || run.id;
+  const finished = run.status === 'done' || run.status === 'error';
+  const label = cardLabel(run);
   const el = document.createElement('div');
-  el.className = `card ${run.status || 'idle'}`;
-  el.dataset.taskId = run.task_id || run.id;
-
-  const phase = run.phase || 'backlog';
-  const stepsInPhase = PHASE_STEPS[phase] || [];
-  const steps = run.steps || [];
-
+  el.className = `card ${run.status}`;
+  el.dataset.taskId = taskId;
+  el.tabIndex = 0;
+  el.setAttribute('role', 'group');
+  el.setAttribute('aria-label', `Tarefa: ${run.title}`);
   el.innerHTML = `
     <div class="card-title">${escapeHtml(truncate(run.title, 60))}</div>
     <div class="card-repo">${escapeHtml(repoShortName(run.repo_url))}</div>
-    <div class="card-substeps">${getSubStepDots(steps, stepsInPhase)}</div>
-    <div class="card-substep-label">${escapeHtml(getSubStepLabel(steps, stepsInPhase))}</div>
-    ${(run.status === 'idle') ? '<button class="card-start-btn" data-start-task="' + (run.task_id || run.id) + '">Iniciar</button>' : ''}
+    <div class="card-substeps">${subStepDots(run)}</div>
+    <div class="card-substep-label ${label.cls || ''}">${escapeHtml(label.text)}</div>
+    ${run.status === 'idle' && !run.queued ? '<button class="card-start-btn">Iniciar</button>' : ''}
     ${prLink(run.pr_url, 'card-pr')}
     <div class="card-footer">
-      <span class="card-time" data-started="${run.started_at || ''}">${formatElapsed(run.started_at, ['done', 'error'].includes(run.status) ? run.ended_at : null)}</span>
+      <span class="card-time" data-started="${run.started_at || ''}">${run.started_at ? formatElapsed(run.started_at, finished ? run.ended_at : null) : ''}</span>
       <span class="card-model">${escapeHtml(run.model || 'default')}</span>
     </div>
   `;
 
-  const startBtn = el.querySelector('[data-start-task]');
-  if (startBtn) {
-    startBtn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      startBtn.disabled = true;
-      startBtn.textContent = 'Iniciando...';
-      try {
-        await startRun(startBtn.dataset.startTask);
-      } catch (err) {
-        showToast(err.message);
-        startBtn.disabled = false;
-        startBtn.textContent = 'Iniciar';
-      }
-    });
-  }
-  el.querySelector('.card-pr')?.addEventListener('click', (e) => e.stopPropagation());
-  el.addEventListener('click', () => {
-    if (_onCardClick) _onCardClick(el.dataset.taskId);
+  const startBtn = el.querySelector('.card-start-btn');
+  startBtn?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    startBtn.disabled = true;
+    startBtn.textContent = 'Iniciando...';
+    try {
+      await startRun(taskId);
+    } catch (err) {
+      showToast(err.message);
+      startBtn.disabled = false;
+      startBtn.textContent = 'Iniciar';
+    }
   });
-
+  el.querySelector('.card-pr')?.addEventListener('click', (e) => e.stopPropagation());
+  el.addEventListener('click', () => _onCardClick(taskId));
   return el;
+}
+
+function findCard(taskId) {
+  return document.querySelector(`.card[data-task-id="${taskId}"]`);
 }
 
 /** Redesenha o card e o coloca na raia da fase atual. */
 export function upsertCard(run) {
   const target = _containers[run.phase || 'backlog'];
   if (!target) return;
-  const current = document.querySelector(`.card[data-task-id="${run.task_id || run.id}"]`);
+  const current = findCard(run.task_id);
+  const focused = current?.contains(document.activeElement);
   const card = renderCard(run);
   if (current && current.parentElement === target) {
     current.replaceWith(card);
@@ -120,6 +122,12 @@ export function upsertCard(run) {
     card.classList.add('card-entering');
     target.prepend(card);
   }
+  if (focused) card.focus({ preventScroll: true });
+  updateColumnCounts();
+}
+
+export function removeCard(taskId) {
+  findCard(taskId)?.remove();
   updateColumnCounts();
 }
 
@@ -142,34 +150,23 @@ export function updateNotifBadge(count) {
   badge.style.display = count > 0 ? 'flex' : 'none';
 }
 
-function getSubStepDots(steps, stepsInPhase) {
-  return stepsInPhase.map(sid => {
-    const step = steps.find(s => (s.id || s.step_id) === sid);
-    let cls = '';
-    if (step) {
-      const st = step.status;
-      if (st === 'done' || st === 'skipped') cls = 'done';
-      else if (st === 'running' || st === 'waiting') cls = 'active';
-      else if (st === 'error') cls = 'error';
-    }
-    return `<div class="card-substep-dot ${cls}"></div>`;
+const DOT_CLASS = { done: 'done', skipped: 'done', running: 'active', waiting: 'active', error: 'error' };
+
+function subStepDots(run) {
+  return (PHASE_STEPS[run.phase] || []).map(id => {
+    // Runs concluídas vêm do banco sem a lista de etapas.
+    const status = run.status === 'done' ? 'done' : (run.steps || []).find(s => s.id === id)?.status;
+    return `<div class="card-substep-dot ${DOT_CLASS[status] || ''}"></div>`;
   }).join('');
 }
 
-function getSubStepLabel(steps, stepsInPhase) {
-  for (const sid of stepsInPhase) {
-    const step = steps.find(s => (s.id || s.step_id) === sid);
-    if (step && step.status === 'running') {
-      return `${step.title || sid} executando...`;
-    }
-    if (step && step.status === 'waiting') {
-      return 'Aguardando aprovação';
-    }
-  }
-  const allDone = stepsInPhase.every(sid => {
-    const step = steps.find(s => (s.id || s.step_id) === sid);
-    return step && (step.status === 'done' || step.status === 'skipped');
-  });
-  if (allDone && stepsInPhase.length > 0) return 'Concluída';
-  return '';
+/** O que está acontecendo com a tarefa; ``cls`` destaca o que depende do usuário. */
+function cardLabel(run) {
+  if (run.queued) return { text: 'Na fila, aguardando vaga' };
+  if (run.status === 'done') return { text: 'Concluída' };
+  if (run.status === 'error') return { text: run.failed_step ? `Erro em: ${run.failed_step}` : 'Erro', cls: 'error' };
+  if (run.status === 'waiting') return { text: 'Aguardando sua aprovação', cls: 'attention' };
+  if (run.awaiting_review) return { text: 'Aguardando você no GitHub', cls: 'attention' };
+  const current = (run.steps || []).find(s => s.status === 'running');
+  return { text: current ? `${current.title}...` : '' };
 }

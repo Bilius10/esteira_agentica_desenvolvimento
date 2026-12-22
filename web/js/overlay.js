@@ -1,5 +1,5 @@
 /**
- * Telas sobrepostas (detalhe, formulário, popup do plano) no histórico do navegador:
+ * Telas sobrepostas (detalhe, formulário, popups) no histórico do navegador:
  * o botão Voltar do celular fecha a tela aberta em vez de sair da esteira.
  */
 const _open = [];
@@ -25,4 +25,8 @@ export function dismissOverlay(hide) {
 window.addEventListener('popstate', (e) => {
   const keep = (e.state && e.state.overlays) || 0;
   _open.splice(keep).reverse().forEach(fn => fn());
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && _open.length) dismissOverlay(_open[_open.length - 1]);
 });

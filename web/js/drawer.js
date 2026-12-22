@@ -1,8 +1,11 @@
 import * as api from './api.js';
 import { overlayOpened, dismissOverlay } from './overlay.js';
 import { connectRunSSE, disconnectRunSSE } from './sse.js';
-import { formatElapsed, escapeHtml, repoShortName, prLink, showToast } from './utils.js';
-import { initPlanModal, openPlanModal, closePlanModal, isPlanModalOpen } from './plan-modal.js';
+import { clickOnKeys, formatElapsed, escapeHtml, repoShortName, prLink, showToast } from './utils.js';
+import { initPlanModal, openPlanModal, closePlanModal, clearPlanDraft } from './plan-modal.js';
+import { confirmAction } from './confirm-modal.js';
+
+const RECONNECT_MS = 3000;
 
 const STATUS_ICON = { pending: '\u2015', waiting: '\u23F8', done: '\u2713', error: '\u2715', skipped: '\u2014' };
 const STATUS_LABEL = { idle: 'não iniciada', running: 'em execução', waiting: 'aguardando aprovação', done: 'concluída', error: 'erro' };
@@ -51,7 +54,7 @@ export function initDrawer(containerEl) {
       </div>
       <div class="detail-pane" data-pane="logs">
         <div class="logs-toolbar">
-          <select id="logFilter"></select>
+          <select id="logFilter" aria-label="Etapa"></select>
           <span id="logTotal"></span>
         </div>
         <div class="logs-view" id="logsView"></div>
@@ -66,6 +69,7 @@ export function initDrawer(containerEl) {
     btn.addEventListener('click', () => showTab(btn.dataset.tab));
   });
   $('#detailSteps').addEventListener('click', onStepsClick);
+  clickOnKeys($('#detailSteps'), '.step-card-head');
   $('#detailActions').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-action]');
     if (btn) runAction(btn.dataset.action);
@@ -73,16 +77,12 @@ export function initDrawer(containerEl) {
 
   initPlanModal((decision, feedback) => runAction(decision, feedback));
 
-  document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || !_taskId) return;
-    if (isPlanModalOpen()) closePlanModal();
-    else closeDrawer();
-  });
   setInterval(tick, 1000);
 }
 
 export async function openDrawer(taskId) {
   _taskId = taskId;
+  _run = null;
   _openSteps = new Set();
   _logFilter = '';
   $('#detail').classList.add('open');
@@ -105,15 +105,26 @@ function hideDrawer() {
   _run = null;
 }
 
-/** Recarrega a run e reconecta os eventos (também usado após um retry ou reconexão). */
-export async function refreshDrawer() {
+/** A tarefa foi excluída: fecha o detalhe se for ela que está aberta. */
+export function runDeleted(taskId) {
+  if (taskId === _taskId) closeDrawer();
+}
+
+/** Recarrega a run e reconecta os eventos (também usado após um retry ou queda da conexão). */
+async function refreshDrawer() {
   const taskId = _taskId;
   if (!taskId) return;
   let run;
   try {
     run = await api.fetchRunDetail(taskId);
   } catch (e) {
+    if (taskId !== _taskId) return;
+    if (_run && e.status !== 404) {   // servidor fora do ar: mantém a tela e tenta de novo
+      reconnectLater(taskId);
+      return;
+    }
     showToast(`Não foi possível abrir a tarefa: ${e.message}`);
+    closeDrawer();
     return;
   }
   if (taskId !== _taskId) return;
@@ -126,13 +137,19 @@ export async function refreshDrawer() {
   renderDiff();
   renderLogs();
 
-  connectRunSSE(taskId, run.last_event_id || 0, {
-    onStep: onStepUpdate,
-    onLog: onLogLine,
-    onRun: onRunUpdate,
-    onContext: renderArtifacts,
-    onDiff: (diff) => { _run.outputs._diff = diff; renderDiff(); },
-  });
+  // Uma run concluída lida do banco não tem eventos para acompanhar.
+  if (run.last_event_id === undefined) return;
+  connectRunSSE(taskId, run.last_event_id, {
+    step: (e) => onStepUpdate(e.step),
+    log: onLogLine,
+    run: (e) => onRunUpdate(e.run),
+    context: renderArtifacts,
+    diff: (e) => { _run.outputs._diff = e.diff; renderDiff(); },
+  }, () => reconnectLater(taskId));
+}
+
+function reconnectLater(taskId) {
+  setTimeout(() => { if (taskId === _taskId) refreshDrawer(); }, RECONNECT_MS);
 }
 
 /** Runs lidas do banco trazem ``step_id`` e uma lista única de logs; em memória, ``id`` e logs por etapa. */
@@ -153,34 +170,49 @@ function showTab(tab) {
 }
 
 /* ── Cabeçalho e ações ── */
+function runStatus() {
+  if (_run.queued) return ['idle', 'na fila, aguardando vaga'];
+  if (_run.awaiting_review) return ['waiting', 'aguardando você no GitHub'];
+  if (_run.status === 'error' && _run.failed_step) return ['error', `erro em: ${_run.failed_step}`];
+  return [_run.status, STATUS_LABEL[_run.status]];
+}
+
 function renderHeader() {
-  const status = _run.status || 'idle';
+  const [cls, label] = runStatus();
   $('#detailInfo').innerHTML = `
     <div class="detail-title">${escapeHtml(_run.title)}</div>
     <div class="detail-meta">
-      <span class="status-badge ${status}">${STATUS_LABEL[status] || status}</span>
+      <span class="status-badge ${cls}">${escapeHtml(label)}</span>
       <span id="detailElapsed">${runElapsed()}</span>
       <span>${escapeHtml(repoShortName(_run.repo_url))}</span>
     </div>`;
 }
 
 function runElapsed() {
+  if (!_run.started_at) return '';
   const finished = _run.status === 'done' || _run.status === 'error';
   return formatElapsed(_run.started_at, finished ? _run.ended_at : null);
 }
 
 function renderActions() {
-  const status = _run.status || 'idle';
+  const { status, queued } = _run;
   const button = (action, cls, label) => `<button class="action-btn ${cls}" data-action="${action}">${label}</button>`;
   let html = prLink(_run.pr_url || (_run.outputs['pr_result.json'] || {}).pr_url, 'action-btn pr');
-  if (status === 'idle') html += button('start', 'primary', 'Iniciar execução');
+  if (status === 'idle' && !queued) html += button('start', 'primary', 'Iniciar execução');
   if (status === 'waiting') {
     html += button('plan', 'secondary', 'Ver plano');
     html += button('approve', 'primary', 'Aprovar');
   }
-  if (status === 'error') html += button('retry', 'primary', 'Tentar de novo');
+  if (status === 'error' && !queued) html += button('retry', 'primary', 'Tentar de novo');
   if (status === 'running' || status === 'waiting') html += button('stop', 'danger', 'Parar');
-  $('#detailActions').innerHTML = html;
+  else if (queued) html += button('stop', 'danger', 'Sair da fila');
+  else html += button('delete', 'danger', 'Excluir');
+
+  const el = $('#detailActions');
+  const focused = document.activeElement?.dataset?.action;
+  const hadFocus = el.contains(document.activeElement);
+  el.innerHTML = html;
+  if (hadFocus) el.querySelector(`[data-action="${focused}"]`)?.focus();
 }
 
 async function runAction(action, feedback = '') {
@@ -190,16 +222,27 @@ async function runAction(action, feedback = '') {
     showPlan();
     return;
   }
+  if (action === 'delete' && !await confirmAction({
+    title: 'Excluir esta tarefa?',
+    text: 'O histórico, os artefatos e a cópia local do repositório serão apagados, sem volta. '
+      + 'A branch e o Pull Request no GitHub continuam lá.',
+    confirmLabel: 'Excluir tarefa',
+  })) return;
   $('#detailActions').querySelectorAll('button').forEach(b => { b.disabled = true; });
   try {
     if (action === 'start') await api.startRun(taskId);
     if (action === 'stop') await api.stopRun(taskId);
-    if (action === 'approve' || action === 'reject') await api.resolveCheckpoint(taskId, action, feedback);
+    if (action === 'approve' || action === 'reject') {
+      await api.resolveCheckpoint(taskId, action, feedback);
+      clearPlanDraft(taskId);
+    }
     if (action === 'retry') {
-      const failed = _run.steps.find(s => s.status === 'error');
-      if (!failed) throw new Error('nenhuma etapa com erro para retomar');
-      await api.retryStep(taskId, failed.id);
+      await api.retryRun(taskId);
       await refreshDrawer();
+    }
+    if (action === 'delete') {
+      await api.deleteRun(taskId);
+      runDeleted(taskId);
     }
   } catch (e) {
     showToast(e.message);
@@ -209,7 +252,7 @@ async function runAction(action, feedback = '') {
 
 function showPlan() {
   const checkpoint = _run.steps.map(s => s.extra.checkpoint).find(Boolean);
-  if (checkpoint) openPlanModal(checkpoint);
+  if (checkpoint) openPlanModal(_taskId, checkpoint);
 }
 
 /* ── Etapas ── */
@@ -229,6 +272,7 @@ function formatTokens(n) {
 }
 
 function renderSteps() {
+  const focused = document.activeElement?.closest?.('.step-card')?.dataset.step;
   $('#detailSteps').innerHTML = KANBAN_PHASES.map(phase => {
     const steps = _run.steps.filter(s => phase.steps.includes(s.id));
     if (!steps.length) return '';
@@ -241,18 +285,24 @@ function renderSteps() {
       <div class="phase-status">${label}</div>
     </div>${steps.map(renderStep).join('')}`;
   }).join('');
+  if (focused) $(`.step-card[data-step="${focused}"] .step-card-head`)?.focus({ preventScroll: true });
+}
+
+/** Enquanto espera o review no GitHub, a etapa está com o usuário, não com a esteira. */
+function visibleStatus(step) {
+  return step.extra.awaiting_review ? 'waiting' : (step.status || 'pending');
 }
 
 function phaseStatus(steps) {
   for (const status of ['error', 'waiting', 'running']) {
-    if (steps.some(s => s.status === status)) return status;
+    if (steps.some(s => visibleStatus(s) === status)) return status;
   }
   const settled = steps.every(s => s.status === 'done' || s.status === 'skipped');
   return settled && steps.some(s => s.status === 'done') ? 'done' : 'pending';
 }
 
 function renderStep(step) {
-  const status = step.status || 'pending';
+  const status = visibleStatus(step);
   const { extra } = step;
   const open = _openSteps.has(step.id);
   const hasBody = step.logs.length > 0 || extra.retry_banner;
@@ -265,7 +315,7 @@ function renderStep(step) {
 
   const icon = status === 'running' ? '<span class="step-spinner">\u21BB</span>' : (STATUS_ICON[status] || '');
   return `<div class="step-card ${status === 'running' ? 'active' : ''} ${status === 'waiting' ? 'waiting' : ''} ${open ? 'open' : ''}" data-step="${step.id}">
-    <div class="step-card-head">
+    <div class="step-card-head" tabindex="0" role="button" aria-expanded="${open}">
       <div class="step-icon ${status}">${icon}</div>
       <div class="step-card-info">
         <div class="step-card-title ${status === 'pending' ? 'pending' : ''}">${escapeHtml(step.title)}</div>
@@ -306,6 +356,7 @@ function onStepsClick(e) {
   if (!head) return;
   const card = head.parentElement;
   const open = card.classList.toggle('open');
+  head.setAttribute('aria-expanded', String(open));
   if (open) _openSteps.add(card.dataset.step);
   else _openSteps.delete(card.dataset.step);
 }

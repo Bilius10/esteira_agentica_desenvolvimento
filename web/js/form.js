@@ -2,38 +2,36 @@ import * as api from './api.js';
 import { overlayOpened, dismissOverlay } from './overlay.js';
 
 let _containerEl = null;
-let _callbacks = {};
 
-export function initForm(containerEl, callbacks) {
+export function initForm(containerEl) {
   _containerEl = containerEl;
-  _callbacks = callbacks;
   containerEl.innerHTML = `
     <div class="modal-overlay" id="newTaskModal">
       <div class="new-task-drawer">
         <div class="ntd-header">
           <div class="ntd-title">Nova Tarefa</div>
-          <button class="ntd-close" id="formClose">✕</button>
+          <button class="ntd-close" id="formClose" title="Fechar (Esc)">✕</button>
         </div>
         <div class="ntd-body">
           <div class="field">
-            <label class="field-label">Título</label>
+            <label class="field-label" for="fTitle">Título</label>
             <input type="text" id="fTitle" placeholder="Nome da tarefa">
           </div>
           <div class="field">
-            <label class="field-label">Descrição</label>
+            <label class="field-label" for="fDesc">Descrição</label>
             <textarea id="fDesc" placeholder="Descreva o que deve ser feito..."></textarea>
           </div>
           <div class="field">
-            <label class="field-label">URL do Repositório</label>
+            <label class="field-label" for="fRepo">URL do Repositório</label>
             <input type="url" id="fRepo" placeholder="https://github.com/org/repo">
           </div>
           <div class="field-row">
             <div class="field">
-              <label class="field-label">Branch Base</label>
+              <label class="field-label" for="fBranch">Branch Base</label>
               <input type="text" autocapitalize="off" id="fBranch" value="main">
             </div>
             <div class="field">
-              <label class="field-label">Modelo</label>
+              <label class="field-label" for="fModel">Modelo</label>
               <select id="fModel">
                 <option value="default">Default</option>
                 <option value="opus">Opus</option>
@@ -44,7 +42,7 @@ export function initForm(containerEl, callbacks) {
           </div>
           <div class="field-row">
             <div class="field">
-              <label class="field-label">Effort</label>
+              <label class="field-label" for="fEffort">Effort</label>
               <select id="fEffort">
                 <option value="low">Low</option>
                 <option value="medium" selected>Medium</option>
@@ -54,20 +52,20 @@ export function initForm(containerEl, callbacks) {
               </select>
             </div>
             <div class="field">
-              <label class="field-label">Max Retries</label>
-              <input type="number" id="fRetries" value="3" min="0" max="10">
+              <label class="field-label" for="fRetries">Tentativas (máx.)</label>
+              <input type="number" id="fRetries" value="3" min="1" max="10">
             </div>
           </div>
           <div class="field-row">
             <div class="field">
-              <label class="field-label">Checkpoint</label>
+              <label class="field-label" for="fCheckpoint">Checkpoint</label>
               <select id="fCheckpoint">
                 <option value="true" selected>Habilitado</option>
                 <option value="false">Desabilitado</option>
               </select>
             </div>
             <div class="field">
-              <label class="field-label">Lint</label>
+              <label class="field-label" for="fLint">Lint</label>
               <select id="fLint">
                 <option value="true" selected>Habilitado</option>
                 <option value="false">Desabilitado</option>
@@ -75,7 +73,7 @@ export function initForm(containerEl, callbacks) {
             </div>
           </div>
           <div class="field">
-            <label class="field-label">Base Cognitiva (URL opcional)</label>
+            <label class="field-label" for="fCogBase">Base Cognitiva (URL opcional)</label>
             <input type="url" id="fCogBase" placeholder="https://...">
           </div>
         </div>
@@ -95,10 +93,6 @@ export function initForm(containerEl, callbacks) {
   overlay.addEventListener('click', (e) => {
     if (e.target === overlay) closeForm();
   });
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && overlay.classList.contains('open')) closeForm();
-  });
 }
 
 export function openForm() {
@@ -111,8 +105,12 @@ export function closeForm() {
   dismissOverlay(hideForm);
 }
 
+/** Só esconde: fechar sem querer não perde o que foi digitado. */
 function hideForm() {
   _containerEl.querySelector('#newTaskModal').classList.remove('open');
+}
+
+function resetForm() {
   _clearErrors();
   _containerEl.querySelector('#fTitle').value = '';
   _containerEl.querySelector('#fDesc').value = '';
@@ -147,6 +145,7 @@ function validateForm() {
       valid = false;
     }
   }
+  _containerEl.querySelector('.field.error')?.querySelector('input, textarea').focus();
   return valid;
 }
 
@@ -173,10 +172,9 @@ async function submitForm() {
   btn.disabled = true;
   btn.textContent = 'Criando...';
   try {
-    const data = collectFormData();
-    const result = await api.createRun(data);
+    await api.createRun(collectFormData());
+    resetForm();
     closeForm();
-    if (_callbacks.onSubmit) _callbacks.onSubmit(result);
   } catch (e) {
     const footer = _containerEl.querySelector('.ntd-footer');
     let errEl = footer.querySelector('.error-msg');

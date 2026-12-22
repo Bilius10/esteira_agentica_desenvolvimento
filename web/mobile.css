@@ -79,6 +79,8 @@
   /* Popup do plano em tela cheia */
   .plan-overlay { padding: 0; }
   .plan-box { max-width: none; height: 100%; max-height: none; border: none; border-radius: 0; }
+  .confirm-overlay { padding: 16px; }
+  .confirm-box { height: auto; border: 1px solid var(--border); border-radius: 12px; }
   .plan-header, .plan-footer { padding: 12px 16px; }
   .plan-sub { overflow-wrap: anywhere; }
   .plan-body { padding: 4px 16px; overscroll-behavior: contain; }

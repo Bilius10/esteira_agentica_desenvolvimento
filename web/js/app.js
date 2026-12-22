@@ -1,6 +1,7 @@
-import { initBoard, renderBoard, upsertCard, updateNotifBadge } from './board.js';
-import { initDrawer, openDrawer, refreshDrawer } from './drawer.js';
+import { initBoard, renderBoard, upsertCard, removeCard, updateNotifBadge } from './board.js';
+import { initDrawer, openDrawer, runDeleted } from './drawer.js';
 import { initForm, openForm } from './form.js';
+import { initConfirmModal } from './confirm-modal.js';
 import { connectBoardSSE } from './sse.js';
 import { fetchRuns, fetchSummary } from './api.js';
 import { formatElapsed } from './utils.js';
@@ -11,7 +12,8 @@ let _summaryTimer = null;
 function init() {
   initBoard(document.getElementById('board'), openDrawer);
   initDrawer(document.getElementById('drawerContainer'));
-  initForm(document.getElementById('formContainer'), {});
+  initForm(document.getElementById('formContainer'));
+  initConfirmModal();
   syncBoard();
 
   setInterval(() => {
@@ -22,7 +24,7 @@ function init() {
   }, 1000);
 
   document.getElementById('btnNewTask').addEventListener('click', () => openForm());
-  document.getElementById('notifBadge')?.addEventListener('click', () => {
+  document.getElementById('notifBadge').addEventListener('click', () => {
     document.getElementById('col-aprovacao')?.scrollIntoView({ behavior: 'smooth', inline: 'start' });
   });
 }
@@ -34,22 +36,25 @@ async function syncBoard() {
     renderBoard(runs);
     updateSummary();
     connectBoardSSE(lastId, {
-      onRunUpdated: (run) => {
+      run_updated: ({ run }) => {
         upsertCard(run);
-        clearTimeout(_summaryTimer);
-        _summaryTimer = setTimeout(updateSummary, 300);
+        scheduleSummary();
       },
-      onLost: () => setTimeout(resync, RECONNECT_MS),
-    });
+      run_deleted: ({ task_id: taskId }) => {
+        removeCard(taskId);
+        runDeleted(taskId);
+        scheduleSummary();
+      },
+    }, () => setTimeout(syncBoard, RECONNECT_MS));
   } catch (e) {
     console.error('Failed to load board:', e);
-    setTimeout(resync, RECONNECT_MS);
+    setTimeout(syncBoard, RECONNECT_MS);
   }
 }
 
-function resync() {
-  syncBoard();
-  refreshDrawer();
+function scheduleSummary() {
+  clearTimeout(_summaryTimer);
+  _summaryTimer = setTimeout(updateSummary, 300);
 }
 
 async function updateSummary() {
