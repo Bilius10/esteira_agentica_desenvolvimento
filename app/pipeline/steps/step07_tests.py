@@ -82,19 +82,81 @@ def _extract_error_lines(output: str) -> list[str]:
 
 
 def _parse_test_counts(output: str) -> tuple[int, int]:
-    """Soma ``Tests run: X, Failures: Y, Errors: Z`` do output do Maven/Surefire.
+    """Extrai (tests_run, tests_failed) do output de qualquer test runner.
 
-    Retorna ``(tests_run, tests_failed)``. Para runners sem esse formato
-    (pytest/go/jest) devolve ``(0, 0)`` — nesse caso o status ainda reflete o
-    exit code e as linhas de erro vêm de ``_extract_error_lines``.
+    Formatos suportados: Maven/Surefire, pytest, Jest, Go, Mocha, RSpec,
+    Cargo (Rust), PHPUnit, dotnet test. Retorna (0, 0) só se nenhum padrão
+    reconhecido for encontrado.
     """
+    # Maven/Surefire: Tests run: 10, Failures: 2, Errors: 1
     total_run = total_failed = 0
     for m in re.finditer(
         r"Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+)", output
     ):
         total_run += int(m.group(1))
         total_failed += int(m.group(2)) + int(m.group(3))
-    return total_run, total_failed
+    if total_run:
+        return total_run, total_failed
+
+    # pytest: "3 failed, 61 passed in 18.62s" ou "61 passed in 5.0s"
+    m = re.search(
+        r"(?:(\d+) failed)?[,\s]*(?:(\d+) passed)?[,\s]*(?:(\d+) error)?.*in \d",
+        output,
+    )
+    if m and any(m.group(i) for i in (1, 2, 3)):
+        failed = int(m.group(1) or 0)
+        passed = int(m.group(2) or 0)
+        errors = int(m.group(3) or 0)
+        return passed + failed + errors, failed + errors
+
+    # Jest: "Tests:  2 failed, 8 passed, 10 total"
+    m = re.search(r"Tests:\s+.*?(\d+) total", output)
+    if m:
+        total = int(m.group(1))
+        fm = re.search(r"(\d+) failed", output[m.start():m.end()])
+        return total, int(fm.group(1)) if fm else 0
+
+    # Go: "ok" / "FAIL" lines + "--- FAIL:" counts
+    go_ok = len(re.findall(r"^ok\s+\S+", output, re.MULTILINE))
+    go_fail_pkg = len(re.findall(r"^FAIL\s+\S+", output, re.MULTILINE))
+    go_fail_test = len(re.findall(r"^--- FAIL:", output, re.MULTILINE))
+    go_pass_test = len(re.findall(r"^--- PASS:", output, re.MULTILINE))
+    if go_pass_test or go_fail_test:
+        return go_pass_test + go_fail_test, go_fail_test
+    if go_ok or go_fail_pkg:
+        return go_ok + go_fail_pkg, go_fail_pkg
+
+    # Mocha: "5 passing" + "2 failing"
+    mp = re.search(r"(\d+) passing", output)
+    mf = re.search(r"(\d+) failing", output)
+    if mp:
+        p, f = int(mp.group(1)), int(mf.group(1)) if mf else 0
+        return p + f, f
+
+    # RSpec: "10 examples, 2 failures"
+    m = re.search(r"(\d+) examples?,\s*(\d+) failures?", output)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+
+    # Cargo (Rust): "test result: ok. 10 passed; 2 failed; 0 ignored"
+    m = re.search(r"(\d+) passed;\s*(\d+) failed", output)
+    if m:
+        p, f = int(m.group(1)), int(m.group(2))
+        return p + f, f
+
+    # PHPUnit: "Tests: 10, Assertions: 25, Failures: 2"
+    m = re.search(r"Tests:\s*(\d+),\s*Assertions:\s*\d+(?:,\s*Failures:\s*(\d+))?", output)
+    if m:
+        return int(m.group(1)), int(m.group(2) or 0)
+
+    # dotnet: "Passed!  - Failed: 2, Passed: 8, Skipped: 0, Total: 10"
+    m = re.search(r"Total:\s*(\d+)", output)
+    if m:
+        total = int(m.group(1))
+        fm = re.search(r"Failed:\s*(\d+)", output)
+        return total, int(fm.group(1)) if fm else 0
+
+    return 0, 0
 
 
 def _run_cmd(ctx: RunContext, cmd: list[str], timeout: int = 600) -> tuple[int, str]:
