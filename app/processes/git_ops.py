@@ -32,11 +32,15 @@ def normalize_repo_url(url: str) -> str:
     return "https://" + url.lstrip("/")
 
 
-def clone(repo_url: str, dest: Path) -> tuple[bool, str]:
+def clone(repo_url: str, dest: Path, branch: Optional[str] = None) -> tuple[bool, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         return True, f"workspace já existe em {dest}"
-    code, out = run_cmd(["git", "clone", "--depth", "50", normalize_repo_url(repo_url), str(dest)])
+    cmd = ["git", "clone", "--depth", "50"]
+    if branch:
+        cmd += ["--branch", branch]
+    cmd += [normalize_repo_url(repo_url), str(dest)]
+    code, out = run_cmd(cmd)
     return code == 0, out
 
 

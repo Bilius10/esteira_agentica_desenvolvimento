@@ -35,9 +35,11 @@ async def criar_branch(ctx: RunContext) -> Optional[str]:
         # Garante o repositório clonado.
         if ctx.workspace is None:
             dest = WORKSPACES_DIR / ctx.run.task_id
-            ctx.log("s6", LogLevel.INFO, f"$ git clone {ctx.task_input.repo_url} {dest.name}")
+            base = ctx.task_input.base_branch or None
+            base_label = f" (branch: {base})" if base else ""
+            ctx.log("s6", LogLevel.INFO, f"$ git clone {ctx.task_input.repo_url} {dest.name}{base_label}")
             ok, out = retry_git(
-                lambda: git_ops.clone(ctx.task_input.repo_url, dest),
+                lambda: git_ops.clone(ctx.task_input.repo_url, dest, branch=base),
                 max_attempts=settings.max_retries,
                 wait_s=settings.retry_git_wait_s,
                 on_retry=lambda a, m, w: ctx.log(
@@ -50,26 +52,6 @@ async def criar_branch(ctx: RunContext) -> Optional[str]:
                 ctx.set_status("s6", StepStatus.ERROR)
                 return STOP
             ctx.workspace = dest
-
-        # Checkout da base_branch se diferente do default (ex.: multi_runs).
-        base = ctx.task_input.base_branch
-        if base and base not in ("main", "master"):
-            ctx.log("s6", LogLevel.INFO, f"$ git fetch origin {base} && git checkout {base}")
-            code_f, out_f = git_ops.run_cmd(
-                ["git", "-C", str(ctx.workspace), "fetch", "origin", base], timeout=60,
-            )
-            if code_f != 0:
-                ctx.log("s6", LogLevel.ERR, f"Falha ao fetch da base {base}: {out_f.strip()[:300]}")
-                ctx.set_status("s6", StepStatus.ERROR)
-                return STOP
-            code_c, out_c = git_ops.run_cmd(
-                ["git", "-C", str(ctx.workspace), "checkout", "-b", base, f"origin/{base}"],
-            )
-            if code_c != 0:
-                ctx.log("s6", LogLevel.ERR, f"Falha ao checkout da base {base}: {out_c.strip()[:300]}")
-                ctx.set_status("s6", StepStatus.ERROR)
-                return STOP
-            ctx.log("s6", LogLevel.OK, f"Base: {base}")
 
         ctx.log("s6", LogLevel.INFO, f"$ git checkout -b {branch}")
         status, out = git_ops.checkout_new_branch(ctx.workspace, branch)
