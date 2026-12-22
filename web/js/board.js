@@ -2,6 +2,7 @@ import { formatElapsed, repoShortName, truncate } from './utils.js';
 
 const COLUMNS = [
   { id: 'col-backlog', title: 'Backlog', phase: 'backlog', color: 'var(--dim)' },
+  { id: 'col-ambiente', title: 'Ambiente', phase: 'ambiente', color: 'var(--accent)' },
   { id: 'col-analise', title: 'Análise', phase: 'analise', color: 'var(--purple)' },
   { id: 'col-aprovacao', title: 'Aprovação', phase: 'aprovacao', color: 'var(--yellow)' },
   { id: 'col-desenvolvimento', title: 'Desenvolvimento', phase: 'desenvolvimento', color: 'var(--accent)' },
@@ -12,9 +13,10 @@ const COLUMNS = [
 
 const PHASE_STEPS = {
   backlog: ['s1'],
+  ambiente: ['s6', 's6b'],
   analise: ['s2', 's3', 's4'],
   aprovacao: ['s5'],
-  desenvolvimento: ['s6', 's6b', 's7'],
+  desenvolvimento: ['s7'],
   validacao: ['s8', 's9', 's10'],
   entrega: ['s11', 's12'],
   concluida: ['s13'],

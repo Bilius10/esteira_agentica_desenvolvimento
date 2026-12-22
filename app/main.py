@@ -86,6 +86,7 @@ async def runs_summary_endpoint() -> JSONResponse:
     done = by_phase.get("concluida", 0)
     return JSONResponse({
         "backlog": by_phase.get("backlog", 0),
+        "ambiente": by_phase.get("ambiente", 0),
         "analise": by_phase.get("analise", 0),
         "aprovacao": by_phase.get("aprovacao", 0),
         "desenvolvimento": by_phase.get("desenvolvimento", 0),

@@ -6,6 +6,21 @@ let _containerEl = null;
 let _callbacks = {};
 let _currentTaskId = null;
 let _expanded = false;
+let _openSteps = new Set();
+let _runData = null;
+
+const STATUS_ICON = { pending: '\u2015', running: '\u25CF', waiting: '\u23F8', done: '\u2713', error: '\u2715', skipped: '\u2014' };
+
+const KANBAN_PHASES = [
+  { id: 'backlog', title: 'Backlog', steps: ['s1'] },
+  { id: 'ambiente', title: 'Ambiente', steps: ['s6', 's6b'] },
+  { id: 'analise', title: 'An\u00e1lise', steps: ['s2', 's3', 's4'] },
+  { id: 'aprovacao', title: 'Aprova\u00e7\u00e3o', steps: ['s5'] },
+  { id: 'desenvolvimento', title: 'Desenvolvimento', steps: ['s7'] },
+  { id: 'validacao', title: 'Valida\u00e7\u00e3o', steps: ['s8', 's9', 's10'] },
+  { id: 'entrega', title: 'Entrega', steps: ['s11', 's12'] },
+  { id: 'concluida', title: 'Conclu\u00edda', steps: ['s13'] },
+];
 
 export function initDrawer(containerEl, callbacks) {
   _containerEl = containerEl;
@@ -14,26 +29,12 @@ export function initDrawer(containerEl, callbacks) {
     <div class="drawer-overlay" id="drawerOverlay"></div>
     <div class="drawer" id="drawer">
       <div class="drawer-header" id="drawerHeader"></div>
-      <div class="drawer-progress" id="drawerProgress"></div>
-      <div class="drawer-tabs">
-        <button class="drawer-tab active" data-tab="logs">Logs</button>
-        <button class="drawer-tab" data-tab="artifacts">Artefatos</button>
-        <button class="drawer-tab" data-tab="config">Config</button>
-      </div>
-      <div class="drawer-body">
-        <div class="drawer-tab-content active" id="tabLogs"></div>
-        <div class="drawer-tab-content" id="tabArtifacts"></div>
-        <div class="drawer-tab-content" id="tabConfig"></div>
-      </div>
+      <div class="drawer-stats" id="drawerStats"></div>
+      <div class="drawer-steps" id="drawerSteps"></div>
       <div class="drawer-quick-actions" id="drawerActions"></div>
     </div>
   `;
-
   containerEl.querySelector('#drawerOverlay').addEventListener('click', () => closeDrawer());
-  containerEl.querySelectorAll('.drawer-tab').forEach(tab => {
-    tab.addEventListener('click', () => switchTab(tab.dataset.tab));
-  });
-
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && _currentTaskId) closeDrawer();
   });
@@ -42,6 +43,7 @@ export function initDrawer(containerEl, callbacks) {
 export async function openDrawer(taskId) {
   _currentTaskId = taskId;
   _expanded = false;
+  _openSteps = new Set();
 
   const drawer = _containerEl.querySelector('#drawer');
   const overlay = _containerEl.querySelector('#drawerOverlay');
@@ -52,22 +54,19 @@ export async function openDrawer(taskId) {
 
   try {
     const run = await api.fetchRunDetail(taskId);
-    renderHeader(run);
-    renderProgress(run.steps || []);
-    renderQuickActions(run);
-    renderConfig(run);
-
-    const logs = [];
+    _runData = run;
+    _openSteps = new Set();
     if (run.steps) {
-      for (const step of run.steps) {
-        if (step.logs) logs.push(...step.logs);
+      for (const s of run.steps) {
+        if (s.status === 'running' || s.status === 'waiting' || s.status === 'error') {
+          _openSteps.add(s.id || s.step_id);
+        }
       }
     }
-    if (run.logs) logs.push(...run.logs);
-    renderLogs(logs);
-
-    const files = await api.fetchContextFiles(taskId).catch(() => []);
-    renderArtifacts(files);
+    renderHeader(run);
+    renderStats(run);
+    renderSteps(run);
+    renderQuickActions(run);
 
     connectRunSSE(taskId, {
       onStep: onStepUpdate,
@@ -78,7 +77,6 @@ export async function openDrawer(taskId) {
   } catch (e) {
     console.error('Failed to load run:', e);
   }
-
   if (_callbacks.onOpen) _callbacks.onOpen(taskId);
 }
 
@@ -92,6 +90,7 @@ export function closeDrawer() {
   document.querySelector('.board')?.classList.remove('drawer-open', 'drawer-expanded');
   if (_callbacks.onClose) _callbacks.onClose(_currentTaskId);
   _currentTaskId = null;
+  _runData = null;
 }
 
 export function toggleExpand() {
@@ -109,13 +108,6 @@ export function toggleExpand() {
   }
 }
 
-export function switchTab(tabName) {
-  _containerEl.querySelectorAll('.drawer-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tabName));
-  _containerEl.querySelectorAll('.drawer-tab-content').forEach(c => c.classList.remove('active'));
-  const id = tabName === 'logs' ? 'tabLogs' : tabName === 'artifacts' ? 'tabArtifacts' : 'tabConfig';
-  _containerEl.querySelector(`#${id}`)?.classList.add('active');
-}
-
 function renderHeader(run) {
   const el = _containerEl.querySelector('#drawerHeader');
   const status = run.status || 'idle';
@@ -129,79 +121,165 @@ function renderHeader(run) {
       </div>
     </div>
     <div class="drawer-actions">
-      <button id="btnExpand" title="Expandir">⇔</button>
-      <button id="btnCloseDrawer" title="Fechar">✕</button>
+      <button id="btnExpand" title="Expandir">\u21D4</button>
+      <button id="btnCloseDrawer" title="Fechar">\u2715</button>
     </div>
   `;
   el.querySelector('#btnExpand').addEventListener('click', toggleExpand);
   el.querySelector('#btnCloseDrawer').addEventListener('click', closeDrawer);
 }
 
-function renderProgress(steps) {
-  const el = _containerEl.querySelector('#drawerProgress');
+function renderStats(run) {
+  const el = _containerEl.querySelector('#drawerStats');
+  const steps = run.steps || [];
   const done = steps.filter(s => s.status === 'done' || s.status === 'skipped').length;
-  const pct = steps.length ? Math.round((done / steps.length) * 100) : 0;
+  const running = steps.filter(s => s.status === 'running').length;
+  const remaining = steps.length - done - running;
   el.innerHTML = `
-    <div class="progress-bar-bg"><div class="progress-bar-fill" style="width:${pct}%"></div></div>
-    <div class="progress-steps">
-      ${steps.map(s => {
-        let cls = '';
-        if (s.status === 'done' || s.status === 'skipped') cls = 'done';
-        else if (s.status === 'running') cls = 'active';
-        else if (s.status === 'error') cls = 'error';
-        else if (s.status === 'waiting') cls = 'waiting';
-        return `<span class="progress-step ${cls}" data-step="${s.id || s.step_id}">${s.id || s.step_id}</span>`;
-      }).join('')}
-    </div>
+    <div class="drawer-stat"><div class="drawer-stat-val">${done}</div><div class="drawer-stat-lbl">conclu\u00eddas</div></div>
+    <div class="drawer-stat"><div class="drawer-stat-val">${running}</div><div class="drawer-stat-lbl">ativa</div></div>
+    <div class="drawer-stat"><div class="drawer-stat-val">${remaining}</div><div class="drawer-stat-lbl">restantes</div></div>
+    <div class="drawer-stat"><div class="drawer-stat-val">${_formatTokens(run.tokens || 0)}</div><div class="drawer-stat-lbl">tokens</div></div>
   `;
 }
 
-function renderLogs(logs) {
-  const el = _containerEl.querySelector('#tabLogs');
-  el.innerHTML = logs.map(l => _logLineHtml(l)).join('');
-  el.scrollTop = el.scrollHeight;
+function _formatTokens(n) {
+  if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+  return String(n);
 }
 
-function appendLog(logLine) {
-  const el = _containerEl.querySelector('#tabLogs');
-  if (!el) return;
-  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 50;
-  el.insertAdjacentHTML('beforeend', _logLineHtml(logLine));
-  if (atBottom) el.scrollTop = el.scrollHeight;
-}
-
-function _logLineHtml(l) {
-  const level = l.level || 'INFO';
-  return `<div class="log-line">
-    <span class="log-ts">${escapeHtml(l.ts || '')}</span>
-    <span class="log-level ${level}">${level}</span>
-    <span class="log-msg">${escapeHtml(l.msg || '')}</span>
-  </div>`;
-}
-
-function renderArtifacts(files) {
-  const el = _containerEl.querySelector('#tabArtifacts');
-  if (!files || !files.length) {
-    el.innerHTML = '<p style="color:var(--muted);font-size:13px">Nenhum artefato ainda.</p>';
-    return;
+function renderSteps(run) {
+  const el = _containerEl.querySelector('#drawerSteps');
+  const steps = run.steps || [];
+  const logs = {};
+  if (run.logs) {
+    for (const l of run.logs) {
+      const sid = l.step_id || l.stepId;
+      if (sid) { (logs[sid] = logs[sid] || []).push(l); }
+    }
   }
-  el.innerHTML = files.map(f => {
-    const ext = f.name?.split('.').pop() || 'md';
-    return `<div class="artifact-item">
-      <div class="artifact-icon ${ext}">${ext.toUpperCase()}</div>
-      <span class="artifact-name">${escapeHtml(f.name)}</span>
+  for (const s of steps) {
+    if (s.logs && s.logs.length) logs[s.id || s.step_id] = s.logs;
+  }
+
+  let html = '';
+  for (const phase of KANBAN_PHASES) {
+    const phaseSteps = steps.filter(s => phase.steps.includes(s.id || s.step_id));
+    if (!phaseSteps.length) continue;
+    const pStatus = _phaseStatus(phaseSteps);
+    const pLabel = pStatus === 'done' ? 'conclu\u00eddo' : pStatus === 'running' ? 'em andamento' : pStatus === 'error' ? 'erro' : 'aguardando';
+
+    html += `<div class="phase-row">
+      <div class="phase-dot ${pStatus}"></div>
+      <div class="phase-name">${phase.title}</div>
+      <div class="phase-line"></div>
+      <div class="phase-status">${pLabel}</div>
+    </div>`;
+
+    for (const step of phaseSteps) {
+      const sid = step.id || step.step_id;
+      const st = step.status || 'pending';
+      const isOpen = _openSteps.has(sid);
+      const stepLogs = logs[sid] || [];
+      const hasBody = stepLogs.length > 0 || (step.extra && step.extra.checkpoint);
+      const time = _stepTime(step);
+      const typeCls = step.type === 'agent' ? 'agent' : step.type === 'ui' ? 'ui' : 'process';
+      const typeLabel = step.type === 'agent' ? 'Agente' : step.type === 'ui' ? 'UI' : 'Processo';
+      const isActive = st === 'running';
+
+      let flag = '';
+      if (step.extra && step.extra.retry_badge) flag = `<span class="attempt-badge">RETRY #${step.extra.retry_badge}</span>`;
+      if (step.extra && step.extra.fail_badge) flag = `<span class="flag-fail">FALHA</span>`;
+      if (st === 'running' && step.attempt > 1) flag = `<span class="attempt-badge">attempt ${step.attempt}</span>`;
+
+      let icon = STATUS_ICON[st] || '';
+      if (st === 'running') icon = '<span class="step-spinner">\u21BB</span>';
+
+      html += `<div class="step-card ${isActive ? 'active' : ''}" data-step-id="${sid}">
+        <div class="step-card-head" data-step="${sid}">
+          <div class="step-icon ${st}">${icon}</div>
+          <div class="step-card-info">
+            <div class="step-card-title ${st === 'pending' ? 'pending' : ''}">${escapeHtml(step.title)}</div>
+            <div class="step-card-sub">${escapeHtml(step.desc || '')}</div>
+          </div>
+          <div class="step-card-right">
+            ${flag}
+            <span class="type-badge ${typeCls}">${typeLabel}</span>
+            <span class="step-time">${time}</span>
+            ${hasBody ? `<span class="step-chevron ${isOpen ? 'open' : ''}">\u25B6</span>` : '<span style="width:16px"></span>'}
+          </div>
+        </div>
+        <div class="step-card-body ${isOpen ? 'open' : ''}" id="body-${sid}">${_renderBody(step, stepLogs)}</div>
+      </div>`;
+    }
+  }
+  el.innerHTML = html;
+  _attachStepListeners();
+}
+
+function _phaseStatus(steps) {
+  if (steps.some(s => s.status === 'error')) return 'error';
+  if (steps.some(s => s.status === 'running' || s.status === 'waiting')) return 'running';
+  const settled = steps.filter(s => s.status === 'done' || s.status === 'skipped');
+  if (settled.length === steps.length && steps.some(s => s.status === 'done')) return 'done';
+  return 'pending';
+}
+
+function _stepTime(step) {
+  if (!step.started_at) return '-';
+  const end = step.ended_at || (Date.now() / 1000);
+  const s = Math.round(end - step.started_at);
+  return String(Math.floor(s / 60)) + ':' + String(s % 60).padStart(2, '0');
+}
+
+function _renderBody(step, logs) {
+  let html = '';
+  if (step.extra && step.extra.checkpoint) {
+    html += _renderLogs(logs);
+    html += `<div class="cp-inline">
+      <span>\u23F8 Plano aguardando sua aprova\u00e7\u00e3o</span>
+      <button type="button" data-cp-reopen="${step.id || step.step_id}">Abrir</button>
+    </div>`;
+    return html;
+  }
+  html += _renderLogs(logs);
+  if (step.extra && step.extra.retry_banner) {
+    const b = step.extra.retry_banner;
+    const gaps = (b.gaps || []).map(g => `<li>${escapeHtml(g)}</li>`).join('');
+    html += `<div class="retry-banner"><strong>Tentativa ${b.attempt} de ${b.max}</strong><ul>${gaps}</ul></div>`;
+  }
+  return html;
+}
+
+function _renderLogs(logs) {
+  if (!logs.length) return '';
+  return logs.map(l => {
+    const level = l.level || 'INFO';
+    return `<div class="log-line">
+      <span class="log-ts">${escapeHtml(l.ts || '')}</span>
+      <span class="log-level ${level}">${level}</span>
+      <span class="log-msg">${escapeHtml(l.msg || '')}</span>
     </div>`;
   }).join('');
 }
 
-function renderConfig(run) {
-  const el = _containerEl.querySelector('#tabConfig');
-  el.innerHTML = `
-    <div class="config-card"><div class="config-label">Modelo</div><div class="config-value">${run.model || 'default'}</div></div>
-    <div class="config-card"><div class="config-label">Repositório</div><div class="config-value">${repoShortName(run.repo_url)}</div></div>
-    <div class="config-card"><div class="config-label">Branch</div><div class="config-value">${run.base_branch || 'main'}</div></div>
-    <div class="config-card"><div class="config-label">Tokens</div><div class="config-value">${run.tokens || 0}</div></div>
-  `;
+function _attachStepListeners() {
+  const el = _containerEl.querySelector('#drawerSteps');
+  el.querySelectorAll('.step-card-head').forEach(h => {
+    h.addEventListener('click', (e) => {
+      if (e.target.closest('button')) return;
+      const sid = h.getAttribute('data-step');
+      if (_openSteps.has(sid)) _openSteps.delete(sid);
+      else _openSteps.add(sid);
+      if (_runData) renderSteps(_runData);
+    });
+  });
+  el.querySelectorAll('[data-cp-reopen]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+  });
 }
 
 function renderQuickActions(run) {
@@ -230,24 +308,48 @@ function _handleAction(action) {
 }
 
 function onStepUpdate(stepData) {
-  const stepEl = _containerEl.querySelector(`.progress-step[data-step="${stepData.id || stepData.step_id}"]`);
-  if (stepEl) {
-    stepEl.className = 'progress-step';
-    const st = stepData.status;
-    if (st === 'done' || st === 'skipped') stepEl.classList.add('done');
-    else if (st === 'running') stepEl.classList.add('active');
-    else if (st === 'error') stepEl.classList.add('error');
-    else if (st === 'waiting') stepEl.classList.add('waiting');
+  if (!_runData) return;
+  const sid = stepData.id || stepData.step_id;
+  const idx = _runData.steps.findIndex(s => (s.id || s.step_id) === sid);
+  if (idx >= 0) {
+    _runData.steps[idx] = { ..._runData.steps[idx], ...stepData };
+  } else {
+    _runData.steps.push(stepData);
   }
+  if (stepData.status === 'running' || stepData.status === 'waiting' || stepData.status === 'error') {
+    _openSteps.add(sid);
+  }
+  renderStats(_runData);
+  renderSteps(_runData);
 }
 
 function onLogLine(data) {
-  appendLog(data.line || data);
+  if (!_runData) return;
+  const line = data.line || data;
+  const sid = data.step_id || line.step_id;
+  if (!sid) return;
+  const step = _runData.steps.find(s => (s.id || s.step_id) === sid);
+  if (step) {
+    if (!step.logs) step.logs = [];
+    step.logs.push(line);
+  }
+  const bodyEl = _containerEl.querySelector(`#body-${sid}`);
+  if (bodyEl && bodyEl.classList.contains('open')) {
+    const atBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 50;
+    const level = line.level || 'INFO';
+    bodyEl.insertAdjacentHTML('beforeend',
+      `<div class="log-line"><span class="log-ts">${escapeHtml(line.ts || '')}</span><span class="log-level ${level}">${level}</span><span class="log-msg">${escapeHtml(line.msg || '')}</span></div>`
+    );
+    if (atBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
+  }
 }
 
 function onRunUpdate(runData) {
-  renderHeader(runData);
-  renderQuickActions(runData);
+  if (!_runData) return;
+  Object.assign(_runData, runData);
+  renderHeader(_runData);
+  renderStats(_runData);
+  renderQuickActions(_runData);
 }
 
 function onCheckpointEvent(data) {

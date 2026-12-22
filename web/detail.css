@@ -11,7 +11,7 @@
   position: fixed;
   top: 0;
   right: 0;
-  width: 380px;
+  width: 420px;
   height: 100vh;
   background: var(--panel);
   border-left: 1px solid var(--border);
@@ -22,9 +22,9 @@
   transition: transform 0.3s ease, width 0.3s ease;
 }
 .drawer.open { transform: translateX(0); }
-.drawer.expanded { width: 620px; }
+.drawer.expanded { width: 680px; }
 
-/* ── Drawer header ── */
+/* ── Header ── */
 .drawer-header {
   display: flex;
   align-items: flex-start;
@@ -32,45 +32,26 @@
   border-bottom: 1px solid var(--border);
   gap: 12px;
 }
-
 .drawer-header-info { flex: 1; min-width: 0; }
-
 .drawer-task-title {
   font-family: var(--font-display);
   font-size: 15px;
   font-weight: 700;
-  margin-bottom: 4px;
+  margin-bottom: 6px;
   line-height: 1.3;
 }
-
 .drawer-task-meta {
   display: flex;
-  gap: 12px;
+  gap: 10px;
   font-size: 12px;
   color: var(--muted);
   flex-wrap: wrap;
+  align-items: center;
 }
-
-.drawer-task-meta .status-badge {
-  padding: 2px 8px;
-  border-radius: 10px;
-  font-size: 11px;
-  font-weight: 500;
-}
-.status-badge.running { background: rgba(79, 110, 247, 0.15); color: var(--accent); }
-.status-badge.done { background: rgba(34, 197, 94, 0.15); color: var(--accent2); }
-.status-badge.error { background: rgba(239, 68, 68, 0.15); color: var(--warn); }
-.status-badge.waiting { background: rgba(234, 179, 8, 0.15); color: var(--yellow); }
-.status-badge.idle { background: rgba(71, 85, 105, 0.15); color: var(--dim); }
-
-.drawer-actions {
-  display: flex;
-  gap: 4px;
-}
-
+.drawer-actions { display: flex; gap: 4px; }
 .drawer-actions button {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: transparent;
@@ -79,158 +60,268 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 16px;
+  font-size: 15px;
   transition: color 0.2s, border-color 0.2s;
 }
 .drawer-actions button:hover { color: var(--text); border-color: var(--dim); }
 
-/* ── Progress ── */
-.drawer-progress {
+/* ── Stats row ── */
+.drawer-stats {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
 }
-
-.progress-bar-bg {
-  height: 4px;
+.drawer-stat {
   background: var(--panel2);
-  border-radius: 2px;
-  margin-bottom: 10px;
-  overflow: hidden;
+  border-radius: 8px;
+  padding: 8px;
+  text-align: center;
 }
-
-.progress-bar-fill {
-  height: 100%;
-  background: linear-gradient(90deg, var(--accent), var(--accent2));
-  border-radius: 2px;
-  transition: width 0.4s ease;
-}
-
-.progress-steps {
-  display: flex;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-
-.progress-step {
-  font-size: 10px;
-  padding: 3px 8px;
-  border-radius: 10px;
+.drawer-stat-val {
+  font-size: 16px;
+  font-weight: 600;
   font-family: var(--font-mono);
-  white-space: nowrap;
-  border: 1px solid var(--border);
+  color: var(--text);
+}
+.drawer-stat-lbl {
+  font-size: 10px;
+  text-transform: uppercase;
   color: var(--dim);
-}
-.progress-step.done { border-color: var(--accent2); color: var(--accent2); }
-.progress-step.active { border-color: var(--accent); color: var(--accent); background: rgba(79, 110, 247, 0.1); }
-.progress-step.error { border-color: var(--warn); color: var(--warn); }
-.progress-step.waiting { border-color: var(--yellow); color: var(--yellow); }
-
-/* ── Tabs ── */
-.drawer-tabs {
-  display: flex;
-  border-bottom: 1px solid var(--border);
+  margin-top: 2px;
+  letter-spacing: 0.3px;
 }
 
-.drawer-tab {
-  padding: 10px 16px;
-  font-size: 12px;
-  font-family: var(--font-display);
+/* ── Status badge ── */
+.status-badge {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 10px;
+  font-size: 11px;
   font-weight: 500;
-  color: var(--muted);
-  cursor: pointer;
-  border-bottom: 2px solid transparent;
-  transition: color 0.2s, border-color 0.2s;
-  background: none;
-  border-top: none;
-  border-left: none;
-  border-right: none;
 }
-.drawer-tab:hover { color: var(--text); }
-.drawer-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+.status-badge.running { background: rgba(79, 110, 247, 0.15); color: var(--accent); }
+.status-badge.done { background: rgba(34, 197, 94, 0.15); color: var(--accent2); }
+.status-badge.error { background: rgba(239, 68, 68, 0.15); color: var(--warn); }
+.status-badge.waiting { background: rgba(234, 179, 8, 0.15); color: var(--yellow); }
+.status-badge.idle, .status-badge.pending { background: rgba(71, 85, 105, 0.15); color: var(--dim); }
 
-/* ── Body ── */
-.drawer-body {
+/* ── Steps area (scrollable) ── */
+.drawer-steps {
   flex: 1;
   overflow-y: auto;
-  padding: 16px;
+  padding: 0 16px 16px;
 }
 
-.drawer-tab-content { display: none; }
-.drawer-tab-content.active { display: block; }
+/* ── Phase row ── */
+.phase-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 0 6px;
+}
+.phase-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.phase-dot.done { background: var(--accent2); }
+.phase-dot.running { background: var(--accent); }
+.phase-dot.pending { background: var(--dim); }
+.phase-dot.error { background: var(--warn); }
+.phase-dot.waiting { background: var(--yellow); }
+.phase-name {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--text);
+  font-family: var(--font-display);
+}
+.phase-line { flex: 1; height: 1px; background: var(--border); }
+.phase-status {
+  font-size: 10px;
+  color: var(--dim);
+}
 
-/* Log lines */
+/* ── Step card (accordion) ── */
+.step-card {
+  background: var(--panel2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin-bottom: 4px;
+  overflow: hidden;
+  transition: border-color 0.15s;
+}
+.step-card:hover { border-color: var(--dim); }
+.step-card.active { border-color: var(--accent); }
+
+.step-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.step-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  flex-shrink: 0;
+  font-weight: 600;
+}
+.step-icon.done { background: rgba(34, 197, 94, 0.15); color: var(--accent2); }
+.step-icon.running { background: rgba(79, 110, 247, 0.15); color: var(--accent); }
+.step-icon.pending { background: rgba(71, 85, 105, 0.1); color: var(--dim); }
+.step-icon.error { background: rgba(239, 68, 68, 0.15); color: var(--warn); }
+.step-icon.waiting { background: rgba(234, 179, 8, 0.15); color: var(--yellow); }
+
+.step-card-info { flex: 1; min-width: 0; }
+.step-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.step-card-title.pending { color: var(--dim); }
+.step-card-sub {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 1px;
+}
+.step-card-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* ── Type badge ── */
+.type-badge {
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+.type-badge.agent { background: rgba(168, 85, 247, 0.15); color: var(--purple); }
+.type-badge.process { background: rgba(71, 85, 105, 0.1); color: var(--dim); }
+.type-badge.ui { background: rgba(79, 110, 247, 0.1); color: var(--accent); }
+
+.step-time {
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  min-width: 32px;
+  text-align: right;
+}
+
+.step-chevron {
+  font-size: 11px;
+  color: var(--dim);
+  transition: transform 0.2s;
+  width: 16px;
+  text-align: center;
+}
+.step-chevron.open { transform: rotate(90deg); }
+
+/* ── Attempt / retry badge ── */
+.attempt-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  padding: 1px 7px;
+  border-radius: 8px;
+  background: rgba(234, 179, 8, 0.15);
+  color: var(--yellow);
+  font-weight: 500;
+}
+.flag-fail {
+  display: inline-flex;
+  font-size: 10px;
+  padding: 1px 7px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.15);
+  color: var(--warn);
+  font-weight: 500;
+}
+
+/* ── Step body (logs) ── */
+.step-card-body {
+  display: none;
+  border-top: 1px solid var(--border);
+  padding: 8px 12px 10px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.step-card-body.open { display: block; }
+
 .log-line {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.6;
   padding: 1px 0;
 }
-
 .log-ts { color: var(--dim); white-space: nowrap; }
-.log-level { font-weight: 500; min-width: 36px; }
+.log-level { font-weight: 500; min-width: 30px; }
 .log-level.INFO { color: var(--accent); }
 .log-level.OK { color: var(--accent2); }
 .log-level.WARN { color: var(--yellow); }
 .log-level.ERR { color: var(--warn); }
-
 .log-msg { color: var(--text); word-break: break-word; }
 
-/* Artifacts */
-.artifact-item {
+/* ── Checkpoint inline ── */
+.cp-inline {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  margin-bottom: 8px;
-  cursor: pointer;
-  transition: border-color 0.2s;
-}
-.artifact-item:hover { border-color: var(--dim); }
-
-.artifact-icon {
-  width: 32px;
-  height: 32px;
+  gap: 8px;
+  padding: 8px 10px;
   border-radius: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  background: rgba(234, 179, 8, 0.1);
   font-size: 12px;
-  font-weight: 600;
-  flex-shrink: 0;
+  color: var(--yellow);
+  margin-top: 6px;
 }
-.artifact-icon.md { background: rgba(79, 110, 247, 0.15); color: var(--accent); }
-.artifact-icon.json { background: rgba(168, 85, 247, 0.15); color: var(--purple); }
-
-.artifact-name { font-size: 13px; font-weight: 500; }
-
-/* Config */
-.config-card {
-  background: var(--panel2);
-  border-radius: 10px;
-  padding: 12px;
-  margin-bottom: 8px;
-}
-.config-label {
+.cp-inline button {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--yellow);
+  background: transparent;
+  color: var(--yellow);
   font-size: 11px;
-  text-transform: uppercase;
-  color: var(--dim);
-  font-family: var(--font-display);
-  margin-bottom: 4px;
+  cursor: pointer;
 }
-.config-value { font-size: 13px; }
+.cp-inline button:hover { background: rgba(234, 179, 8, 0.15); }
 
-/* ── Quick Actions ── */
+/* ── Retry banner ── */
+.retry-banner {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(234, 179, 8, 0.08);
+  font-size: 12px;
+  color: var(--yellow);
+  margin-top: 6px;
+}
+.retry-banner strong { font-weight: 600; }
+.retry-banner ul { margin: 4px 0 0 16px; }
+.retry-banner li { margin: 2px 0; }
+
+/* ── Quick actions ── */
 .drawer-quick-actions {
   padding: 12px 16px;
   border-top: 1px solid var(--border);
   display: flex;
   gap: 8px;
 }
-
 .action-btn {
   flex: 1;
   padding: 8px;
@@ -246,14 +337,19 @@
 }
 .action-btn:hover { border-color: var(--dim); }
 .action-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.action-btn.primary:hover { background: #3b5de7; }
+.action-btn.primary:hover { opacity: 0.9; }
 .action-btn.danger { color: var(--warn); border-color: rgba(239, 68, 68, 0.3); }
 .action-btn.danger:hover { background: rgba(239, 68, 68, 0.1); }
 .action-btn.secondary { color: var(--yellow); border-color: rgba(234, 179, 8, 0.3); }
 .action-btn.secondary:hover { background: rgba(234, 179, 8, 0.1); }
 
+/* ── Running spinner ── */
+@keyframes spin { to { transform: rotate(360deg); } }
+.step-spinner { animation: spin 1s linear infinite; display: inline-block; }
+
 /* ── Responsive ── */
 @media (max-width: 900px) {
-  .drawer { width: 320px; }
+  .drawer { width: 100vw; }
   .drawer.expanded { width: 100vw; }
+  .drawer-stats { grid-template-columns: repeat(2, 1fr); }
 }
