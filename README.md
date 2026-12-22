@@ -4,7 +4,11 @@ Ferramenta local que automatiza um fluxo de desenvolvimento como uma **esteira d
 agentes de IA**: recebe uma tarefa, passa por 4 agentes isolados
 (**Analyst → Planner → Coder → Reviewer**), intercala passos determinísticos
 (clonar repo, criar branch, rodar testes, lint, abrir Pull Request, monitorar CI)
-e acompanha tudo em uma **tela em tempo real**.
+e acompanha tudo em um **Kanban board em tempo real**.
+
+Suporta **múltiplas runs simultâneas** com persistência SQLite, semáforo de
+concorrência configurável, crash recovery automático e uma UI completa com
+drawer de detalhe, formulário de nova tarefa e streaming SSE global.
 
 - Cada agente roda em **sessão isolada**, com sua própria base cognitiva
   (`agents/<agente>/CLAUDE.md`) e recebe apenas o contexto da etapa anterior.
@@ -118,6 +122,9 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 | `ESTEIRA_CI_POLL` | `10` | Intervalo (s) de polling do CI no modo real. |
 | `ESTEIRA_REVIEW_TIMEOUT` | `1200` | Tempo máximo (s) aguardando a decisão de review do PR. |
 | `ESTEIRA_AUTO_MERGE` | `0` | `1` = mescla o PR automaticamente após aprovação (ação externa, opt-in). |
+| `ESTEIRA_MAX_CONCURRENT_RUNS` | `3` | Número máximo de runs executando simultaneamente (semáforo). |
+| `ESTEIRA_RUN_RETENTION_DAYS` | `30` | Dias para manter runs finalizadas no SQLite (cleanup diário). |
+| `ESTEIRA_DB_PATH` | `data/esteira.db` | Caminho do banco SQLite. |
 
 **Retry:**
 
@@ -136,7 +143,7 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 
 ---
 
-## A esteira (6 fases · 13 etapas)
+## A esteira (7 colunas Kanban · 13 etapas)
 
 | Fase | Etapas | Tipo |
 |---|---|---|
@@ -161,17 +168,29 @@ app/
   main.py              API FastAPI + streaming SSE + serve a UI
   config.py            configurações/variáveis de ambiente + caminhos
   models.py            contratos (entrada da tarefa + estado da execução)
-  events.py            barramento pub/sub de eventos por execução
+  events.py            barramento pub/sub de eventos (per-run + global_bus)
+  database.py          persistência SQLite (runs, steps, logs)
   pipeline/
-    engine.py          estado do run, registro de etapas e laço de execução
+    engine.py          estado do run, semáforo, persistência, laço de execução
     context.py         geração dos .md de handoff entre agentes
     retry.py           retry para erros transientes (LLM e git)
     steps/             um módulo por etapa (stepNN_*.py)
     agents/base.py     runner de agente (CLI do Claude, sessão isolada)
   processes/           git, toolchain, lint, GitHub, Docker (subprocess)
 agents/<agente>/CLAUDE.md   bases cognitivas isoladas (editáveis pela UI)
-web/                   tela de acompanhamento (HTML/CSS/JS, sem framework)
-tests/                 suíte offline/determinística (pytest)
+web/
+  index.html           página principal (Kanban board)
+  styles.css           design tokens + layout global + Kanban
+  detail.css           estilos do drawer de detalhe
+  form.css             estilos do formulário nova tarefa
+  js/app.js            bootstrap, init, event listeners globais
+  js/api.js            funções fetch para a API REST
+  js/sse.js            gerenciamento de conexões SSE (global + per-run)
+  js/board.js          lógica do Kanban (colunas, cards, movimentação)
+  js/drawer.js         lógica do drawer de detalhe
+  js/form.js           lógica do formulário de nova tarefa
+  js/utils.js          helpers (formatação de tempo, truncar texto)
+tests/                 suíte offline/determinística (pytest, 56 testes)
 ```
 
 ### Contratos de handoff
@@ -198,8 +217,9 @@ resultado — então adicionar uma nova stack é só estender
 python -m pytest
 ```
 
-A suíte roda **offline e determinística**: força o modo simulado e desliga a
-execução real de git/push, cobrindo cada etapa da esteira.
+A suíte roda **offline e determinística**: mocks de dependências externas
+(LLM, git, docker, GitHub), cobrindo cada etapa da esteira, banco SQLite
+(`:memory:`), semáforo de concorrência e persistência multi-run.
 
 ---
 
