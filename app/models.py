@@ -8,7 +8,6 @@ adicionados nos módulos de cada etapa à medida que a esteira é construída.
 """
 from __future__ import annotations
 
-import time
 import uuid
 from enum import Enum
 from typing import Any, Optional
@@ -127,7 +126,8 @@ class TestResult(BaseModel):
     tests_run: int = 0
     tests_passed: int = 0
     tests_failed: int = 0
-    coverage: float = 0.0
+    coverage: Optional[float] = None   # None = o runner não mediu
+    env_error: bool = False        # o comando de teste não pôde ser executado
     errors: list[str] = Field(default_factory=list)
     raw_output: str = ""
     toolchain: str = ""
@@ -164,6 +164,7 @@ class LintResult(BaseModel):
     toolchain: Optional[str] = None
     skipped: bool = False
     files_formatted: list[str] = Field(default_factory=list)
+    unavailable: list[str] = Field(default_factory=list)  # ferramentas ausentes na imagem
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 
@@ -222,7 +223,7 @@ class RunState(BaseModel):
     status: RunStatus = RunStatus.IDLE
     steps: list[StepState] = Field(default_factory=list)
     tokens: int = 0
-    started_at: float = Field(default_factory=time.time)
+    started_at: Optional[float] = None   # None = ainda no backlog
     ended_at: Optional[float] = None
     model: str = "default"
     repo_url: str = ""

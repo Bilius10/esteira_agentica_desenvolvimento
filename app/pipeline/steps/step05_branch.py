@@ -1,8 +1,7 @@
 """Task-05 · Fase Ambiente — Clonar repo e criar a feature branch (sem LLM).
 
-A branch é criada no Ambiente, ANTES do Agente planejar, então o nome é derivado
-do título da tarefa (``feat/<slug>``) — não do ``plan_output.json`` (que ainda não
-existe nesta altura). Clona o repo e cria a feature branch.
+A branch é criada ANTES do planejamento, então o nome vem do título da tarefa. O sufixo
+com o início do ``task_id`` evita que duas tarefas de mesmo título disputem a mesma branch.
 """
 from __future__ import annotations
 
@@ -10,7 +9,8 @@ import re
 import unicodedata
 from typing import Optional
 
-from app.config import WORKSPACES_DIR, settings
+from app import config
+from app.config import settings
 from app.models import LogLevel, StepStatus
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
 from app.pipeline.retry import retry_git
@@ -27,48 +27,35 @@ def _slug(text: str) -> str:
 
 @register("s6")
 async def criar_branch(ctx: RunContext) -> Optional[str]:
-    # Nome da branch derivado do título (o plano ainda não foi feito).
-    branch = f"feat/{_slug(ctx.task_input.title)}"
     ctx.set_status("s6", StepStatus.RUNNING)
-
-    if settings.execute:
-        # Garante o repositório clonado.
-        if ctx.workspace is None:
-            dest = WORKSPACES_DIR / ctx.run.task_id
-            base = ctx.task_input.base_branch or None
-            base_label = f" (branch: {base})" if base else ""
-            ctx.log("s6", LogLevel.INFO, f"$ git clone {ctx.task_input.repo_url} {dest.name}{base_label}")
-            ok, out = await retry_git(
-                lambda: git_ops.clone(ctx.task_input.repo_url, dest, branch=base),
-                max_attempts=settings.max_retries,
-                wait_s=settings.retry_git_wait_s,
-                on_retry=lambda a, m, w: ctx.log(
-                    "s6", LogLevel.WARN,
-                    f"Clone falhou (rede) — aguardando {w:.0f}s (tentativa {a}/{m})",
-                ),
-            )
-            if not ok:
-                ctx.log("s6", LogLevel.ERR, f"Falha ao clonar: {out.strip()[:300]}")
-                ctx.set_status("s6", StepStatus.ERROR)
-                return STOP
-            ctx.workspace = dest
-
-        ctx.log("s6", LogLevel.INFO, f"$ git checkout -b {branch}")
-        status, out = await offload(git_ops.checkout_new_branch, ctx.workspace, branch)
-        ctx.branch_name = branch  # type: ignore[attr-defined]
-        ctx.branch_status = status  # type: ignore[attr-defined]
-        if status == "created":
-            ctx.log("s6", LogLevel.OK, f"Branch criada: {branch}")
-            ctx.set_status("s6", StepStatus.DONE)
-            return CONTINUE
-        if status == "already_exists":
-            ctx.log("s6", LogLevel.ERR, f"Branch já existe: {branch}")
-        else:
-            ctx.log("s6", LogLevel.ERR, f"Erro do git: {out.strip()[:300]}")
+    ctx.workspace = None
+    dest = config.WORKSPACES_DIR / ctx.run.task_id
+    base = ctx.task_input.base_branch
+    ctx.log("s6", LogLevel.INFO, f"$ git clone {ctx.task_input.repo_url} (branch: {base})")
+    ok, out = await retry_git(
+        lambda: git_ops.clone(ctx.task_input.repo_url, dest, branch=base),
+        max_attempts=settings.max_retries,
+        wait_s=settings.retry_git_wait_s,
+        on_retry=lambda a, m, w: ctx.log(
+            "s6", LogLevel.WARN,
+            f"Clone falhou (rede) — aguardando {w:.0f}s (tentativa {a}/{m})",
+        ),
+    )
+    if not ok:
+        ctx.log("s6", LogLevel.ERR, f"Falha ao clonar: {out.strip()[:300]}")
         ctx.set_status("s6", StepStatus.ERROR)
         return STOP
 
-    # Sem execute: branch não pode ser criada
-    ctx.log("s6", LogLevel.ERR, "Execução desabilitada — branch não pode ser criada")
-    ctx.set_status("s6", StepStatus.ERROR)
-    return STOP
+    branch = f"feat/{_slug(ctx.task_input.title)}-{ctx.run.task_id[:6]}"
+    ctx.log("s6", LogLevel.INFO, f"$ git checkout -b {branch}")
+    ok, out = await offload(git_ops.checkout_new_branch, dest, branch)
+    if not ok:
+        ctx.log("s6", LogLevel.ERR, f"Erro do git: {out.strip()[:300]}")
+        ctx.set_status("s6", StepStatus.ERROR)
+        return STOP
+
+    ctx.workspace = dest
+    ctx.set_output("_branch", branch)
+    ctx.log("s6", LogLevel.OK, f"Branch criada: {branch}")
+    ctx.set_status("s6", StepStatus.DONE)
+    return CONTINUE

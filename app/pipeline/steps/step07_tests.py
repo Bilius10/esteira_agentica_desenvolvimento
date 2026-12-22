@@ -1,12 +1,11 @@
 """Task-07 · Etapa ⑧ Rodar testes unitários + compilar (Processo — sem LLM).
 
-Detecta o toolchain, executa build + testes e produz ``test_result.json`` (que
+Dentro da imagem Docker do projeto, executa build + testes e produz ``test_result.json`` (que
 alimenta o Reviewer). Falha de teste não interrompe a esteira — o resultado
 segue para o Reviewer decidir sobre retry.
 
 Quando algo falha, o objetivo é SEMPRE devolver ao usuário o motivo real
-(linhas de erro do runner), nunca uma mensagem genérica ou um resultado
-simulado.
+(linhas de erro do runner), nunca uma mensagem genérica.
 """
 from __future__ import annotations
 
@@ -14,10 +13,10 @@ import json
 import re
 from typing import Optional
 
-from app.config import settings
 from app.models import LogLevel, StepStatus, TestResult
-from app.pipeline.engine import CONTINUE, RunContext, register
-from app.processes import toolchain
+from app.pipeline.engine import CONTINUE, STOP, RunContext, register
+from app.pipeline.steps.step05b_docker import ensure_image
+from app.processes import docker_ops, toolchain
 from app.processes.runner import offload
 
 # Linhas que indicam a causa real de uma falha (compile/test/contexto).
@@ -40,20 +39,6 @@ _ERROR_MARKERS = (
 
 # Quantas linhas de erro mostrar no log da UI (o raw_output completo vai no JSON).
 _MAX_ERR_LINES = 10
-
-
-def _guess_toolchain_name(ctx: RunContext) -> str:
-    files = ctx.run.outputs.get("coder_output.json", {}).get("files_changed", [])
-    files += ctx.run.outputs.get("coder_output.json", {}).get("tests_written", [])
-    joined = " ".join(files)
-    if ".py" in joined:
-        return "pytest"
-    if ".go" in joined:
-        return "go test"
-    if ".ts" in joined or ".js" in joined:
-        return "npm (jest)"
-    return "npm (jest)"
-
 
 
 def _extract_error_lines(output: str) -> list[str]:
@@ -85,30 +70,24 @@ def _extract_error_lines(output: str) -> list[str]:
 def _parse_test_counts(output: str) -> tuple[int, int]:
     """Extrai (tests_run, tests_failed) do output de qualquer test runner.
 
-    Formatos suportados: Maven/Surefire, pytest, Jest, Go, Mocha, RSpec,
+    Formatos suportados: Maven/Surefire, pytest, Jest, Vitest, Go, Mocha, RSpec,
     Cargo (Rust), PHPUnit, dotnet test. Retorna (0, 0) só se nenhum padrão
     reconhecido for encontrado.
     """
-    # Maven/Surefire: Tests run: 10, Failures: 2, Errors: 1
-    total_run = total_failed = 0
-    for m in re.finditer(
-        r"Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+)", output
-    ):
-        total_run += int(m.group(1))
-        total_failed += int(m.group(2)) + int(m.group(3))
-    if total_run:
-        return total_run, total_failed
+    # Maven/Surefire: uma linha por classe ("... Time elapsed") e uma de total por módulo.
+    lines = re.findall(
+        r"Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+)(.*)", output)
+    totals = [m for m in lines if "Time elapsed" not in m[3] and "<<<" not in m[3]] or lines
+    if totals:
+        return (sum(int(m[0]) for m in totals), sum(int(m[1]) + int(m[2]) for m in totals))
 
-    # pytest: "3 failed, 61 passed in 18.62s" ou "61 passed in 5.0s"
-    m = re.search(
-        r"(?:(\d+) failed)?[,\s]*(?:(\d+) passed)?[,\s]*(?:(\d+) error)?.*in \d",
-        output,
-    )
-    if m and any(m.group(i) for i in (1, 2, 3)):
-        failed = int(m.group(1) or 0)
-        passed = int(m.group(2) or 0)
-        errors = int(m.group(3) or 0)
-        return passed + failed + errors, failed + errors
+    # pytest, com ou sem -q: "=== 3 failed, 61 passed, 2 warnings in 18.62s ==="
+    found = re.findall(r"^[=\s]*((?:\d+ [a-z]+(?:, )?)+) in [\d.]+s", output, re.MULTILINE)
+    if found:
+        count = {word.rstrip("s"): int(n) for n, word in re.findall(r"(\d+) ([a-z]+)", found[-1])}
+        bad = count.get("failed", 0) + count.get("error", 0)
+        if bad or count.get("passed"):
+            return count.get("passed", 0) + bad, bad
 
     # Jest: "Tests:  2 failed, 8 passed, 10 total"
     m = re.search(r"Tests:\s+.*?(\d+) total", output)
@@ -116,6 +95,12 @@ def _parse_test_counts(output: str) -> tuple[int, int]:
         total = int(m.group(1))
         fm = re.search(r"(\d+) failed", output[m.start():m.end()])
         return total, int(fm.group(1)) if fm else 0
+
+    # Vitest: "Tests  2 failed | 8 passed (10)"
+    m = re.search(r"^\s*Tests\s+(?:(\d+) failed)?(?: \| )?(?:(\d+) passed)?", output, re.MULTILINE)
+    if m and (m.group(1) or m.group(2)):
+        f, p = int(m.group(1) or 0), int(m.group(2) or 0)
+        return p + f, f
 
     # Go: "ok" / "FAIL" lines + "--- FAIL:" counts
     go_ok = len(re.findall(r"^ok\s+\S+", output, re.MULTILINE))
@@ -160,67 +145,46 @@ def _parse_test_counts(output: str) -> tuple[int, int]:
     return 0, 0
 
 
-async def _run_cmd(ctx: RunContext, cmd: list[str], timeout: int = 600) -> tuple[int, str]:
-    """Roda comando no Docker (se disponível) ou direto no host."""
-    docker_tag = getattr(ctx, "docker_build_tag", None)
-    if docker_tag and ctx.workspace:
-        from app.processes import docker_ops
-        return await offload(docker_ops.run_in_container, docker_tag, cmd,
-                             cwd="/workspace", mount=ctx.workspace, timeout=timeout)
-    from app.processes import git_ops
-    return await offload(git_ops.run_cmd, cmd, cwd=ctx.workspace, timeout=timeout)
+async def _run_cmd(ctx: RunContext, cmd: list[str], timeout: int) -> tuple[int, str]:
+    """Roda um comando escolhido pelo Coder, sempre dentro da imagem do projeto."""
+    return await offload(docker_ops.run_in_container, docker_ops.image_tag(ctx.run.task_id), cmd,
+                         mount=ctx.workspace, timeout=timeout)
 
 
 async def _real_tests(ctx: RunContext) -> TestResult:
-    repo = ctx.workspace
-    coder = ctx.run.outputs.get("coder_output.json")
-    tc = toolchain.resolve(coder, repo)
-    if not tc or not tc.get("test"):
-        # Sem toolchain de teste resolvível: não dá para rodar nada de verdade.
-        # NÃO simulamos sucesso — isso mascararia a realidade. Reportamos falha
-        # explícita para o usuário/Reviewer decidirem.
-        return TestResult(
-            task_id=ctx.run.task_id, status="build_error", build_ok=False,
-            errors=["Toolchain de testes não detectada — nenhum comando de teste "
-                    "para executar (ver detecção em app/processes/toolchain.py)."],
-            raw_output="", toolchain=(tc or {}).get("name", "desconhecida"),
-        )
-
+    tc = toolchain.resolve(ctx.run.outputs.get("coder_output.json"), ctx.workspace) or {}
     name = tc.get("name", "desconhecida")
-    docker_tag = getattr(ctx, "docker_build_tag", None)
-    if docker_tag:
-        ctx.log("s8", LogLevel.INFO, f"Executando no container Docker: {docker_tag}")
 
-    build_cmd = tc.get("build")
-    if build_cmd:
-        ctx.log("s8", LogLevel.INFO, f"$ {' '.join(build_cmd)}")
-        bcode, bout = await _run_cmd(ctx, build_cmd, timeout=600)
-        if bcode != 0:
-            return TestResult(
-                task_id=ctx.run.task_id, status="build_error", build_ok=False,
-                errors=_extract_error_lines(bout), raw_output=bout[-4000:], toolchain=name,
-            )
+    def failed(status: str, output: str, **fields) -> TestResult:
+        return TestResult(task_id=ctx.run.task_id, status=status, build_ok=status != "build_error",
+                          errors=_extract_error_lines(output), raw_output=output[-4000:],
+                          toolchain=name, **fields)
+
+    if not tc.get("test"):
+        # Sem comando de teste não há o que rodar. Reportar sucesso mascararia a realidade.
+        return failed("build_error", "Nenhum comando de teste: a toolchain do projeto não foi "
+                                     "detectada nem informada pelo Coder.", env_error=True)
+
+    ok, out = await ensure_image(ctx, "s8")
+    if not ok:
+        return failed("build_error", out)
+
+    if tc.get("build"):
+        ctx.log("s8", LogLevel.INFO, f"$ {' '.join(tc['build'])}")
+        code, out = await _run_cmd(ctx, tc["build"], timeout=600)
+        if code != 0:
+            return failed("build_error", out, env_error=code in docker_ops.NOT_EXECUTED)
         ctx.log("s8", LogLevel.OK, "Build OK")
 
     ctx.log("s8", LogLevel.INFO, f"$ {' '.join(tc['test'])}")
-    tcode, tout = await _run_cmd(ctx, tc["test"], timeout=900)
-    cov = toolchain.parse_coverage(tout)
-
-    if tcode != 0:
-        t_run, t_failed = _parse_test_counts(tout)
-        return TestResult(
-            task_id=ctx.run.task_id, status="fail", build_ok=True,
-            coverage=cov, tests_run=t_run, tests_passed=max(t_run - t_failed, 0),
-            tests_failed=t_failed, errors=_extract_error_lines(tout),
-            raw_output=tout[-4000:], toolchain=name,
-        )
-
-    t_run, t_failed = _parse_test_counts(tout)
-    return TestResult(
-        task_id=ctx.run.task_id, status="pass", build_ok=True,
-        coverage=cov, tests_run=t_run, tests_passed=t_run, tests_failed=t_failed,
-        errors=[], raw_output=tout[-4000:], toolchain=name,
-    )
+    code, out = await _run_cmd(ctx, tc["test"], timeout=900)
+    run, bad = _parse_test_counts(out)
+    counts = {"tests_run": run, "tests_failed": bad, "tests_passed": max(run - bad, 0),
+              "coverage": toolchain.parse_coverage(out)}
+    if code != 0:
+        return failed("fail", out, env_error=code in docker_ops.NOT_EXECUTED, **counts)
+    return TestResult(task_id=ctx.run.task_id, status="pass", raw_output=out[-4000:],
+                      toolchain=name, **counts)
 
 
 def _log_failure(ctx: RunContext, result: TestResult) -> None:
@@ -251,21 +215,17 @@ async def rodar_testes(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s8", StepStatus.RUNNING)
 
     if not ctx.workspace:
-        ctx.log("s8", LogLevel.ERR, "Workspace não disponível — testes não podem rodar")
+        ctx.log("s8", LogLevel.ERR, "O repositório clonado desta tarefa não existe mais")
         ctx.set_status("s8", StepStatus.ERROR)
-        result = TestResult(
-            task_id=ctx.run.task_id, status="fail", build_ok=False,
-            errors=["Workspace não disponível"], raw_output="",
-        )
-        ctx.save_output("test_result.json", json.loads(result.model_dump_json()))
-        return CONTINUE
+        return STOP
 
-    ctx.log("s8", LogLevel.INFO, "Detectando toolchain...")
     result = await _real_tests(ctx)
 
     if result.status == "pass":
-        ctx.log("s8", LogLevel.OK, f"{result.tests_passed} testes passaram, {result.tests_failed} falharam")
-        ctx.log("s8", LogLevel.OK, f"Cobertura: {result.coverage}% (lines)")
+        ctx.log("s8", LogLevel.OK, f"{result.tests_passed} teste(s) passaram" if result.tests_run
+                else "Os testes passaram (o runner não informou quantos)")
+        if result.coverage is not None:
+            ctx.log("s8", LogLevel.OK, f"Cobertura: {result.coverage}%")
         ctx.set_status("s8", StepStatus.DONE)
     else:
         _log_failure(ctx, result)

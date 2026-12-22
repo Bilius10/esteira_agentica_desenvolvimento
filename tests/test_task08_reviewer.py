@@ -1,61 +1,91 @@
-"""Testes da task-08 (Reviewer: completude, retry e escalada)."""
+"""Task-08 (Reviewer): completude, retry, escalada e falha do próprio agente."""
 import asyncio
 
 import pytest
 
-from app.config import settings
-from app.models import RunStatus, StepStatus, TaskInput, TaskInputRequest
-from app.pipeline import steps  # noqa: F401
-from app.pipeline.engine import PipelineEngine, create_run
+import app.processes.docker_ops as docker_ops
+from app.models import RunStatus, StepStatus
+from app.pipeline import lifecycle
+from app.pipeline.engine import PipelineEngine
+from tests.conftest import make_ctx
+
+GAP = {"complete": False, "gaps": ["falta validar o iat"]}
+OK = {"complete": True, "gaps": []}
 
 
-def _ctx(retry_max=3):
-    req = TaskInputRequest(
-        title="Adicionar auth JWT",
-        description="RS256, 24h, validar sub/iat/exp. Criar testes.",
-        repo_url="github.com/acme/api",
-    )
-    ti = TaskInput(**req.model_dump())
-    ti.settings.checkpoint_enabled = False
-    ti.settings.retry_max = retry_max
-    return create_run(ti)
+def run(ctx):
+    asyncio.run(PipelineEngine().run(ctx))
+    return ctx
 
 
-@pytest.fixture(autouse=True)
-def _reset_force_fail():
-    old = settings.force_fail
-    yield
-    settings.force_fail = old
+def retry(ctx):
+    async def main():
+        step = lifecycle.retry(ctx)
+        await ctx.task
+        return step
+    return asyncio.run(main())
+
+
+def pytest_returns(monkeypatch, code, output):
+    monkeypatch.setattr(docker_ops, "run_in_container",
+                        lambda tag, cmd, mount, timeout=0: (code, output) if cmd[0] == "pytest" else (0, ""))
 
 
 def test_reviewer_complete_happy_path():
-    settings.force_fail = 0
-    ctx = _ctx()
-    asyncio.run(PipelineEngine().run(ctx))
-    assert ctx.run.step("s9").status == StepStatus.DONE
-    assert "review_output.json" in ctx.run.outputs
+    ctx = run(make_ctx())
     rev = ctx.run.outputs["review_output.json"]
-    assert rev["complete"] is True
-    assert rev["gaps"] == []
-    assert rev["verified_files"]
-
-
-def test_reviewer_retry_then_complete():
-    settings.force_fail = 1  # falha só a 1ª tentativa
-    ctx = _ctx(retry_max=3)
-    asyncio.run(PipelineEngine().run(ctx))
-    # gerou delta_task no retry e terminou completo
-    assert "delta_task.json" in ctx.run.outputs
-    assert ctx.run.outputs["review_output.json"]["complete"] is True
-    assert ctx.run.outputs["coder_output.json"]["attempt"] >= 2
     assert ctx.run.step("s9").status == StepStatus.DONE
+    assert rev["complete"] is True and rev["verified_files"]
 
 
-def test_reviewer_escalates_after_max_attempts():
-    settings.force_fail = 3  # falha todas as 3 tentativas
-    ctx = _ctx(retry_max=3)
-    asyncio.run(PipelineEngine().run(ctx))
-    assert ctx.run.status == RunStatus.ERROR
-    assert ctx.run.step("s9").status == StepStatus.ERROR
-    assert ctx.run.step("s9").extra.get("escalation")
-    assert "delta_task.json" in ctx.run.outputs
+def test_reviewer_retry_then_complete(agents):
+    agents.sequence("reviewer", GAP, OK)
+    ctx = run(make_ctx())
+    assert ctx.run.status == RunStatus.DONE
+    assert ctx.run.outputs["coder_output.json"]["attempt"] == 2
+    assert GAP["gaps"][0] in agents.prompts("coder")[1]
+
+
+def test_retry_depois_da_escalada_volta_ao_coder_com_os_gaps(agents):
+    agents.sequence("reviewer", GAP)
+    ctx = run(make_ctx(retry_max=2))
+    assert ctx.run.status == RunStatus.ERROR and agents.names().count("coder") == 2
+    assert ctx.run.step("s9").extra["escalation"]["gaps"] == GAP["gaps"]
+
+    agents.sequence("reviewer", GAP, OK)                      # nova série de tentativas
+    retry(ctx)
+    assert ctx.run.status == RunStatus.DONE
+    assert agents.names().count("coder") == 4
+    assert GAP["gaps"][0] in agents.prompts("coder")[2]
+
+
+@pytest.mark.parametrize("answer", [RuntimeError("CLI caiu"), "tudo certo!", {"gaps": []},
+                                    {"complete": False, "gaps": []}])
+def test_sem_revisao_nao_ha_aprovacao(agents, github, answer):
+    agents.sequence("reviewer", answer)
+    ctx = run(make_ctx())
+    assert ctx.failed_step().id == "s9" and not ctx.run.step("s9").extra
+    assert github.created == []
+
+    agents.sequence("reviewer", OK)
+    assert retry(ctx) == "s9"                                 # refaz só a revisão
+    assert ctx.run.status == RunStatus.DONE and agents.names().count("coder") == 1
+
+
+def test_testes_vermelhos_viram_gap_mesmo_se_o_reviewer_aprovar(agents, monkeypatch):
+    pytest_returns(monkeypatch, 1, "E   AssertionError: 401 != 200\n1 failed in 0.1s")
+    ctx = run(make_ctx(retry_max=1))
+    assert "401 != 200" in ctx.run.step("s9").extra["escalation"]["gaps"][0]
+
+
+def test_erro_de_compilacao_usa_todas_as_tentativas(agents, monkeypatch):
+    pytest_returns(monkeypatch, 2, "SyntaxError: invalid syntax")
+    run(make_ctx(retry_max=3))
+    assert agents.names().count("coder") == 3
+
+
+def test_comando_de_teste_inexistente_escala_na_segunda(agents, monkeypatch):
+    pytest_returns(monkeypatch, 127, "exec: pytest: executable file not found in $PATH")
+    ctx = run(make_ctx(retry_max=5))
+    assert agents.names().count("coder") == 2
+    assert ctx.run.step("s9").extra["escalation"]

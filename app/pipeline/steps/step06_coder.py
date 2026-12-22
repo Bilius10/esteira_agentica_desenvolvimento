@@ -1,32 +1,33 @@
 """Task-06 · Etapa ⑦ Codar + testes unitários (Agent 3: Coder).
 
 Sessão isolada: recebe o conteúdo do ``planner_context.md`` (injetado no prompt,
-com o nome do arquivo de origem) + base cognitiva própria e implementa os
-arquivos + testes, produzindo ``coder_context.md``.
+com o nome do arquivo de origem) + base cognitiva própria e devolve os arquivos e
+testes, que esta etapa grava no workspace. Produz ``coder_context.md``.
 """
 from __future__ import annotations
 
-import asyncio
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from app.config import settings
 from app.models import CoderOutput, LogLevel, StepStatus
-from app.pipeline.retry import retry_agent_call
-from app.pipeline.agents.base import (
-    cognitive_base_path,
-    extract_json,
-    resolve_system_prompt,
-    run_agent_async,
-)
+from app.pipeline import pr_feedback
+from app.pipeline.agents.base import cognitive_base_path
+from app.pipeline.agents.prompting import call_agent, cognitive_base_section, tree_section
 from app.pipeline.context import coder_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
-from app.processes import toolchain as toolchain_mod
-from app.processes.git_ops import read_workspace_files, workspace_tree
+from app.processes import git_ops, toolchain
 from app.processes.runner import offload
 
 AGENT = "coder"
+
+
+@dataclass
+class CodeFile:
+    path: str            # relativo ao repositório
+    content: str
+    is_test: bool
 
 
 def _is_test(path: str) -> bool:
@@ -34,68 +35,50 @@ def _is_test(path: str) -> bool:
     return "test" in p or "spec" in p
 
 
-def _stub_content(path: str, action: str, title: str) -> str:
-    ext = path.rsplit(".", 1)[-1] if "." in path else ""
-    name = Path(path).stem
-    if _is_test(path):
-        if ext == "py":
-            return (f'"""Testes: {action}"""\n\n\n'
-                    f"def test_{name}_happy_path():\n    assert True  # TODO\n\n\n"
-                    f"def test_{name}_error_case():\n    assert True  # TODO\n")
-        return (f"// Testes: {action}\n"
-                f"describe('{name}', () => {{\n"
-                f"  it('happy path', () => {{ expect(true).toBe(true); }});\n"
-                f"  it('error case', () => {{ expect(true).toBe(true); }});\n}});\n")
-    if ext == "py":
-        return (f'"""{title}\n\n{action}\n"""\n\n\n'
-                f"def {name}(*args, **kwargs):\n    # TODO: implementar\n    raise NotImplementedError\n")
-    return (f"// {title}\n// {action}\n\n"
-            f"export function {name}() {{\n  // TODO: implementar\n}}\n")
-
-
-
-async def _run_coder_real(
-    ctx: RunContext, planner_md: str, plan: dict, detected: dict,
-    delta: Optional[dict] = None,
-) -> tuple[list[dict], str, dict, int]:
-    system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
-    cognitive_base = getattr(ctx, "_cognitive_base", "")
-    cb_section = (
-        "\n\n## Contexto do projeto (base cognitiva)\n\n" + cognitive_base
-        if cognitive_base else ""
+# ──────────────────────────── prompt ────────────────────────────
+def _correction_section(ctx: RunContext) -> str:
+    """O que corrigir e o que os testes disseram; vazio na primeira tentativa."""
+    gaps = ctx.delta.get("gaps")
+    if not gaps:
+        return ""
+    section = (
+        "\n\n## AJUSTE OBRIGATÓRIO (feedback do review)\n"
+        "Os seguintes problemas foram encontrados na implementação anterior. "
+        "Corrija-os SEM remover código existente que não foi mencionado:\n"
+        + "\n".join(f"- {g}" for g in gaps)
     )
-    delta_section = ""
-    if delta and delta.get("gaps"):
-        gaps_text = "\n".join(f"- {g}" for g in delta["gaps"])
-        delta_section = (
-            "\n\n## AJUSTE OBRIGATÓRIO (feedback do review)\n"
-            "Os seguintes problemas foram encontrados na implementação anterior. "
-            "Corrija-os SEM remover código existente que não foi mencionado:\n"
-            + gaps_text
-        )
-    tree_section = ""
-    files_section = ""
-    if ctx.workspace and ctx.workspace.exists():
-        tree = workspace_tree(ctx.workspace)
-        tree_section = f"\n\n## Estrutura real do repositório\n```\n{tree}\n```"
-        plan_files = [s.get("file", "") for s in plan.get("steps", []) if s.get("file")]
-        if plan_files:
-            content = read_workspace_files(ctx.workspace, plan_files)
-            if content:
-                files_section = (
-                    "\n\n## Conteúdo atual dos arquivos a modificar\n"
-                    "IMPORTANTE: Preserve TODO o código existente nestes arquivos. "
-                    "Apenas ADICIONE ou MODIFIQUE o que o plano pede — NÃO remova "
-                    "campos, métodos ou imports que já existem.\n\n"
-                    + content
-                )
-    user = (
+    test_result = ctx.run.outputs.get("test_result.json") or {}
+    if test_result.get("status") in ("fail", "build_error"):
+        section += "\n\n## Saída dos testes da tentativa anterior\n```\n" + (
+            test_result.get("raw_output") or "\n".join(test_result.get("errors", []))) + "\n```"
+    return section
+
+
+def _files_section(ctx: RunContext, plan: dict) -> str:
+    paths = [s["file"] for s in plan.get("steps", []) if s.get("file")]
+    if ctx.delta:
+        paths += pr_feedback.delivered_files(ctx)
+    content = git_ops.read_files(ctx.workspace, paths) if ctx.workspace else ""
+    if not content:
+        return ""
+    return (
+        "\n\n## Conteúdo atual dos arquivos a modificar\n"
+        "IMPORTANTE: Preserve TODO o código existente nestes arquivos. "
+        "Apenas ADICIONE ou MODIFIQUE o que o plano pede — NÃO remova "
+        "campos, métodos ou imports que já existem.\n\n"
+        + content
+    )
+
+
+async def _ask_coder(ctx: RunContext, plan: dict, detected: dict) -> dict:
+    return await call_agent(
+        ctx, "s7", AGENT,
         "## Contexto do Planner (origem: planner_context.md)\n\n"
-        + planner_md
-        + delta_section
-        + tree_section
-        + files_section
-        + cb_section
+        + ctx.read_context("planner_context.md")
+        + _correction_section(ctx)
+        + tree_section(ctx)
+        + await offload(_files_section, ctx, plan)
+        + cognitive_base_section(ctx)
         + "\n\n## Toolchain detectada no repositório (palpite — ajuste se necessário)\n```json\n"
         + json.dumps(detected, indent=2, ensure_ascii=False)
         + "\n```"
@@ -103,115 +86,97 @@ async def _run_coder_real(
         + " saída, além de `files` e `pr_description`, DECIDA a toolchain do projeto no"
         + " campo `toolchain` com as chaves: name (ex.: python, node, go) e os comandos"
         + " build, test, format, lint — cada um como lista de argumentos (ex.:"
-        + " [\"pytest\", \"-q\"]) ou null quando não se aplicar."
+        + " [\"pytest\", \"-q\"]) ou null quando não se aplicar. Os comandos rodam na raiz"
+        + " do repositório, dentro da imagem Docker do projeto.",
     )
-    result = await run_agent_async(ctx.task_input.model, system, user,
-                                   effort=ctx.task_input.effort, max_tokens=8192, ctx=ctx)
-    data = extract_json(result.text) or {}
-    files = data.get("files", [])
-    for f in files:
-        f.setdefault("is_test", _is_test(f.get("path", "")))
-    pr = data.get("pr_description", plan.get("pr_description", ""))
-    chosen = data.get("toolchain") or {}
-    return files, pr, chosen, result.total_tokens
 
 
-def _new_file_diff(path: str, content: str) -> str:
-    lines = content.split("\n")
-    body = "\n".join("+" + l for l in lines)
-    return (f"diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n"
-            f"@@ -0,0 +1,{len(lines)} @@\n{body}")
+# ──────────────────────────── gravação ────────────────────────────
+def _parse_files(repo: Path, raw_files: list) -> list[CodeFile]:
+    """Valida todos os arquivos antes de gravar o primeiro."""
+    files = []
+    for raw in raw_files:
+        path, content = raw.get("path"), raw.get("content")
+        if not isinstance(path, str) or not isinstance(content, str):
+            raise ValueError(f"arquivo sem caminho ou conteúdo na resposta: {path!r}")
+        path = git_ops.relative_path(repo, path)
+        files.append(CodeFile(path, content, bool(raw.get("is_test", _is_test(path)))))
+    if not files:
+        raise ValueError("a resposta não trouxe arquivos")
+    return files
+
+
+def _shrunk(repo: Path, file: CodeFile) -> Optional[tuple[int, int]]:
+    """(antes, depois) quando a nova versão perde mais da metade de um arquivo grande."""
+    target = repo / file.path
+    if not target.is_file():
+        return None
+    before = target.read_text(encoding="utf-8", errors="replace").count("\n") + 1
+    after = file.content.count("\n") + 1
+    return (before, after) if before >= 60 and after < before / 2 else None
+
+
+def _write(repo: Path, files: list[CodeFile]) -> tuple[list[str], str]:
+    """Grava e prepara os arquivos. Retorna (recusados pelo git, diff)."""
+    for file in files:
+        target = repo / file.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(file.content, encoding="utf-8")
+    refused = git_ops.stage(repo, [f.path for f in files])
+    return refused, git_ops.staged_diff(repo)
 
 
 @register("s7")
 async def codar(ctx: RunContext) -> Optional[str]:
-    attempt = getattr(ctx, "attempt", 1)
-    delta = getattr(ctx, "delta", None)
-
-    step = ctx.run.step("s7")
-    if step:
-        step.attempt = attempt
+    ctx.run.step("s7").attempt = ctx.attempt
     ctx.set_status("s7", StepStatus.RUNNING)
 
-    if attempt > 1 and delta:
-        ctx.log("s7", LogLevel.INFO, f"Retry #{attempt} — recebendo delta_task.json (sessão nova)")
-        for gap in delta.get("gaps", []):
+    if ctx.delta:
+        ctx.log("s7", LogLevel.INFO, f"Tentativa {ctx.attempt} — recebendo delta_task.json (sessão nova)")
+        for gap in ctx.delta.get("gaps", []):
             ctx.log("s7", LogLevel.WARN, f"Gap a corrigir: {gap}")
+        # Guarda a tentativa anterior em um commit: o diff mostra só o que esta mudou.
+        if ctx.workspace:
+            await offload(git_ops.commit_staged, ctx.workspace, "wip: tentativa anterior")
 
     plan = ctx.run.outputs.get("plan_output.json", {"steps": []})
-    planner_md = ctx.read_context("planner_context.md")
-    detected = toolchain_mod.detect(ctx.workspace) if ctx.workspace else None
-    chosen: dict = {}
-
-    # Em retry: cria um commit wip da tentativa anterior para que git diff --cached
-    # mostre somente o que mudou entre tentativas, em vez de todo o arquivo como novo.
-    if attempt > 1 and ctx.workspace is not None:
-        from app.processes import git_ops as _git
-        await offload(_git.run_cmd, ["git", "-C", str(ctx.workspace), "add", "-A"])
-        await offload(_git.run_cmd, ["git", "-C", str(ctx.workspace), "commit",
-                      "-m", f"wip: attempt {attempt - 1}", "--no-verify", "--allow-empty"])
-
-    if planner_md:
-        ctx.log("s7", LogLevel.INFO,
-                f'Lendo contexto: <span class="file">planner_context.md</span>')
+    detected = toolchain.detect(ctx.workspace) if ctx.workspace else None
+    ctx.log("s7", LogLevel.INFO, 'Lendo contexto: <span class="file">planner_context.md</span>')
 
     try:
-        files, pr, chosen, tokens = await retry_agent_call(
-            lambda: _run_coder_real(ctx, planner_md or json.dumps(plan, indent=2), plan, detected or {}, delta),
-            max_attempts=settings.max_retries,
-            wait_s=settings.retry_wait_s,
-            on_retry=lambda a, m, w: ctx.log(
-                "s7", LogLevel.WARN,
-                f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
-            ),
-        )
-        if not files:
-            ctx.log("s7", LogLevel.ERR, "LLM não retornou arquivos — implementação não gerada")
-            ctx.set_status("s7", StepStatus.ERROR)
-            return STOP
+        data = await _ask_coder(ctx, plan, detected or {})
+        files = _parse_files(ctx.workspace, data.get("files", []))
+        for file in files:
+            shrunk = _shrunk(ctx.workspace, file)
+            verb = "Escrevendo testes em" if file.is_test else "Gravando"
+            ctx.log("s7", LogLevel.INFO, f'{verb} <span class="file">{file.path}</span>...')
+            if shrunk:
+                ctx.log("s7", LogLevel.WARN,
+                        f"{file.path} encolheu de {shrunk[0]} para {shrunk[1]} linhas — confira no diff")
+        refused, diff = await offload(_write, ctx.workspace, files)
     except Exception as exc:
-        ctx.log("s7", LogLevel.ERR, f"Falha no LLM ({exc}) — implementação não gerada")
+        ctx.log("s7", LogLevel.ERR, f"Falha no Coder ({exc}) — implementação não gerada")
         ctx.set_status("s7", StepStatus.ERROR)
         return STOP
 
-    tc = toolchain_mod.choose(detected, chosen) or {}
+    for path in refused:
+        ctx.log("s7", LogLevel.WARN, f"{path} está no .gitignore e não irá para o PR")
+    if not diff.strip():
+        ctx.log("s7", LogLevel.WARN, "O Coder devolveu os arquivos sem nenhuma alteração")
+    ctx.emit_diff(diff)
+
+    tc = toolchain.choose(detected, data.get("toolchain")) or {}
     if tc:
-        test_cmd = " ".join(tc.get("test") or []) or "—"
         ctx.log("s7", LogLevel.INFO,
                 f"Toolchain decidida: {tc.get('name', '—')} — testes: "
-                f"<span class=\"file\">{test_cmd}</span>")
-
-    diff_parts: list[str] = []
-    lines_added = 0
-    for f in files:
-        path, content = f["path"], f.get("content", "")
-        verb = "Escrevendo testes em" if f.get("is_test") else "Criando"
-        ctx.log("s7", LogLevel.INFO, f'{verb} <span class="file">{path}</span>...')
-        lines_added += content.count("\n") + 1
-        if ctx.workspace is not None:
-            fp = ctx.workspace / path
-            fp.parent.mkdir(parents=True, exist_ok=True)
-            fp.write_text(content, encoding="utf-8")
-        diff_parts.append(_new_file_diff(path, content))
-
-    if ctx.workspace is not None:
-        from app.processes import git_ops
-        await offload(git_ops.run_cmd, ["git", "-C", str(ctx.workspace), "add", "-A"])
-        real_diff = await offload(git_ops.diff, ctx.workspace, staged=True)
-        ctx.emit_diff(real_diff or "\n".join(diff_parts))
-    else:
-        ctx.emit_diff("\n".join(diff_parts))
-
-    files_changed = [f["path"] for f in files if not f.get("is_test")]
-    tests_written = [f["path"] for f in files if f.get("is_test")]
+                f"<span class=\"file\">{' '.join(tc.get('test') or []) or '—'}</span>")
 
     out = CoderOutput(
         task_id=ctx.run.task_id,
-        files_changed=files_changed,
-        tests_written=tests_written,
-        pr_description=pr,
-        attempt=attempt,
-        test_result="pending",
+        files_changed=[f.path for f in files if not f.is_test],
+        tests_written=[f.path for f in files if f.is_test],
+        pr_description=data.get("pr_description") or plan.get("pr_description", ""),
+        attempt=ctx.attempt,
         toolchain=tc,
         cognitive_base=cognitive_base_path(AGENT),
         task_ref=ctx.run.task_id,
@@ -219,11 +184,7 @@ async def codar(ctx: RunContext) -> Optional[str]:
     coder_data = json.loads(out.model_dump_json())
     ctx.save_output("coder_output.json", coder_data)
     ctx.save_context("coder_context.md", coder_to_md(coder_data))
-    ctx.add_tokens(tokens)
-
-    ctx.log("s7", LogLevel.OK,
-            f"{len(files)} arquivo(s) modificado(s), {lines_added} linha(s) adicionada(s)")
-    ctx.log("s7", LogLevel.OK,
-            f'Contexto salvo: <span class="file">coder_context.md</span>')
+    ctx.log("s7", LogLevel.OK, f"{len(files)} arquivo(s) entregue(s)")
+    ctx.log("s7", LogLevel.OK, 'Contexto salvo: <span class="file">coder_context.md</span>')
     ctx.set_status("s7", StepStatus.DONE)
     return CONTINUE

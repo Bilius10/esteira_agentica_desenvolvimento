@@ -1,44 +1,34 @@
 """Task-04 · Etapa ⑤ Checkpoint: aprovação do plano (Feature de UI).
 
-Sem LLM. A esteira pausa e aguarda a decisão do usuário:
+Sem LLM. A esteira pausa e aguarda a decisão do usuário, sem ocupar vaga de execução:
 
-* **Aprovar** → ``approved_by = "user"`` e segue para a task-05.
+* **Aprovar** → ``approved_by = "user"`` e segue para a implementação.
 * **Rejeitar** → guarda o feedback e retorna ao Planner (GOTO s4).
 * Checkpoint desativado → etapa ``skipped`` e ``approved_by = "auto"``.
 """
 from __future__ import annotations
 
-import json
 from typing import Optional
 
 from app.models import LogLevel, RunStatus, StepStatus
-from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
+from app.pipeline.engine import CONTINUE, GOTO_PREFIX, RunContext, register
+from app.pipeline.steps.step03_planner import PLAN_FEEDBACK
 
 
-def _reset_step(ctx: RunContext, step_id: str) -> None:
-    step = ctx.run.step(step_id)
-    if step is None:
-        return
-    step.logs = []
-    step.extra = {}
-    step.status = StepStatus.PENDING
-    step.started_at = None
-    step.ended_at = None
-    ctx.emit_step(step)
+def _approve(ctx: RunContext, plan: dict, by: str) -> None:
+    ctx.save_output("plan_output.json", {**plan, "approved_by": by})
+    ctx.set_output(PLAN_FEEDBACK, [])
 
 
 @register("s5")
 async def checkpoint(ctx: RunContext) -> Optional[str]:
     plan = ctx.run.outputs.get("plan_output.json", {})
 
-    # Checkpoint desativado → pula e aprova em silêncio.
     if not ctx.task_input.settings.checkpoint_enabled:
-        plan["approved_by"] = "auto"
-        ctx.save_output("plan_output.json", plan)
+        _approve(ctx, plan, "auto")
         ctx.set_status("s5", StepStatus.SKIPPED)
         return CONTINUE
 
-    # Abre o card de aprovação e pausa.
     ctx.set_status("s5", StepStatus.WAITING)
     ctx.set_extra("s5", {"checkpoint": {
         "steps": plan.get("steps", []),
@@ -48,31 +38,27 @@ async def checkpoint(ctx: RunContext) -> Optional[str]:
     ctx.emit_run()
     ctx.log("s5", LogLevel.INFO, "Plano aguardando aprovação do usuário...")
 
-    result = await ctx.open_checkpoint()
-    decision = (result or {}).get("decision", "approve")
-    feedback = (result or {}).get("feedback", "").strip()
+    ctx.release_slot()
+    answer = await ctx.open_checkpoint()
 
-    # Volta a execução ao estado corrente.
+    # A etapa volta a RUNNING antes de disputar a vaga: se a run for parada na fila,
+    # é ela que fica em erro e pode ser retomada.
     ctx.clear_extra("s5", "checkpoint")
+    ctx.set_status("s5", StepStatus.RUNNING)
     ctx.run.status = RunStatus.RUNNING
     ctx.emit_run()
 
-    if decision == "stop":
-        ctx.log("s5", LogLevel.WARN, "Execução cancelada no checkpoint")
-        ctx.set_status("s5", StepStatus.ERROR)
-        return STOP
-
-    if decision == "reject":
-        ctx.plan_feedback = feedback  # type: ignore[attr-defined]
-        ctx.log("s5", LogLevel.WARN,
-                f"Plano rejeitado — retornando ao Planner" + (f": {feedback}" if feedback else ""))
-        _reset_step(ctx, "s5")
-        _reset_step(ctx, "s4")
+    if answer["decision"] == "reject":
+        feedback = answer.get("feedback", "").strip() or "Plano rejeitado sem detalhes."
+        ctx.set_output(PLAN_FEEDBACK, [*(ctx.run.outputs.get(PLAN_FEEDBACK) or []), feedback])
+        ctx.log("s5", LogLevel.WARN, f"Plano rejeitado — retornando ao Planner: {feedback}")
+        await ctx.acquire_slot()
+        ctx.reset_step("s5")
+        ctx.reset_step("s4")
         return GOTO_PREFIX + "s4"
 
-    # Aprovado
-    plan["approved_by"] = "user"
-    ctx.save_output("plan_output.json", plan)
+    _approve(ctx, plan, "user")
     ctx.log("s5", LogLevel.OK, "Plano aprovado por: user")
+    await ctx.acquire_slot()
     ctx.set_status("s5", StepStatus.DONE)
     return CONTINUE

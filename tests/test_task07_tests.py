@@ -1,75 +1,115 @@
-"""Testes da task-07 (Rodar testes + compilar)."""
+"""Task-07 (build e testes na imagem do projeto) e leitura da saída dos runners."""
 import asyncio
 
-from app.models import StepStatus, TaskInput, TaskInputRequest
-from app.pipeline import steps  # noqa: F401
-from app.pipeline.engine import PipelineEngine, create_run
+import pytest
+
+import app.processes.docker_ops as docker_ops
+from app.models import StepStatus, TestResult as _TestResult
+from app.pipeline.engine import PipelineEngine
+from app.pipeline.steps import step07_tests as s07
+from app.processes import toolchain
+from tests.conftest import coder_answer, make_ctx
 
 
-def _ctx():
-    req = TaskInputRequest(
-        title="Adicionar auth JWT",
-        description="RS256, 24h, com testes.",
-        repo_url="github.com/acme/api",
-    )
-    ti = TaskInput(**req.model_dump())
-    ti.settings.checkpoint_enabled = False
-    return create_run(ti)
+def run(ctx):
+    asyncio.run(PipelineEngine().run(ctx))
+    return ctx
 
 
 def test_test_result_contract():
-    ctx = _ctx()
-    asyncio.run(PipelineEngine().run(ctx))
-    assert ctx.run.step("s8").status == StepStatus.DONE
-    assert "test_result.json" in ctx.run.outputs
+    ctx = run(make_ctx())
     tr = ctx.run.outputs["test_result.json"]
-    assert tr["status"] == "pass"
-    assert tr["build_ok"] is True
-    assert tr["tests_run"] >= 1
-    assert tr["coverage"] > 0
-    assert tr["toolchain"]
-
-
-def test_coder_output_test_result_mirrored():
-    ctx = _ctx()
-    asyncio.run(PipelineEngine().run(ctx))
+    assert ctx.run.step("s8").status == StepStatus.DONE
+    assert (tr["status"], tr["build_ok"], tr["tests_run"], tr["coverage"]) == ("pass", True, 2, 85.0)
     assert ctx.run.outputs["coder_output.json"]["test_result"] == "pass"
 
 
-# ─────────── caminho de FALHA: usuário recebe o erro real ───────────
-from app.models import TestResult as _TestResult  # noqa: E402
-from app.pipeline.steps import step07_tests as s07  # noqa: E402
+def test_comando_do_coder_roda_sempre_no_container(monkeypatch):
+    calls = []
+    monkeypatch.setattr(docker_ops, "run_in_container",
+                        lambda tag, cmd, mount, timeout=0: calls.append((tag, cmd[0], mount)) or (0, "1 passed in 1s"))
+    ctx = make_ctx()
+    run(ctx)
+    tag = docker_ops.image_tag(ctx.run.task_id)
+    assert (tag, "pytest", ctx.workspace) in calls
+    assert all(t == tag for t, _, _ in calls)
+
+
+def test_imagem_e_refeita_quando_as_dependencias_mudam(agents, monkeypatch):
+    builds = []
+    monkeypatch.setattr(docker_ops, "build", lambda repo, tag, target=None: builds.append(target) or (True, ""))
+    run(make_ctx())
+    assert builds == [None]
+    agents.answers["coder"] = lambda prompt: {
+        **coder_answer(prompt), "files": [{"path": "requirements.txt", "content": "fastapi\nredis\n"}]}
+    builds.clear()
+    run(make_ctx())
+    assert builds == [None, None]
+
+
+def test_falha_ao_refazer_a_imagem_vai_para_o_reviewer(agents, monkeypatch):
+    results = [(True, ""), (False, "ERROR: No matching distribution found for redis9"), (True, "")]
+    monkeypatch.setattr(docker_ops, "build", lambda repo, tag, target=None: results.pop(0))
+    agents.sequence("coder", {**coder_answer(""), "files": [{"path": "requirements.txt", "content": "redis9\n"}]},
+                    {**coder_answer(""), "files": [{"path": "requirements.txt", "content": "redis\n"}]})
+    agents.sequence("reviewer", {"complete": True}, {"complete": True})
+    ctx = run(make_ctx())
+    assert ctx.run.status.value == "done"
+    assert any("No matching distribution" in g for g in ctx.delta["gaps"])
+
+
+# ── contagens ──
+@pytest.mark.parametrize("output, expected", [
+    ("61 passed in 5.0s", (61, 0)),
+    ("==== 3 failed, 61 passed, 2 warnings in 18.62s ====", (64, 3)),
+    ("=== 1 passed, 1 skipped, 2 errors in 0.5s ===", (3, 2)),
+    ("Tests:       2 failed, 8 passed, 10 total", (10, 2)),
+    (" Test Files  1 failed | 1 passed (2)\n      Tests  2 failed | 8 passed (10)", (10, 2)),
+    ("      Tests  3 passed (3)", (3, 0)),
+    ("--- PASS: TestA (0.00s)\n--- FAIL: TestB (0.00s)\nFAIL", (2, 1)),
+    ("test result: ok. 10 passed; 2 failed; 0 ignored", (12, 2)),
+    ("nada reconhecido", (0, 0)),
+])
+def test_contagem(output, expected):
+    assert s07._parse_test_counts(output) == expected
+
 
 _MAVEN_SPRING_FAIL = """\
 [INFO] Running med.voll.api.ApiApplicationTests
-[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0 <<< FAILURE!
+[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 3 s <<< FAILURE!
 java.lang.IllegalStateException: Failed to load ApplicationContext
 Caused by: org.postgresql.util.PSQLException: Connection to localhost:5432 refused.
-[ERROR] Tests run: 1, Failures: 0, Errors: 1
+[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0
 [ERROR] BUILD FAILURE
 """
 
 
-def test_extrai_contagens_maven():
-    run, failed = s07._parse_test_counts(_MAVEN_SPRING_FAIL)
-    # duas linhas "Tests run" são somadas: 2 execuções, 2 errors
-    assert run == 2
-    assert failed == 2
+def test_maven_conta_o_total_uma_vez():
+    assert s07._parse_test_counts(_MAVEN_SPRING_FAIL) == (1, 1)
+    assert s07._parse_test_counts("Tests run: 4, Failures: 1, Errors: 0, Time elapsed: 1 s") == (4, 1)
 
 
+@pytest.mark.parametrize("output, expected", [
+    ("tests/test_a.py ....        [100%]\n4 passed in 1s", None),
+    ("TOTAL      120     12    90%\n", 90.0),
+    ("All files |   87.5 |   70 |", 87.5),
+    ("ok  pkg 0.1s coverage: 63.2% of statements", 63.2),
+    ("coverage: 10% of statements\ncoverage: 90% of statements", None),
+])
+def test_cobertura_so_quando_o_runner_informa(output, expected):
+    assert toolchain.parse_coverage(output) == expected
+
+
+# ── motivo real da falha ──
 def test_extrai_linhas_de_erro_reais():
-    lines = s07._extract_error_lines(_MAVEN_SPRING_FAIL)
-    joined = "\n".join(lines)
+    joined = "\n".join(s07._extract_error_lines(_MAVEN_SPRING_FAIL))
     assert "Failed to load ApplicationContext" in joined
     assert "Connection to localhost:5432 refused" in joined
-    # linha de INFO pura não entra
     assert "[INFO] Running" not in joined
 
 
 def test_extract_fallback_usa_final_do_output():
-    out = "linha a\nlinha b\nlinha c\n"
-    lines = s07._extract_error_lines(out)
-    assert lines[-1] == "linha c"
+    assert s07._extract_error_lines("linha a\nlinha b\nlinha c\n")[-1] == "linha c"
 
 
 class _FakeCtx:
@@ -77,26 +117,14 @@ class _FakeCtx:
         self.logs = []
 
     def log(self, step, level, msg):
-        self.logs.append((level, msg))
+        self.logs.append(msg)
 
 
-def test_log_failure_mostra_motivo_quando_suite_nao_roda():
+@pytest.mark.parametrize("fields, expected", [
+    ({"tests_run": 0, "tests_failed": 0, "errors": ["Failed to load"]}, "Nenhum teste concluiu"),
+    ({"tests_run": 12, "tests_failed": 2, "errors": ["x"]}, "2 de 12 teste(s) falharam"),
+])
+def test_log_failure(fields, expected):
     ctx = _FakeCtx()
-    result = _TestResult(
-        task_id="t", status="fail", build_ok=True, tests_run=0, tests_failed=0,
-        errors=["Failed to load ApplicationContext",
-                "Connection to localhost:5432 refused"],
-    )
-    s07._log_failure(ctx, result)
-    msgs = [m for _, m in ctx.logs]
-    assert any("Nenhum teste concluiu" in m for m in msgs)
-    assert any("ApplicationContext" in m for m in msgs)
-    assert any("5432 refused" in m for m in msgs)
-
-
-def test_log_failure_conta_testes_reprovados():
-    ctx = _FakeCtx()
-    result = _TestResult(task_id="t", status="fail", build_ok=True,
-                        tests_run=12, tests_failed=2, errors=["x"])
-    s07._log_failure(ctx, result)
-    assert any("2 de 12 teste(s) falharam" in m for _, m in ctx.logs)
+    s07._log_failure(ctx, _TestResult(task_id="t", status="fail", **fields))
+    assert expected in ctx.logs[0] and fields["errors"][0] in ctx.logs[1]

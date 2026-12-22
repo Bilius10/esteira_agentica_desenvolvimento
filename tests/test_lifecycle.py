@@ -1,0 +1,308 @@
+"""Fila, parar, tentar de novo, reinício do servidor e exclusão."""
+import asyncio
+import time
+
+import pytest
+
+import app.config as app_config
+import app.pipeline.engine as engine_mod
+from app import database
+from app.events import global_bus
+from app.models import RunStatus, StepStatus
+from app.pipeline import lifecycle
+from app.pipeline.engine import RUNS
+from tests.conftest import make_ctx, pr_info
+
+
+async def until(condition, message="condição não atingida"):
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(message)
+
+
+def limit(monkeypatch, n):
+    monkeypatch.setattr(app_config.settings, "max_concurrent_runs", n)
+    engine_mod.init_semaphore()
+
+
+def restart():
+    """Reinicia o servidor: a memória se perde e só o banco e o disco ficam."""
+    RUNS.clear()
+    lifecycle.restore_runs()
+
+
+async def wait_checkpoint(ctx):
+    await until(lambda: ctx.run.status == RunStatus.WAITING, "não chegou ao checkpoint")
+
+
+# ── vaga e fila ──
+def test_quem_espera_aprovacao_nao_ocupa_vaga(monkeypatch):
+    limit(monkeypatch, 1)
+
+    async def main():
+        a, b = make_ctx(checkpoint=True), make_ctx()
+        lifecycle.start(a)
+        await wait_checkpoint(a)
+        lifecycle.start(b)
+        await b.task
+        assert b.run.status == RunStatus.DONE
+        a.resolve_checkpoint({"decision": "approve"})
+        await a.task
+        assert a.run.status == RunStatus.DONE
+        assert engine_mod._run_semaphore._value == 1
+    asyncio.run(main())
+
+
+def test_quem_espera_o_pr_nao_ocupa_vaga(monkeypatch, github):
+    limit(monkeypatch, 1)
+    github.views = [pr_info()]
+
+    async def main():
+        a, b = make_ctx(), make_ctx()
+        lifecycle.start(a)
+        await until(lambda: a.summary()["awaiting_review"])
+        lifecycle.start(b)
+        await until(lambda: b.summary()["awaiting_review"])
+        for ctx in (a, b):
+            assert ctx.request_stop()
+            await ctx.task
+            assert ctx.run.step("s12").status == StepStatus.ERROR
+            assert not ctx.summary()["awaiting_review"]
+        assert engine_mod._run_semaphore._value == 1
+    asyncio.run(main())
+
+
+def test_iniciar_duas_vezes_executa_uma(agents):
+    async def main():
+        ctx = make_ctx()
+        lifecycle.start(ctx)
+        with pytest.raises(lifecycle.RunConflict):
+            lifecycle.start(ctx)
+        await ctx.task
+        assert agents.names() == ["analyst", "planner", "coder", "reviewer"]
+    asyncio.run(main())
+
+
+def test_parar_na_fila_devolve_ao_backlog_e_permite_iniciar(monkeypatch):
+    limit(monkeypatch, 1)
+
+    async def main():
+        await engine_mod._run_semaphore.acquire()                 # outra run ocupa a vaga
+        ctx = make_ctx()
+        lifecycle.start(ctx)
+        await until(lambda: ctx.queued)
+        assert ctx.card()["queued"] and ctx.run.status == RunStatus.IDLE
+        assert ctx.request_stop()
+        await until(lambda: not ctx.active)
+        assert (ctx.queued, ctx.run.status, ctx.run.phase) == (False, RunStatus.IDLE, "backlog")
+
+        engine_mod._run_semaphore.release()
+        lifecycle.start(ctx)
+        await ctx.task
+        assert ctx.run.status == RunStatus.DONE
+        assert engine_mod._run_semaphore._value == 1
+    asyncio.run(main())
+
+
+def test_parar_o_retry_na_fila_mantem_a_etapa_em_erro(monkeypatch, agents):
+    limit(monkeypatch, 1)
+    agents.sequence("planner", RuntimeError("caiu"))
+
+    async def main():
+        ctx = make_ctx()
+        lifecycle.start(ctx)
+        await ctx.task
+        assert ctx.failed_step().id == "s4"
+        logs = len(ctx.run.step("s4").logs)
+
+        await engine_mod._run_semaphore.acquire()
+        lifecycle.retry(ctx)
+        await until(lambda: ctx.queued)
+        ctx.request_stop()
+        await until(lambda: not ctx.active)
+        assert ctx.run.status == RunStatus.ERROR
+        assert ctx.failed_step().id == "s4" and len(ctx.run.step("s4").logs) == logs
+        engine_mod._run_semaphore.release()
+    asyncio.run(main())
+
+
+def test_parar_na_fila_depois_de_aprovar_o_plano(monkeypatch):
+    limit(monkeypatch, 1)
+
+    async def main():
+        ctx = make_ctx(checkpoint=True)
+        lifecycle.start(ctx)
+        await wait_checkpoint(ctx)
+        await engine_mod._run_semaphore.acquire()
+        ctx.resolve_checkpoint({"decision": "approve"})
+        await until(lambda: ctx.queued)
+        ctx.request_stop()
+        await ctx.task
+        assert (ctx.run.status, ctx.failed_step().id, ctx.queued) == (RunStatus.ERROR, "s5", False)
+        engine_mod._run_semaphore.release()
+        assert engine_mod._run_semaphore._value == 1              # a vaga alheia não foi devolvida em dobro
+    asyncio.run(main())
+
+
+# ── tentar de novo ──
+def test_erro_inesperado_deixa_a_etapa_pronta_para_retry(monkeypatch):
+    handler = engine_mod.HANDLERS["s3"]
+
+    async def quebra(ctx):
+        ctx.set_status("s3", StepStatus.RUNNING)
+        raise KeyError("x")
+
+    async def main():
+        ctx = make_ctx()
+        monkeypatch.setitem(engine_mod.HANDLERS, "s3", quebra)
+        lifecycle.start(ctx)
+        await ctx.task
+        assert ctx.run.status == RunStatus.ERROR
+        assert ctx.run.step("s3").status == StepStatus.ERROR
+        monkeypatch.setitem(engine_mod.HANDLERS, "s3", handler)
+        assert lifecycle.retry(ctx) == "s3"
+        await ctx.task
+        assert ctx.run.status == RunStatus.DONE
+    asyncio.run(main())
+
+
+def test_retry_so_vale_para_run_em_erro():
+    async def main():
+        ctx = make_ctx()
+        with pytest.raises(lifecycle.RunConflict):
+            lifecycle.retry(ctx)
+        lifecycle.start(ctx)
+        await ctx.task
+        with pytest.raises(lifecycle.RunConflict):
+            lifecycle.retry(ctx)
+        assert not ctx.request_stop()
+    asyncio.run(main())
+
+
+# ── reinício do servidor ──
+def test_tarefa_do_backlog_sobrevive_ao_reinicio():
+    async def main():
+        run_id = make_ctx().run.task_id
+        restart()
+        ctx = RUNS[run_id]
+        assert ctx.run.status == RunStatus.IDLE and ctx.run.started_at is None
+        lifecycle.start(ctx)
+        await ctx.task
+        assert ctx.run.status == RunStatus.DONE
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("step_id", ["s5", "s7", "s12"])
+def test_run_interrompida_pelo_reinicio_continua_de_onde_parou(agents, github, step_id):
+    async def main():
+        never = asyncio.Event()
+        ctx = make_ctx(checkpoint=step_id == "s5")
+        run_id = ctx.run.task_id
+        original = agents.run
+        if step_id == "s7":
+            async def travado(*args, **kwargs):
+                if "você é o **coder**" in args[1].lower():
+                    await never.wait()
+                return await original(*args, **kwargs)
+            engine_mod_base().run_agent_async = travado
+        if step_id == "s12":
+            github.views = [pr_info()]
+        lifecycle.start(ctx)
+        if step_id == "s12":
+            await until(lambda: ctx.summary()["awaiting_review"])
+        else:
+            await until(lambda: ctx.run.step(step_id).status in (StepStatus.RUNNING, StepStatus.WAITING))
+        branch, tokens = ctx.branch_name, ctx.run.tokens
+
+        restart()                                                  # a task antiga ficou para trás
+        engine_mod_base().run_agent_async = original
+        github.views = [pr_info("APPROVED")]
+        new = RUNS[run_id]
+        assert new is not ctx and new.run.status == RunStatus.ERROR
+        assert new.failed_step().id == step_id
+        assert "reiniciado" in new.run.step(step_id).logs[-1].msg
+        assert not any(k in new.run.step(step_id).extra for k in ("checkpoint", "awaiting_review"))
+        assert (new.branch_name, new.run.tokens) == (branch, tokens)
+        assert new.workspace.is_dir()
+
+        lifecycle.retry(new)
+        if step_id == "s5":
+            await wait_checkpoint(new)
+            new.resolve_checkpoint({"decision": "approve"})
+        await new.task
+        assert new.run.status == RunStatus.DONE
+        ctx.task.cancel()
+    asyncio.run(main())
+
+
+def engine_mod_base():
+    import app.pipeline.agents.base as base
+    return base
+
+
+def test_registro_invalido_nao_impede_o_servidor_de_subir():
+    good = make_ctx().run.task_id
+    bad = make_ctx().run.task_id
+    conn = database._get_conn()
+    conn.execute("UPDATE runs SET task_input_json = NULL, status = 'running' WHERE id = ?", (bad,))
+    conn.commit()
+    restart()
+    assert good in RUNS and bad not in RUNS
+    assert database.get_run(bad)["status"] == "error"
+
+
+def test_etapa_refeita_descarta_os_logs_antigos_no_banco():
+    ctx = make_ctx()
+    ctx.log("s2", "INFO", "antigo")
+    ctx.set_extra("s2", {"pr_round": 1})
+    ctx.reset_step("s2")
+    row = database.get_run_full(ctx.run.task_id)
+    assert row["logs"] == []
+    assert row["steps"][0]["extra"] == {} and row["steps"][0]["status"] == "pending"
+
+
+# ── excluir e retenção ──
+def test_excluir_apaga_banco_e_disco():
+    async def main():
+        ctx = make_ctx(checkpoint=True)
+        run_id = ctx.run.task_id
+        lifecycle.start(ctx)
+        await wait_checkpoint(ctx)
+        with pytest.raises(lifecycle.RunConflict):
+            await lifecycle.delete(run_id)
+        ctx.request_stop()
+        await ctx.task
+        events = global_bus.subscribe(global_bus.last_id)
+        assert await lifecycle.delete(run_id)
+        assert events.get_nowait()[1] == {"type": "run_deleted", "task_id": run_id}
+        assert database.get_run(run_id) is None and run_id not in RUNS
+        assert not (app_config.WORKSPACES_DIR / run_id).exists()
+        assert not (app_config.RUNS_DIR / run_id).exists()
+        assert not await lifecycle.delete(run_id)
+    asyncio.run(main())
+
+
+def test_retencao_ignora_run_antiga_que_voltou_a_executar():
+    old = time.time() - 40 * 86400
+    ctx, finished = make_ctx(), make_ctx()
+    conn = database._get_conn()
+    conn.execute("UPDATE runs SET status = 'error', ended_at = ?", (old,))
+    conn.commit()
+    ctx.begin()
+    assert database.get_run(ctx.run.task_id)["ended_at"] is None
+    assert database.expired_run_ids(30) == [finished.run.task_id]
+    assert database.expired_run_ids(0) == []
+
+
+def test_tempo_conta_a_partir_do_inicio():
+    async def main():
+        ctx = make_ctx()
+        assert ctx.run.started_at is None
+        before = time.time()
+        lifecycle.start(ctx)
+        await ctx.task
+        assert ctx.run.started_at >= before
+        assert database.get_run(ctx.run.task_id)["started_at"] == ctx.run.started_at
+    asyncio.run(main())

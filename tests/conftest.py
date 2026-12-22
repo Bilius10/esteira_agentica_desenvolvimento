@@ -1,69 +1,76 @@
 """Configuração compartilhada dos testes.
 
-Mocka dependências externas (LLM, git, docker, GitHub) para que os testes
-exercitem o código real dos steps. Nenhum dado simulado — os mocks retornam
-respostas determinísticas no formato que cada agente/processo retornaria.
+O git é de verdade: cada teste clona, comita e faz push em um repositório remoto local.
+Só o que sai da máquina é dublado (Claude, GitHub e Docker), com respostas fixas no
+formato que cada um devolve. Banco e pastas são temporários.
 """
 import json
 import os
 import subprocess
-from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
 
 import pytest
 
 import app.config as app_config
 import app.database as database_mod
-import app.pipeline.engine as engine_mod
 import app.pipeline.agents.base as agent_base
-import app.pipeline.steps.step02_analyst as step02_mod
-import app.pipeline.steps.step03_planner as step03_mod
-import app.pipeline.steps.step05_branch as step05_mod
-import app.pipeline.steps.step06_coder as step06_mod
-import app.pipeline.steps.step08_reviewer as step08_mod
-import app.processes.git_ops as git_ops_mod
+import app.pipeline.engine as engine_mod
 import app.processes.docker_ops as docker_ops_mod
+import app.processes.git_ops as git_ops_mod
 import app.processes.github as github_mod
+from app.models import TaskInput, TaskSettings
+from app.pipeline import steps  # noqa: F401  (registra os handlers)
+
+PR_URL = "https://github.com/acme/api/pull/42"
+TEST_OUTPUT = (
+    "tests/test_auth.py ..                                    [100%]\n"
+    "TOTAL                      20      3    85%\n"
+    "===== 2 passed in 0.12s =====\n"
+)
 
 
-# ── Respostas de LLM por agente ──────────────────────────────────────
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
 
-def _mock_analyst_response(model, system, user, effort="medium", max_tokens=4096):
-    data = {
-        "task_id": "mock",
+
+def make_ctx(title="Adicionar auth JWT", checkpoint=False, **settings):
+    """Run pronta para executar, com o checkpoint desligado por padrão."""
+    return engine_mod.create_run(TaskInput(
+        title=title, description="Token RS256, expira em 24h. Criar testes.",
+        repo_url="https://github.com/acme/api",
+        settings=TaskSettings(checkpoint_enabled=checkpoint, **settings),
+    ))
+
+
+# ── Respostas dos agentes ────────────────────────────────────────────
+def analyst_answer(prompt):
+    return {
         "scope": "Implementação de autenticação JWT",
-        "impacted_files": ["app/auth.py", "app/routes/users.py"],
-        "dependencies": ["jsonwebtoken", "pyjwt"],
-        "constraints": ["Token expira em 24h", "Usar RS256", "Deve ter testes unitários"],
+        "impacted_files": ["app/auth.py"],
+        "dependencies": ["pyjwt"],
+        "constraints": ["Token expira em 24h", "Usar RS256"],
         "complexity": "média",
     }
-    return agent_base.AgentResult(
-        text=json.dumps(data), input_tokens=100, output_tokens=200,
-    )
 
 
-def _mock_planner_response(model, system, user, effort="medium", max_tokens=4096):
+def planner_answer(prompt):
     steps = [
-        {"order": 1, "action": "Implementar middleware de autenticação", "file": "app/auth.py"},
+        {"order": 1, "action": "Implementar autenticação", "file": "app/auth.py", "why": None},
         {"order": 2, "action": "Criar testes", "file": "tests/test_auth.py"},
     ]
-    if "feedback" in user.lower() or "replanej" in user.lower():
+    if "Plano rejeitado" in prompt:
         steps.append({"order": 3, "action": "Atender feedback do usuário", "file": "app/auth.py"})
-    data = {
-        "task_id": "mock",
-        "branch_name": "feat/mock-change",
-        "steps": steps,
-        "pr_description": "## Autenticação JWT\n\nImplementação do middleware JWT com RS256.",
-    }
-    return agent_base.AgentResult(
-        text=json.dumps(data), input_tokens=100, output_tokens=300,
-    )
+    return {"steps": steps, "pr_description": "## Autenticação JWT"}
 
 
-def _mock_coder_response(model, system, user, effort="medium", max_tokens=4096):
-    data = {
+def coder_answer(prompt):
+    # Conteúdo diferente a cada chamada, como em uma correção de verdade.
+    coder_answer.calls += 1
+    return {
         "files": [
-            {"path": "app/auth.py", "content": "# JWT auth\ndef verify_token(token): pass\n"},
+            {"path": "app/auth.py", "content": f"# versão {coder_answer.calls}\ndef verify_token(token): pass\n"},
             {"path": "tests/test_auth.py", "content": "def test_verify_token():\n    assert True\n",
              "is_test": True},
         ],
@@ -71,167 +78,131 @@ def _mock_coder_response(model, system, user, effort="medium", max_tokens=4096):
         "toolchain": {"name": "python", "test": ["pytest", "-q"], "build": None,
                       "format": ["black"], "lint": ["ruff", "check", "--fix"]},
     }
-    return agent_base.AgentResult(
-        text=json.dumps(data), input_tokens=200, output_tokens=500,
-    )
 
 
-def _mock_reviewer_response(model, system, user, effort="medium", max_tokens=4096):
-    ff = app_config.settings.force_fail
-    if ff > 0:
-        app_config.settings.force_fail = ff - 1
-        data = {"complete": False, "gaps": ["Testes falharam (forçado por force_fail)"]}
-    else:
-        data = {"complete": True, "gaps": []}
-    return agent_base.AgentResult(
-        text=json.dumps(data), input_tokens=100, output_tokens=100,
-    )
+def reviewer_answer(prompt):
+    return {"complete": True, "gaps": []}
 
 
-_AGENT_DISPATCH = [
-    ("você é o **analyst**", _mock_analyst_response),
-    ("você é o **planner**", _mock_planner_response),
-    ("você é o **coder**", _mock_coder_response),
-    ("você é o **reviewer**", _mock_reviewer_response),
-]
+class Agents:
+    """Dublê do CLI do Claude. ``answers[agente]`` recebe o prompt e devolve dict ou texto."""
+
+    def __init__(self):
+        self.answers = {"analyst": analyst_answer, "planner": planner_answer,
+                        "coder": coder_answer, "reviewer": reviewer_answer}
+        self.calls = []          # (agente, prompt)
+
+    def names(self):
+        return [name for name, _ in self.calls]
+
+    def prompts(self, agent):
+        return [prompt for name, prompt in self.calls if name == agent]
+
+    def sequence(self, agent, *answers):
+        """Uma resposta por chamada; a última se repete. Exceções são lançadas."""
+        queue = list(answers)
+
+        def answer(prompt):
+            item = queue.pop(0) if len(queue) > 1 else queue[0]
+            if isinstance(item, Exception):
+                raise item
+            return item(prompt) if callable(item) else item
+        self.answers[agent] = answer
+
+    async def run(self, model, system, user, effort="medium", workspace=None):
+        assert workspace is not None and workspace.is_dir()
+        name = next(n for n in self.answers if f"você é o **{n}**" in system.lower())
+        self.calls.append((name, user))
+        answer = self.answers[name](user)
+        text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+        return agent_base.AgentResult(text=text, input_tokens=100, output_tokens=200)
 
 
-def _mock_run_agent(model, system, user, effort="medium", max_tokens=4096):
-    system_lower = system.lower()
-    for marker, fn in _AGENT_DISPATCH:
-        if marker in system_lower:
-            return fn(model, system, user, effort, max_tokens)
-    return agent_base.AgentResult(
-        text=json.dumps({"ok": True}), input_tokens=50, output_tokens=50,
-    )
+def pr_info(decision="", state="OPEN", reviews=(), comments=(), inline=()):
+    """Situação do PR no formato de ``github.review_decision``."""
+    def entry(raw):
+        return {"state": "", "body": "", "trusted": True, **raw}
+    return {"decision": decision, "state": state, "reviews": [entry(r) for r in reviews],
+            "comments": [entry(c) for c in comments], "inline": [entry(i) for i in inline]}
 
 
-async def _mock_run_agent_async(model, system, user, effort="medium", max_tokens=4096, ctx=None):
-    return _mock_run_agent(model, system, user, effort, max_tokens)
+class GitHub:
+    """Dublê do gh: CI verde e PR aprovado, a menos que o teste diga outra coisa."""
+
+    def __init__(self):
+        self.checks = [{"name": "build", "bucket": "pass"}, {"name": "test", "bucket": "pass"}]
+        self.views = [pr_info("APPROVED")]
+        self.created = []
+
+    def view(self, repo, number):
+        view = self.views.pop(0) if len(self.views) > 1 else self.views[0]
+        return view() if callable(view) else view
+
+    def create(self, repo, title, body, base, head):
+        self.created.append(head)
+        return True, PR_URL
 
 
-# ── Mocks de processos (git, docker, GitHub) ─────────────────────────
-
-def _mock_run_cmd(cmd, cwd=None, timeout=120):
-    cmd_str = " ".join(str(c) for c in cmd)
-    if "pytest" in cmd_str or "npm test" in cmd_str:
-        return (0, "tests/test_auth.py ..\nTests run: 2, Failures: 0, Errors: 0\n2 passed\n\nTotal coverage: 85%\n")
-    if "branch --show-current" in cmd_str:
-        return (0, "feat/mock-change\n")
-    if "status --short" in cmd_str:
-        return (0, "M app/auth.py\nA tests/test_auth.py\n")
-    if "log --oneline" in cmd_str:
-        return (0, "abc123f feat: mock commit\n")
-    if "add" in cmd_str:
-        return (0, "")
-    if "commit" in cmd_str:
-        return (0, "")
-    if "compileall" in cmd_str:
-        return (0, "")
-    return (0, "")
+# ── Fixtures ─────────────────────────────────────────────────────────
+@pytest.fixture
+def agents():
+    return Agents()
 
 
-def _mock_clone(repo_url, dest, branch=None):
-    dest.mkdir(parents=True, exist_ok=True)
-    (dest / "requirements.txt").write_text("fastapi\npyjwt\n")
-    (dest / "app").mkdir(exist_ok=True)
-    (dest / "app" / "__init__.py").touch()
-    (dest / "tests").mkdir(exist_ok=True)
-    subprocess.run(["git", "init", str(dest)], capture_output=True)
-    subprocess.run(["git", "-C", str(dest), "config", "user.email", "test@test.com"], capture_output=True)
-    subprocess.run(["git", "-C", str(dest), "config", "user.name", "Test"], capture_output=True)
-    subprocess.run(["git", "-C", str(dest), "add", "-A"], capture_output=True)
-    subprocess.run(["git", "-C", str(dest), "commit", "-m", "init", "--allow-empty"], capture_output=True)
-    return True, f"Cloned into {dest}"
+@pytest.fixture
+def github():
+    return GitHub()
 
 
-def _mock_checkout_new_branch(workspace, branch):
-    subprocess.run(["git", "-C", str(workspace), "checkout", "-b", branch], capture_output=True)
-    return "created", ""
+@pytest.fixture
+def origin(tmp_path):
+    """Repositório remoto (bare) com um projeto Python pequeno na branch main."""
+    bare, seed = tmp_path / "origin.git", tmp_path / "seed"
+    (seed / "app").mkdir(parents=True)
+    (seed / "app" / "__init__.py").touch()
+    (seed / "requirements.txt").write_text("fastapi\npyjwt\n")
+    (seed / "Dockerfile").write_text("FROM python:3.12\n")
+    subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+    git(seed, "add", "-A")
+    git(seed, "commit", "-q", "-m", "init")
+    subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(bare)], check=True)
+    return bare
 
-
-def _mock_add_commit(workspace, files, message):
-    return True, "committed"
-
-
-def _mock_push(workspace, branch):
-    return True, "pushed"
-
-
-def _mock_head_sha(workspace):
-    return "abc123def456789"
-
-
-def _mock_diff(workspace, staged=False):
-    return "diff --git a/app/auth.py b/app/auth.py\n--- /dev/null\n+++ b/app/auth.py\n@@ -0,0 +1,2 @@\n+# JWT auth\n+def verify_token(token): pass\n"
-
-
-async def _mock_create_pr(workspace, title, body, base, branch, max_attempts=4,
-                           wait_s=5.0, on_retry=None):
-    return True, "https://github.com/acme/api/pull/42"
-
-
-def _mock_checks_status(workspace, pr_number):
-    if app_config.settings.force_ci_fail:
-        return [
-            {"name": "build", "bucket": "pass"},
-            {"name": "test", "bucket": "fail"},
-            {"name": "lint", "bucket": "pass"},
-        ]
-    return [
-        {"name": "build", "bucket": "pass"},
-        {"name": "test", "bucket": "pass"},
-        {"name": "lint", "bucket": "pass"},
-    ]
-
-
-def _mock_review_decision(workspace, pr_number):
-    return {"state": "OPEN", "decision": "APPROVED", "reviews": [], "comments": []}
-
-
-# ── Fixture principal ─────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
-def _mock_external_deps(monkeypatch, tmp_path):
-    # LLM — patchar run_agent (sync, mantido para compat) e run_agent_async
-    monkeypatch.setattr(agent_base, "run_agent", _mock_run_agent)
-    monkeypatch.setattr(agent_base, "run_agent_async", _mock_run_agent_async)
-    monkeypatch.setattr(agent_base, "claude_cli_path", lambda: "/usr/bin/claude-mock")
-    monkeypatch.setattr(step02_mod, "run_agent_async", _mock_run_agent_async)
-    monkeypatch.setattr(step03_mod, "run_agent_async", _mock_run_agent_async)
-    monkeypatch.setattr(step06_mod, "run_agent_async", _mock_run_agent_async)
-    monkeypatch.setattr(step08_mod, "run_agent_async", _mock_run_agent_async)
+def external_world(monkeypatch, tmp_path, agents, github, origin):
+    coder_answer.calls = 0
+    monkeypatch.setattr(agent_base, "run_agent_async", agents.run)
+    monkeypatch.setattr(git_ops_mod, "normalize_repo_url", lambda url: f"file://{origin}")
+    monkeypatch.setattr(github_mod, "create_pr", github.create)
+    monkeypatch.setattr(github_mod, "checks_status", lambda repo, number: github.checks)
+    monkeypatch.setattr(github_mod, "review_decision", github.view)
 
-    # Execução real habilitada (mocks substituem as operações externas)
-    monkeypatch.setattr(app_config.settings, "execute", True)
-    monkeypatch.setattr(app_config.settings, "ci_poll_interval", 0.01)
-
-    # Git ops
-    monkeypatch.setattr(git_ops_mod, "clone", _mock_clone)
-    monkeypatch.setattr(git_ops_mod, "checkout_new_branch", _mock_checkout_new_branch)
-    monkeypatch.setattr(git_ops_mod, "run_cmd", _mock_run_cmd)
-    monkeypatch.setattr(git_ops_mod, "add_commit", _mock_add_commit)
-    monkeypatch.setattr(git_ops_mod, "push", _mock_push)
-    monkeypatch.setattr(git_ops_mod, "head_sha", _mock_head_sha)
-    monkeypatch.setattr(git_ops_mod, "diff", _mock_diff)
-
-    # GitHub
-    monkeypatch.setattr(github_mod, "create_pr_with_retry", _mock_create_pr)
-    monkeypatch.setattr(github_mod, "checks_status", _mock_checks_status)
-    monkeypatch.setattr(github_mod, "review_decision", _mock_review_decision)
-
-    # Docker
     monkeypatch.setattr(docker_ops_mod, "docker_available", lambda: True)
-    monkeypatch.setattr(docker_ops_mod, "has_dockerfile", lambda ws: True)
-    monkeypatch.setattr(docker_ops_mod, "build", lambda ws, tag, target=None: (True, "built"))
+    monkeypatch.setattr(docker_ops_mod, "image_exists", lambda tag: True)
+    monkeypatch.setattr(docker_ops_mod, "build", lambda repo, tag, target=None: (True, "built"))
     monkeypatch.setattr(docker_ops_mod, "run_in_container",
-                        lambda tag, cmd, cwd="/workspace", mount=None, timeout=600: (
-                            0, "tests/test_auth.py ..\nTests run: 2, Failures: 0, Errors: 0\n2 passed\n\nTotal coverage: 85%\n"))
+                        lambda tag, cmd, mount, timeout=0: (0, TEST_OUTPUT))
+    monkeypatch.setattr(docker_ops_mod, "reclaim", lambda tag, mount: None)
+    monkeypatch.setattr(docker_ops_mod, "remove_images", lambda task_id: None)
 
-    # Banco e diretórios temporários: os testes nunca tocam o data/ do servidor.
     monkeypatch.setattr(app_config, "WORKSPACES_DIR", tmp_path / "workspaces")
-    monkeypatch.setattr(step05_mod, "WORKSPACES_DIR", tmp_path / "workspaces")
-    monkeypatch.setattr(engine_mod, "RUNS_DIR", tmp_path / "runs")
-    (tmp_path / "workspaces").mkdir(exist_ok=True)
+    monkeypatch.setattr(app_config, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setattr(app_config.settings, "db_path", str(tmp_path / "test.db"))
+    monkeypatch.setattr(app_config.settings, "ci_poll_interval", 0.01)
+    monkeypatch.setattr(app_config.settings, "retry_git_wait_s", 0.01)
+    monkeypatch.setattr(app_config.settings, "max_concurrent_runs", 3)
+    engine_mod.RUNS.clear()
+    engine_mod.init_semaphore()
     database_mod.init_db()
+    yield SimpleNamespace(agents=agents, github=github, origin=origin)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _git_identity():
+    """Os testes não dependem (nem mexem) na configuração de git de quem os roda."""
+    os.environ.update({
+        "GIT_AUTHOR_NAME": "Teste", "GIT_AUTHOR_EMAIL": "teste@example.com",
+        "GIT_COMMITTER_NAME": "Teste", "GIT_COMMITTER_EMAIL": "teste@example.com",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    })

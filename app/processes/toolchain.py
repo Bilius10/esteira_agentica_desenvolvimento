@@ -7,6 +7,7 @@ de testes (task-07) e lint (task-09) consomem essa decisão via ``resolve()``.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -138,8 +139,56 @@ def resolve(coder_output: Optional[dict], repo: Optional[Path]) -> Optional[dict
     return detect(repo) if repo else None
 
 
-def parse_coverage(output: str) -> float:
-    """Extrai um percentual de cobertura do output, se houver."""
-    import re
-    m = re.search(r"(\d+(?:\.\d+)?)\s*%", output)
-    return float(m.group(1)) if m else 0.0
+def parse_coverage(output: str) -> Optional[float]:
+    """Cobertura total informada pelo runner; None se ele não informou.
+
+    Só lê as linhas de total conhecidas. Um percentual qualquer da saída (o ``[100%]``
+    de progresso do pytest, por exemplo) não é cobertura.
+    """
+    for pattern in (
+        r"^TOTAL\s.*?(\d+(?:\.\d+)?)%\s*$",          # pytest-cov / coverage.py
+        r"^\s*All files\s*\|\s*(\d+(?:\.\d+)?)",    # Jest / Istanbul
+    ):
+        found = re.findall(pattern, output, re.MULTILINE)
+        if found:
+            return float(found[-1])
+    # Go informa por pacote e não dá um total: só vale quando há um pacote.
+    packages = re.findall(r"coverage: (\d+(?:\.\d+)?)% of statements", output)
+    return float(packages[0]) if len(packages) == 1 else None
+
+
+# ──────────────────────────── format / lint ────────────────────────────
+_JS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue")
+_FILE_TYPES = {
+    "black": (".py", ".pyi"), "ruff": (".py", ".pyi"), "isort": (".py", ".pyi"),
+    "flake8": (".py", ".pyi"), "gofmt": (".go",), "rustfmt": (".rs",), "eslint": _JS,
+    "prettier": (*_JS, ".json", ".css", ".scss", ".html", ".md", ".yml", ".yaml"),
+}
+# Ferramentas que trabalham no projeto inteiro: não recebem a lista de arquivos.
+_PROJECT_WIDE = {"cargo", "mvn", "gradle", "npm", "yarn", "pnpm", "make", "dotnet"}
+_LAUNCHERS = ("npx", "python", "python3", "sh", "bash")
+
+
+def _tool_name(cmd: list[str]) -> str:
+    """Nome da ferramenta, sem ``npx``, ``python -m`` e ``sh``."""
+    words = [w for w in cmd if not w.startswith("-") and w not in _LAUNCHERS]
+    return Path(words[0]).name if words else ""
+
+
+def file_command(cmd: list[str], files: list[str]) -> Optional[list[str]]:
+    """Comando de format/lint para os arquivos da entrega; None se nenhum se aplica."""
+    # Sem --no-install o npx baixaria a ferramenta e reformataria um projeto que não a usa.
+    if cmd[0] == "npx" and "--no-install" not in cmd:
+        cmd = ["npx", "--no-install", *cmd[1:]]
+    tool = _tool_name(cmd)
+    if tool in _PROJECT_WIDE or tool.endswith(("mvnw", "gradlew")) or "./..." in cmd or "." in cmd:
+        return cmd
+    types = _FILE_TYPES.get(tool)
+    selected = [f for f in files if types is None or f.endswith(types)]
+    return [*cmd, *selected] if selected else None
+
+
+def tool_missing(code: int, output: str) -> bool:
+    """A ferramenta não existe na imagem (diferente de ter apontado problemas)?"""
+    return code in (125, 126, 127) or (code != 0 and any(
+        m in output for m in ("No module named", "missing packages", "could not determine executable")))

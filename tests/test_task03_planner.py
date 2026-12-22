@@ -1,46 +1,32 @@
-"""Testes da task-03 (Planner)."""
+"""Task-03 (Planner): plano, branch real e replanejamento."""
 import asyncio
 
-from app.models import StepStatus, TaskInput, TaskInputRequest
-from app.pipeline import steps  # noqa: F401
-from app.pipeline.engine import PipelineEngine, create_run
-from app.pipeline.steps.step03_planner import slugify
+from app.models import StepStatus
+from app.pipeline.engine import PipelineEngine
+from tests.conftest import make_ctx
 
 
-def _ctx():
-    req = TaskInputRequest(
-        title="Adicionar autenticação JWT ao /api/users",
-        description="Token RS256, expira 24h. Criar testes unitários.",
-        repo_url="https://github.com/acme/api",
-    )
-    ti = TaskInput(**req.model_dump())
-    ti.settings.checkpoint_enabled = False
-    return create_run(ti)
-
-
-def test_slugify():
-    assert slugify("Adicionar Autenticação JWT!") == "adicionar-autenticacao-jwt"
-    assert slugify("") == "mudanca"
-
-
-def test_plan_output_contract():
-    ctx = _ctx()
+def run(ctx):
     asyncio.run(PipelineEngine().run(ctx))
+    return ctx
+
+
+def test_plan_output_contract(agents):
+    ctx = run(make_ctx())
+    plan = ctx.run.outputs["plan_output.json"]
     assert ctx.run.step("s4").status == StepStatus.DONE
-    assert "plan_output.json" in ctx.run.outputs
-    plan = ctx.run.outputs["plan_output.json"]
-    assert plan["branch_name"].startswith("feat/")
-    assert len(plan["steps"]) >= 1
-    # O Planner nunca aprova por conta própria (checkpoint desativado → "auto").
-    assert plan["approved_by"] != "user"
-    assert plan["pr_description"]
-    # ordens sequenciais começando em 1
-    orders = [s["order"] for s in plan["steps"]]
-    assert orders == list(range(1, len(orders) + 1))
+    assert [s["order"] for s in plan["steps"]] == [1, 2]
+    assert plan["pr_description"] and plan["cognitive_base"] == "agents/planner/CLAUDE.md"
+    assert "# Análise da Tarefa" in agents.prompts("planner")[0]
 
 
-def test_plan_includes_test_step():
-    ctx = _ctx()
-    asyncio.run(PipelineEngine().run(ctx))
-    plan = ctx.run.outputs["plan_output.json"]
-    assert any("test" in s["file"].lower() for s in plan["steps"])
+def test_plano_mostra_a_branch_que_existe(agents):
+    agents.sequence("planner", {"branch_name": "feat/inventada", "steps": [{"order": 1, "action": "x"}]})
+    ctx = run(make_ctx())
+    assert ctx.run.outputs["plan_output.json"]["branch_name"] == ctx.branch_name
+    assert ctx.branch_name in ctx.read_context("planner_context.md")
+
+
+def test_sem_passos_e_erro(agents):
+    agents.sequence("planner", {"steps": []})
+    assert run(make_ctx()).failed_step().id == "s4"

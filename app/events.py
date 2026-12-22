@@ -6,15 +6,19 @@ Tipos de evento consumidos pela UI de acompanhamento:
 * ``run``        — mudança de status/estatísticas da execução
 * ``step``       — mudança de estado de uma etapa (status, attempt, extra)
 * ``log``        — nova linha de log em uma etapa
-* ``checkpoint`` — plano aguardando aprovação (task-04)
+* ``context``    — artefato .md gravado por um agente
 * ``diff``       — diff unificado dos arquivos alterados (task-06)
-* ``ci``         — atualização dos jobs de CI (task-11)
 """
 from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 from typing import Any
+
+# O histórico só cobre a janela entre ler o estado e assinar os eventos. Quem perde a
+# conexão por mais tempo recarrega o estado inteiro.
+_HISTORY_SIZE = 1000
 
 
 def now_ts() -> str:
@@ -23,20 +27,16 @@ def now_ts() -> str:
 
 
 class EventBus:
-    """Pub/sub assíncrono simples, por execução.
+    """Pub/sub assíncrono simples.
 
-    Cada evento recebe um ``id`` monotônico. Na (re)conexão o cliente SSE manda
-    o cabeçalho ``Last-Event-ID`` e recebe **apenas os eventos novos** — assim um
-    reconnect do EventSource não reprocessa o histórico inteiro (o que reabria o
-    modal de checkpoint com um plano velho). Um cliente novo (sem Last-Event-ID,
-    ``last_id=0``) recebe todo o histórico para reconstruir o estado atual.
+    Cada evento recebe um ``id`` monotônico. O cliente lê o estado atual (que traz o
+    ``last_event_id``) e assina a partir dele, recebendo só o que veio depois.
     """
 
     def __init__(self) -> None:
         self._subscribers: list[asyncio.Queue] = []
-        self._history: list[tuple[int, dict[str, Any]]] = []
-        self._seq = 0
-        self._closed = False
+        self._history: deque[tuple[int, dict[str, Any]]] = deque(maxlen=_HISTORY_SIZE)
+        self.last_id = 0
 
     def subscribe(self, last_id: int = 0) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue()
@@ -52,19 +52,11 @@ class EventBus:
             self._subscribers.remove(q)
 
     def publish(self, event: dict[str, Any]) -> None:
-        self._seq += 1
-        item = (self._seq, event)
+        self.last_id += 1
+        item = (self.last_id, event)
         self._history.append(item)
         for q in list(self._subscribers):
             q.put_nowait(item)
-
-    def close(self) -> None:
-        self._closed = True
-        self.publish({"type": "end"})
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
 
 
 global_bus = EventBus()

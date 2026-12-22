@@ -1,5 +1,4 @@
 """Testes de integração da camada de persistência SQLite (banco :memory:)."""
-import time
 import pytest
 from app import database
 from app.models import LogLine, LogLevel, RunState, RunStatus, StepState, StepStatus, TaskInput
@@ -112,28 +111,24 @@ def test_update_run_status():
     assert got["phase"] == "analise"
 
 
-def test_delete_old_runs():
-    r1 = _make_run(task_id="old", status=RunStatus.DONE)
-    r1.ended_at = time.time() - 86400 * 10
-    database.save_run(r1)
-    database._get_conn().execute("UPDATE runs SET ended_at = ? WHERE id = ?", (r1.ended_at, "old"))
-    database._get_conn().commit()
-
-    r2 = _make_run(task_id="new", status=RunStatus.DONE)
-    r2.ended_at = time.time()
-    database.save_run(r2)
-    database._get_conn().execute("UPDATE runs SET ended_at = ? WHERE id = ?", (r2.ended_at, "new"))
-    database._get_conn().commit()
-
-    deleted = database.delete_old_runs(7)
-    assert deleted == 1
-    assert database.get_run("old") is None
-    assert database.get_run("new") is not None
+def test_ended_at_acompanha_o_status():
+    database.save_run(_make_run())
+    database.update_run_status("run-1", "error")
+    assert database.get_run("run-1")["ended_at"]
+    database.update_run_status("run-1", "running", started_at=5.0)
+    got = database.get_run("run-1")
+    assert got["ended_at"] is None and got["started_at"] == 5.0
 
 
-def test_count_awaiting():
-    r1 = _make_run(task_id="w1", status=RunStatus.WAITING)
-    r2 = _make_run(task_id="r1", status=RunStatus.RUNNING)
-    database.save_run(r1)
-    database.save_run(r2)
-    assert database.count_awaiting() == 1
+def test_delete_run_leva_etapas_e_logs():
+    database.save_run(_make_run())
+    database.save_log("run-1", "s1", LogLine(ts="12:00:00", level=LogLevel.INFO, msg="x"))
+    database.delete_run("run-1")
+    assert database.get_run("run-1") is None
+    assert database._fetchall("SELECT * FROM logs") == []
+
+
+def test_count_by_status():
+    for i, st in enumerate(["waiting", "running", "waiting"]):
+        database.save_run(_make_run(task_id=f"r-{i}", status=RunStatus(st)))
+    assert database.count_by_status() == {"waiting": 2, "running": 1}

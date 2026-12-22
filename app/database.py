@@ -187,17 +187,20 @@ def save_run(
         )
 
 
-def update_run_status(run_id: str, status: Any, phase: str | None = None) -> None:
-    """Atualiza o status da run (e a phase, se informada).
+def update_run_status(
+    run_id: str, status: Any, phase: str | None = None, started_at: float | None = None
+) -> None:
+    """Atualiza o status da run (e ``phase``/``started_at``, se informados).
 
-    Status finais (``done``/``error``) também gravam ``ended_at`` com o horário atual.
+    ``ended_at`` acompanha o status: status finais gravam o horário atual e os demais o
+    limpam, senão uma run retomada seria apagada pela retenção no meio do trabalho.
     """
     status_value = _val(status)
-    sets = ["status = ?"]
-    params: list[Any] = [status_value]
-    if status_value in _FINAL_STATUSES:
-        sets.append("ended_at = ?")
-        params.append(time.time())
+    sets = ["status = ?", "ended_at = ?"]
+    params: list[Any] = [status_value, time.time() if status_value in _FINAL_STATUSES else None]
+    if started_at is not None:
+        sets.append("started_at = ?")
+        params.append(started_at)
     if phase is not None:
         sets.append("phase = ?")
         params.append(_val(phase))
@@ -273,6 +276,13 @@ def save_log(run_id: str, step_id: str, line: LogLine) -> None:
         )
 
 
+def delete_step_logs(run_id: str, step_id: str) -> None:
+    """Descarta os logs de uma etapa que vai ser refeita."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute("DELETE FROM logs WHERE run_id = ? AND step_id = ?", (run_id, step_id))
+
+
 # ──────────────────────────────── leituras ────────────────────────────────
 def _run_row_to_dict(row: sqlite3.Row) -> dict:
     """Converte uma linha de ``runs`` em dict, desserializando os campos JSON."""
@@ -318,7 +328,7 @@ def get_run_full(run_id: str) -> dict | None:
 def list_runs(
     status: Any = None, phase: str | None = None, limit: int = 50, offset: int = 0
 ) -> list[dict]:
-    """Lista runs (mais recentes primeiro), com filtros opcionais por status e phase."""
+    """Resumo das runs para o quadro (mais recentes primeiro), sem os artefatos."""
     clauses: list[str] = []
     params: list[Any] = []
     if status is not None:
@@ -328,9 +338,21 @@ def list_runs(
         clauses.append("phase = ?")
         params.append(_val(phase))
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-    sql = f"SELECT * FROM runs{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
-    rows = _fetchall(sql, [*params, limit, offset])
-    return [_run_row_to_dict(r) for r in rows]
+    rows = _fetchall(
+        f"""SELECT id, title, status, phase, model, repo_url, base_branch, tokens,
+                   created_at, started_at, ended_at,
+                   COALESCE(json_extract(outputs_json, '$."pr_result.json".pr_url'), '') AS pr_url
+            FROM runs{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?""",
+        [*params, limit, offset],
+    )
+    return [dict(r) for r in rows]
+
+
+def unfinished_run_ids() -> list[str]:
+    """Runs que ainda podem ser iniciadas ou retomadas (tudo menos ``done``)."""
+    rows = _fetchall("SELECT id FROM runs WHERE status != ? ORDER BY created_at",
+                     (RunStatus.DONE.value,))
+    return [row[0] for row in rows]
 
 
 def count_by_phase() -> dict[str, int]:
@@ -339,25 +361,25 @@ def count_by_phase() -> dict[str, int]:
     return {row[0]: row[1] for row in rows}
 
 
-def count_awaiting() -> int:
-    """Conta as runs pausadas aguardando decisão do usuário (status ``waiting``)."""
-    rows = _fetchall("SELECT COUNT(*) FROM runs WHERE status = ?", (RunStatus.WAITING.value,))
-    return rows[0][0]
+def count_by_status() -> dict[str, int]:
+    """Conta as runs agrupadas por status."""
+    return {row[0]: row[1] for row in _fetchall("SELECT status, COUNT(*) FROM runs GROUP BY status")}
 
 
-# ──────────────────────────────── retenção ────────────────────────────────
-def delete_old_runs(days: int) -> int:
-    """Apaga runs finalizadas há mais de ``days`` dias e retorna quantas foram removidas.
-
-    Runs em andamento (``ended_at`` nulo) nunca são apagadas. ``days <= 0``
-    significa manter para sempre (nada é apagado). Steps e logs saem em cascata.
-    """
+# ──────────────────────────────── remoção ────────────────────────────────
+def expired_run_ids(days: int) -> list[str]:
+    """Runs finalizadas há mais de ``days`` dias. ``days <= 0`` = manter para sempre."""
     if days <= 0:
-        return 0
-    cutoff = time.time() - days * _SECONDS_PER_DAY
+        return []
+    rows = _fetchall(
+        "SELECT id FROM runs WHERE status IN (?, ?) AND ended_at < ?",
+        (*_FINAL_STATUSES, time.time() - days * _SECONDS_PER_DAY),
+    )
+    return [row[0] for row in rows]
+
+
+def delete_run(run_id: str) -> None:
+    """Apaga a run; steps e logs saem em cascata."""
     conn = _get_conn()
     with _lock, conn:
-        cursor = conn.execute(
-            "DELETE FROM runs WHERE ended_at IS NOT NULL AND ended_at < ?", (cutoff,)
-        )
-    return cursor.rowcount
+        conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))

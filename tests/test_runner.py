@@ -6,19 +6,11 @@ import pytest
 
 import app.processes.docker_ops as docker_ops_mod
 import app.processes.git_ops as git_ops_mod
-from app.models import RunStatus, StepStatus, TaskInput, TaskInputRequest
-from app.pipeline import steps  # noqa: F401
-from app.pipeline.engine import PipelineEngine, create_run
+from app.models import RunStatus, StepStatus
+from app.pipeline.engine import PipelineEngine
 from app.processes import runner
 from app.processes.runner import offload, run_cmd
-
-
-def _ctx():
-    ti = TaskInput(**TaskInputRequest(
-        title="Tarefa", description="Descrição.", repo_url="https://github.com/acme/api",
-    ).model_dump())
-    ti.settings.checkpoint_enabled = False
-    return create_run(ti)
+from tests.conftest import make_ctx
 
 
 def test_run_cmd_retorna_codigo_e_saida():
@@ -72,7 +64,7 @@ def test_clone_lento_mostra_a_raia_ambiente_e_pode_ser_parado(monkeypatch):
                         lambda url, dest, branch=None: (run_cmd(["sleep", "30"])[0] == 0, "x"))
 
     async def main():
-        ctx = _ctx()
+        ctx = make_ctx()
         ctx.task = asyncio.create_task(PipelineEngine().run(ctx))
         for _ in range(300):
             if ctx.run.phase == "ambiente":
@@ -95,7 +87,7 @@ def test_duas_runs_avancam_ao_mesmo_tempo(monkeypatch):
                         lambda ws, tag, target=None: (run_cmd(["sleep", "0.5"])[0] == 0, "built"))
 
     async def main():
-        ctxs = [_ctx(), _ctx()]
+        ctxs = [make_ctx(), make_ctx()]
         await asyncio.gather(*(PipelineEngine().run(c) for c in ctxs))
         assert all(c.run.status == RunStatus.DONE for c in ctxs)
         a, b = (c.run.step("s6b") for c in ctxs)

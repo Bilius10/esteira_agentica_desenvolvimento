@@ -101,23 +101,3 @@ parte da tarefa e prevalecem sobre a descrição original em caso de conflito.
 
 {body}
 """
-
-
-def test_result_to_md(data: dict) -> str:
-    errors = "\n".join(f"- {e}" for e in data.get("errors", [])) or "- (nenhum)"
-    return f"""# Resultado dos Testes
-
-**Task ID:** {data.get("task_id", "")}
-**Status:** {data.get("status", "—")}
-**Build OK:** {"Sim" if data.get("build_ok") else "Não"}
-**Toolchain:** {data.get("toolchain", "—")}
-
-## Métricas
-- Testes executados: {data.get("tests_run", 0)}
-- Passaram: {data.get("tests_passed", 0)}
-- Falharam: {data.get("tests_failed", 0)}
-- Cobertura: {data.get("coverage", 0)}%
-
-## Erros
-{errors}
-"""

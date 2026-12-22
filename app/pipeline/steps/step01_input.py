@@ -2,11 +2,10 @@
 
 Feature de UI, sem LLM. Valida os campos obrigatórios e consolida o
 ``task_input.json`` (já gerado na criação do run). Aqui apenas registramos a
-validação e a transição rápida pending → running → done.
+validação e buscamos a base cognitiva, se foi informada.
 """
 from __future__ import annotations
 
-import asyncio
 from typing import Optional
 
 import httpx
@@ -66,14 +65,13 @@ async def receber_tarefa(ctx: RunContext) -> Optional[str]:
     if ti.cognitive_base_url:
         ctx.log("s1", LogLevel.INFO, f'Carregando base cognitiva: <span class="file">{ti.cognitive_base_url}</span>')
         content, msg = await _fetch_cognitive_base(ti.cognitive_base_url)
-        ctx._cognitive_base = content
+        ctx.set_output("_cognitive_base", content)
         level = LogLevel.OK if content else LogLevel.WARN
         ctx.log("s1", level, msg)
     else:
         ctx.log("s1", LogLevel.WARN,
                 "Base cognitiva não informada — desempenho dos agentes pode ser inferior")
 
-    await asyncio.sleep(0.4)
     ctx.log("s1", LogLevel.OK, "Entrada validada — task_input.json pronto")
     ctx.set_status("s1", StepStatus.DONE)
     return CONTINUE

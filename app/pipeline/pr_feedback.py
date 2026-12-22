@@ -5,6 +5,8 @@ a análise, o plano e o código anteriores, para editar a entrega em vez de refa
 """
 from __future__ import annotations
 
+from typing import Any, Iterator
+
 from app.pipeline.context import pr_feedback_to_md
 from app.pipeline.engine import RunContext
 from app.processes import git_ops
@@ -12,13 +14,61 @@ from app.processes import git_ops
 OUTPUT = "pr_feedback.json"
 CONTEXT = "pr_feedback.md"
 
+_KINDS = ("reviews", "comments", "inline")
+_NOT_A_REQUEST = ("APPROVED", "DISMISSED")
 
+
+# ──────────────────────────── ler pedidos do PR ────────────────────────────
+def _entries(info: dict) -> Iterator[tuple[str, int, dict[str, Any]]]:
+    """Tudo o que foi publicado no PR. Um review ainda em rascunho não conta."""
+    for kind in _KINDS:
+        for index, entry in enumerate(info.get(kind) or []):
+            if entry.get("state") != "PENDING":
+                yield kind, index, entry
+
+
+def seen_ids(info: dict) -> dict[str, list[str]]:
+    return {"ids": [entry["id"] for _, _, entry in _entries(info)]}
+
+
+def _is_seen(seen: dict[str, Any], kind: str, index: int, entry: dict[str, Any]) -> bool:
+    if "ids" in seen:
+        return entry["id"] in seen["ids"]
+    return index < seen.get(kind, 0)  # runs antigas guardavam só a quantidade lida
+
+
+def pending_request(ctx: RunContext, info: dict) -> str:
+    """O que foi pedido no PR e ainda não virou rodada; vazio se não há nada novo.
+
+    Só contam pedidos de quem participa do repositório: o texto vira instrução para
+    os agentes, e um robô de revisão comentando a cada push reabriria a esteira sem fim.
+    """
+    seen = ctx.run.outputs.get(OUTPUT, {}).get("seen", {})
+    parts: list[str] = []
+    changes_requested = False
+    for kind, index, entry in _entries(info):
+        if not entry["trusted"] or entry["state"] in _NOT_A_REQUEST or _is_seen(seen, kind, index, entry):
+            continue
+        changes_requested |= entry["state"] == "CHANGES_REQUESTED"
+        body = entry["body"].strip()
+        if not body:
+            continue
+        if kind == "inline":
+            where = f"`{entry['path']}`" + (f", linha {entry['line']}" if entry.get("line") else "")
+            body = f"Em {where}: {body}"
+        parts.append(body)
+    if not parts and changes_requested:
+        return "Ajustes solicitados no review do PR."
+    return "\n\n".join(parts)
+
+
+# ──────────────────────────── rodadas ────────────────────────────
 def rounds(ctx: RunContext) -> list[str]:
     return ctx.run.outputs.get(OUTPUT, {}).get("rounds", [])
 
 
-def register_round(ctx: RunContext, feedback: str, seen: dict[str, int]) -> list[str]:
-    """Registra um novo pedido. ``seen`` marca até onde o PR já foi lido."""
+def register_round(ctx: RunContext, feedback: str, seen: dict[str, Any]) -> None:
+    """Registra um novo pedido. ``seen`` marca o que já foi lido no PR."""
     all_rounds = [*rounds(ctx), feedback]
     ctx.save_output(OUTPUT, {
         "rounds": all_rounds,
@@ -27,13 +77,9 @@ def register_round(ctx: RunContext, feedback: str, seen: dict[str, int]) -> list
         "previous_plan": ctx.read_context("planner_context.md"),
     })
     ctx.save_context(CONTEXT, pr_feedback_to_md(all_rounds))
-    return all_rounds
 
 
-def seen(ctx: RunContext) -> dict[str, int] | None:
-    return ctx.run.outputs.get(OUTPUT, {}).get("seen")
-
-
+# ──────────────────────────── trechos dos prompts ────────────────────────────
 def delivered_files(ctx: RunContext) -> list[str]:
     """Arquivos da entrega inteira, não só os da última tentativa do Coder."""
     coder = ctx.run.outputs.get("coder_output.json", {})
@@ -57,7 +103,7 @@ def rework_section(ctx: RunContext, instructions: str) -> str:
     data = ctx.run.outputs[OUTPUT]
     code = ""
     if ctx.workspace and ctx.workspace.exists():
-        code = git_ops.read_workspace_files(ctx.workspace, delivered_files(ctx))
+        code = git_ops.read_files(ctx.workspace, delivered_files(ctx))
     return (
         request_section(ctx)
         + "\n\n# MODO AJUSTE DE PR\n"
