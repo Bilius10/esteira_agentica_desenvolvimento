@@ -1,248 +1,39 @@
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Esteira Agêntica Local</title>
-<link rel="stylesheet" href="/styles.css?v=7">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Esteira Agêntica</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700&family=DM+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="detail.css">
+  <link rel="stylesheet" href="form.css">
 </head>
 <body>
-
-<!-- TOP BAR -->
-<div class="topbar">
-  <div class="logo">esteira<span>.</span>ai</div>
-  <div class="sep">/</div>
-  <div class="task-name" id="topTaskName">Nenhuma tarefa em execução</div>
-  <div class="spacer"></div>
-  <div class="badge-sim" id="simBadge" style="display:none">modo simulado</div>
-  <button class="topbar-settings" id="openSettings" title="Configurações">⚙ Configurações</button>
-  <div class="status-pill idle" id="topStatus"><span>– Aguardando</span></div>
-</div>
-
-<div class="layout">
-
-  <!-- SIDEBAR (formulário de entrada) -->
-  <div class="sidebar">
-    <div class="sidebar-scroll">
-
-      <details class="accordion" open>
-        <summary>Tarefa</summary>
-        <div class="field-group">
-          <div>
-            <label>Título</label>
-            <input class="input-field" id="title" type="text" placeholder="Ex: Adicionar autenticação JWT ao /api/users">
-          </div>
-          <div>
-            <label>Descrição / critérios de aceite</label>
-            <textarea class="task-textarea" id="description" placeholder="O que fazer, critérios de aceite, restrições..."></textarea>
-          </div>
-          <div class="upload-zone" id="uploadZone">📎 Anexar arquivos .md ou .txt com contexto extra</div>
-          <input type="file" id="fileInput" accept=".md,.txt" multiple style="display:none">
-        </div>
-      </details>
-
-      <details class="accordion" open>
-        <summary>Repositório</summary>
-        <div class="field-group">
-          <div>
-            <label>URL do GitHub</label>
-            <input class="input-field" id="repoUrl" type="text" placeholder="github.com/owner/repo">
-          </div>
-          <div>
-            <label>Branch base</label>
-            <input class="input-field" id="baseBranch" type="text" value="main">
-          </div>
-        </div>
-      </details>
-
-      <details class="accordion">
-        <summary>Modelo &amp; Esforço</summary>
-        <div class="field-group">
-          <div>
-            <label>Modelo</label>
-            <select class="input-field" id="model">
-              <option value="default" selected>Padrão da conta (recomendado)</option>
-              <option value="opus">Opus — mais capaz</option>
-              <option value="sonnet">Sonnet — equilibrado</option>
-              <option value="haiku">Haiku — mais rápido</option>
-            </select>
-          </div>
-          <div>
-            <label>Esforço (raciocínio)</label>
-            <select class="input-field" id="effort">
-              <option value="low">low</option>
-              <option value="medium" selected>medium</option>
-              <option value="high">high</option>
-              <option value="xhigh">xhigh</option>
-              <option value="max">max</option>
-            </select>
-          </div>
-          <div class="agent-mode" id="agentModeHint">Verificando CLI do Claude…</div>
-        </div>
-      </details>
-
-      <details class="accordion">
-        <summary>Base Cognitiva <span class="opt">opcional</span></summary>
-        <div class="field-group">
-          <div>
-            <label>URL do repositório de contexto</label>
-            <input class="input-field" id="cognitiveBaseUrl" type="text" placeholder="github.com/owner/repo-docs  ou  doc público">
-          </div>
-          <div class="warn-cognitive" id="warnCognitive" style="display:none">
-            ⚠️ Sem base cognitiva, os agentes trabalham só com a descrição da tarefa — o desempenho pode ser inferior.
-          </div>
-        </div>
-      </details>
-
-      <button class="nav-agents-btn" id="openAgents" type="button">
-        <div class="nav-agents-left">
-          <div class="agent-avatars">
-            <div class="av av-a">A</div>
-            <div class="av av-p">P</div>
-            <div class="av av-c">C</div>
-            <div class="av av-r">R</div>
-          </div>
-          <div class="nav-agents-text">
-            <div class="nav-agents-title">Skills dos agentes</div>
-            <div class="nav-agents-hint" id="agentsCount">system prompt por agente</div>
-          </div>
-        </div>
-        <span class="nav-agents-badge">Editar →</span>
-      </button>
-
-      <div class="form-error" id="formError"></div>
-      <div class="run-actions">
-        <button class="btn-run" id="runBtn">▶ Iniciar execução</button>
+  <!-- Top bar -->
+  <div class="topbar">
+    <div class="logo">Esteira Agêntica</div>
+    <div class="sep"></div>
+    <div class="run-counter">
+      <strong id="activeCount">0</strong> runs ativas · <span id="totalCount">0</span> total
+    </div>
+    <div class="topbar-right">
+      <div class="notif-badge" id="notifBadge" style="display:none">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        Aguardando <span id="awaitingCount">0</span>
       </div>
-
+      <button class="btn-new" id="btnNewTask">+ Nova Tarefa</button>
     </div>
   </div>
 
-  <!-- MAIN -->
-  <div class="main">
+  <!-- Kanban board -->
+  <div class="board" id="board"></div>
 
-    <div class="stats-bar">
-      <div class="stat"><div class="stat-val" style="color:var(--green)" id="statDone">0</div><div class="stat-lbl">Concluídos</div></div>
-      <div class="stat"><div class="stat-val" style="color:var(--yellow)" id="statRunning">0</div><div class="stat-lbl">Em execução</div></div>
-      <div class="stat"><div class="stat-val" style="color:var(--dim)" id="statPending">13</div><div class="stat-lbl">Aguardando</div></div>
-      <div class="stat"><div class="stat-val" style="color:var(--dim)" id="statTime">00:00</div><div class="stat-lbl">Tempo</div></div>
-      <div class="stat"><div class="stat-val" style="color:var(--purple)" id="statTokens">0</div><div class="stat-lbl">Tokens</div></div>
-    </div>
+  <!-- Containers for drawer and form (injected via JS) -->
+  <div id="drawerContainer"></div>
+  <div id="formContainer"></div>
 
-    <div class="tabs">
-      <div class="tab active" data-tab="pipeline">Pipeline</div>
-      <div class="tab" data-tab="logs">Logs completos</div>
-      <div class="tab" data-tab="ci">CI / GitHub</div>
-      <div class="tab" data-tab="diff">Diff</div>
-      <div class="tab" data-tab="artifacts">Artefatos</div>
-    </div>
-
-    <div class="tab-content active" id="tab-pipeline"><div class="steps" id="stepsContainer"></div></div>
-    <div class="tab-content" id="tab-logs"><div class="log-view" style="max-height:none; height:100%;" id="fullLogs"></div></div>
-    <div class="tab-content" id="tab-ci"><div id="ciContainer"><div class="placeholder">Aguardando abertura do Pull Request para monitorar o CI...</div></div></div>
-    <div class="tab-content" id="tab-diff"><div id="diffContainer"><div class="placeholder">Diff disponível após a etapa de codificação.</div></div></div>
-    <div class="tab-content" id="tab-artifacts"><div id="artifactsContainer"><div class="placeholder">Arquivos de contexto (.md) gerados pelos agentes aparecerão aqui.</div></div></div>
-
-  </div>
-</div>
-
-<!-- PÁGINA DEDICADA: Skills dos agentes -->
-<div class="overlay-page hidden" id="agentsPage">
-  <div class="page-topbar">
-    <button class="page-back" id="closeAgents" type="button">← Voltar</button>
-    <div class="page-sep"></div>
-    <span class="page-title">Skills dos agentes</span>
-    <span class="page-desc">Edite o system prompt de cada agente. Vazio usa o default (<span class="file">agents/&lt;nome&gt;/CLAUDE.md</span>).</span>
-  </div>
-  <div class="page-body">
-    <div class="agents-sidebar" id="agentNav"></div>
-    <div class="agents-editor">
-      <div class="editor-topbar">
-        <div class="editor-agent-info">
-          <div class="agent-avatar av-a" id="agentAvatar">A</div>
-          <div>
-            <div class="editor-title" id="agentEditorTitle">—</div>
-            <div class="editor-path" id="agentPath"></div>
-          </div>
-        </div>
-        <div class="editor-actions">
-          <button class="btn-ghost" id="restoreAgent" type="button">Restaurar padrão</button>
-        </div>
-      </div>
-      <div class="editor-main">
-        <div id="agentSkills" class="agent-skills-stack"></div>
-        <div class="editor-footer">
-          <span id="agentCustomLabel"></span>
-          <span id="agentCharCount"></span>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- DRAWER: Configurações -->
-<div class="drawer-overlay hidden" id="settingsDrawer">
-  <div class="drawer">
-    <div class="drawer-header">
-      <span class="drawer-title">Configurações</span>
-      <button class="drawer-close" id="closeSettings" type="button">✕</button>
-    </div>
-    <div class="drawer-body">
-      <div class="drawer-section">
-        <div class="drawer-section-title">Pipeline</div>
-        <div class="drawer-row">
-          <div class="drawer-row-info">
-            <div class="drawer-row-name">Checkpoint de aprovação</div>
-            <div class="drawer-row-hint">Pausa para revisão entre agentes</div>
-          </div>
-          <div class="toggle on" id="toggleCheckpoint"></div>
-        </div>
-        <div class="drawer-row">
-          <div class="drawer-row-info">
-            <div class="drawer-row-name">Lint automático</div>
-            <div class="drawer-row-hint">Roda o linter após o Coder</div>
-          </div>
-          <div class="toggle on" id="toggleLint"></div>
-        </div>
-        <div class="drawer-row">
-          <div class="drawer-row-info">
-            <div class="drawer-row-name">Retry automático</div>
-            <div class="drawer-row-hint">Até 3 tentativas quando um agente falha</div>
-          </div>
-          <div class="toggle on" id="toggleRetry"></div>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- MODAL: Checkpoint — aprovação do plano -->
-<div class="modal-overlay hidden" id="checkpointModal">
-  <div class="modal-box">
-    <div class="modal-header">
-      <span class="modal-icon">🔎</span>
-      <div class="modal-head-text">
-        <div class="modal-title">Aprovação do plano</div>
-        <div class="modal-sub">Revise o plano do Planner antes de executar</div>
-      </div>
-    </div>
-    <div class="modal-body">
-      <div class="modal-branch" id="cpBranch"></div>
-      <div class="modal-plan" id="cpPlan"></div>
-      <div class="modal-adjust hidden" id="cpAdjustBox">
-        <label for="cpFeedback">O que o Planner deve ajustar?</label>
-        <textarea id="cpFeedback" placeholder="Descreva o que mudar no plano (o Planner refaz com esse feedback)..."></textarea>
-      </div>
-    </div>
-    <div class="modal-actions">
-      <button class="modal-btn approve" id="cpApprove" type="button">✓ Aprovar</button>
-      <button class="modal-btn adjust" id="cpAdjust" type="button">✎ Ajustar</button>
-      <button class="modal-btn send hidden" id="cpSendAdjust" type="button">Enviar ajuste →</button>
-      <button class="modal-btn cancel hidden" id="cpCancelAdjust" type="button">Voltar</button>
-    </div>
-  </div>
-</div>
-
-<script src="/app.js?v=10"></script>
+  <script type="module" src="js/app.js"></script>
 </body>
 </html>

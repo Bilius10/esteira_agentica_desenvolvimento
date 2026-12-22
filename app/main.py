@@ -15,7 +15,13 @@ from app.config import WEB_DIR, ensure_dirs, settings
 from app.models import TaskInput, TaskInputRequest
 from app.pipeline import steps  # noqa: F401
 from app.pipeline.agents.base import is_simulated
-from app.pipeline.engine import create_run, get_run, start_pipeline, resume_pipeline
+from app import database
+from app.events import global_bus
+from app.models import RunStatus
+from app.pipeline.engine import (
+    RUNS, create_run, get_run, init_semaphore, restore_runs,
+    start_pipeline, resume_pipeline,
+)
 
 app = FastAPI(title="Esteira Agêntica Local", version="0.2.0")
 
@@ -28,6 +34,17 @@ class CheckpointDecision(BaseModel):
 @app.on_event("startup")
 async def _startup() -> None:
     ensure_dirs()
+    database.init_db()
+    init_semaphore()
+    restore_runs()
+    if settings.run_retention_days > 0:
+        asyncio.create_task(_cleanup_loop())
+
+
+async def _cleanup_loop() -> None:
+    while True:
+        await asyncio.sleep(86400)
+        database.delete_old_runs(settings.run_retention_days)
 
 
 @app.get("/api/health")
@@ -37,6 +54,8 @@ async def health() -> dict:
         "simulated": is_simulated(),
         "default_model": settings.default_model,
         "default_effort": settings.default_effort,
+        "max_concurrent_runs": settings.max_concurrent_runs,
+        "active_runs": len([c for c in RUNS.values() if c.run.status == RunStatus.RUNNING]),
     }
 
 
@@ -62,11 +81,14 @@ async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
 @app.get("/api/runs/{task_id}")
 async def get_run_endpoint(task_id: str) -> JSONResponse:
     ctx = get_run(task_id)
-    if ctx is None:
+    if ctx:
+        data = json.loads(ctx.run.model_dump_json())
+        data["last_event_id"] = ctx.bus._seq
+        return JSONResponse(data)
+    row = database.get_run_full(task_id)
+    if row is None:
         raise HTTPException(status_code=404, detail="run não encontrado")
-    data = json.loads(ctx.run.model_dump_json())
-    data["last_event_id"] = ctx.bus._seq
-    return JSONResponse(data)
+    return JSONResponse(row)
 
 
 @app.post("/api/runs/{task_id}/stop")
@@ -139,6 +161,84 @@ async def events_endpoint(task_id: str, request: Request, last_id: int = 0) -> E
                     break
         finally:
             ctx.bus.unsubscribe(q)
+
+    return EventSourceResponse(gen())
+
+
+
+# ---- multi-run routes ----
+
+@app.get("/api/runs")
+async def list_runs_endpoint(
+    status: str | None = None,
+    phase: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> JSONResponse:
+    rows = database.list_runs(status=status, phase=phase, limit=limit, offset=offset)
+    for row in rows:
+        ctx = get_run(row["id"])
+        if ctx:
+            for s in ctx.run.steps:
+                if s.status.value == "running":
+                    row["current_step"] = {"step_id": s.id, "title": s.title, "status": s.status.value}
+                    break
+    total_rows = database._fetchall("SELECT COUNT(*) FROM runs")
+    total = total_rows[0][0] if total_rows else 0
+    return JSONResponse({"runs": rows, "total": total})
+
+
+@app.get("/api/runs/summary")
+async def runs_summary_endpoint() -> JSONResponse:
+    by_phase = database.count_by_phase()
+    awaiting = database.count_awaiting()
+    total = sum(by_phase.values())
+    done = by_phase.get("concluida", 0)
+    return JSONResponse({
+        "backlog": by_phase.get("backlog", 0),
+        "analise": by_phase.get("analise", 0),
+        "aprovacao": by_phase.get("aprovacao", 0),
+        "desenvolvimento": by_phase.get("desenvolvimento", 0),
+        "validacao": by_phase.get("validacao", 0),
+        "entrega": by_phase.get("entrega", 0),
+        "concluida": done,
+        "total": total,
+        "active": total - done,
+        "awaiting": awaiting,
+    })
+
+
+@app.get("/api/runs/awaiting")
+async def runs_awaiting_endpoint() -> JSONResponse:
+    rows = database.list_runs(status="waiting")
+    return JSONResponse({
+        "count": len(rows),
+        "runs": [{"task_id": r["id"], "title": r["title"], "waiting_since": r["started_at"]} for r in rows],
+    })
+
+
+@app.get("/api/board/events")
+async def board_events(request: Request, last_id: int = 0) -> EventSourceResponse:
+    lei = request.headers.get("last-event-id")
+    if lei:
+        try:
+            last_id = int(lei)
+        except ValueError:
+            pass
+
+    async def gen():
+        q = global_bus.subscribe(last_id)
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    eid, event = await asyncio.wait_for(q.get(), timeout=30)
+                    yield {"id": str(eid), "event": "message", "data": json.dumps(event, ensure_ascii=False)}
+                except asyncio.TimeoutError:
+                    yield {"event": "ping", "data": ""}
+        finally:
+            global_bus.unsubscribe(q)
 
     return EventSourceResponse(gen())
 

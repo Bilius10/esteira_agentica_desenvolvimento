@@ -227,6 +227,7 @@ class RunState(BaseModel):
     model: str = "default"
     repo_url: str = ""
     base_branch: str = "main"
+    phase: str = "backlog"
     outputs: dict[str, Any] = Field(default_factory=dict)  # artefatos JSON de handoff
 
     def step(self, step_id: str) -> Optional[StepState]:

@@ -1,0 +1,64 @@
+const BASE = '/api';
+
+async function _fetch(path, opts = {}) {
+  const res = await fetch(BASE + path, opts);
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`API ${res.status}: ${text}`);
+  }
+  return res.json();
+}
+
+export async function fetchRuns(filters = {}) {
+  const p = new URLSearchParams();
+  if (filters.status) p.set('status', filters.status);
+  if (filters.phase) p.set('phase', filters.phase);
+  if (filters.limit) p.set('limit', String(filters.limit));
+  if (filters.offset) p.set('offset', String(filters.offset));
+  const qs = p.toString();
+  return _fetch('/runs' + (qs ? '?' + qs : ''));
+}
+
+export async function fetchRunDetail(taskId) {
+  return _fetch(`/runs/${taskId}`);
+}
+
+export async function fetchSummary() {
+  return _fetch('/runs/summary');
+}
+
+export async function fetchAwaiting() {
+  return _fetch('/runs/awaiting');
+}
+
+export async function fetchContextFiles(taskId) {
+  return _fetch(`/runs/${taskId}/context`);
+}
+
+export async function fetchAgentSkills() {
+  return _fetch('/agents/skills');
+}
+
+export async function createRun(data) {
+  return _fetch('/runs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
+
+export async function stopRun(taskId) {
+  return _fetch(`/runs/${taskId}/stop`, { method: 'POST' });
+}
+
+export async function resolveCheckpoint(taskId, decision, feedback = '') {
+  return _fetch(`/runs/${taskId}/checkpoint`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ decision, feedback }),
+  });
+}
+
+export async function retryStep(taskId, stepId) {
+  return _fetch(`/runs/${taskId}/retry/${stepId}`, { method: 'POST' });
+}

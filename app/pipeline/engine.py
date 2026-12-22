@@ -20,8 +20,9 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from app.config import RUNS_DIR, ensure_dirs
-from app.events import EventBus, now_ts
+from app.config import RUNS_DIR, ensure_dirs, settings
+from app import database
+from app.events import EventBus, global_bus, now_ts
 from app.models import (
     LogLevel,
     LogLine,
@@ -58,6 +59,23 @@ STEP_DEFS: list[dict[str, str]] = [
     {"id": "s13", "phase": "concluida", "title": "Concluída", "desc": "PR aprovado e mesclado", "type": "process"},
 ]
 
+STEP_TO_KANBAN_PHASE = {
+    "s1": "backlog",
+    "s2": "analise",
+    "s3": "analise",
+    "s4": "analise",
+    "s5": "aprovacao",
+    "s6": "desenvolvimento",
+    "s6b": "desenvolvimento",
+    "s7": "desenvolvimento",
+    "s8": "validacao",
+    "s9": "validacao",
+    "s10": "validacao",
+    "s11": "entrega",
+    "s12": "entrega",
+    "s13": "concluida",
+}
+
 CONTINUE = "continue"
 STOP = "stop"
 GOTO_PREFIX = "goto:"
@@ -81,6 +99,15 @@ def register_post_hook(fn: StepHandler) -> StepHandler:
     """Registra um hook pós-pipeline (executado após a última etapa)."""
     POST_HOOKS.append(fn)
     return fn
+
+
+_run_semaphore: asyncio.Semaphore | None = None
+
+
+def init_semaphore() -> None:
+    global _run_semaphore
+    limit = settings.max_concurrent_runs
+    _run_semaphore = asyncio.Semaphore(limit if limit > 0 else 999)
 
 
 class RunContext:
@@ -154,6 +181,7 @@ class RunContext:
     # ---- emissão de eventos ----
     def emit_run(self) -> None:
         self.bus.publish({"type": "run", "run": self._run_summary()})
+        database.update_run_status(self.run.task_id, self.run.status.value, self.run.phase)
 
     def emit_step(self, step: StepState) -> None:
         self.bus.publish({"type": "step", "step": json.loads(step.model_dump_json())})
@@ -164,6 +192,7 @@ class RunContext:
             "task_id": r.task_id, "title": r.title, "status": r.status.value,
             "tokens": r.tokens, "started_at": r.started_at, "ended_at": r.ended_at,
             "model": r.model, "repo_url": r.repo_url, "base_branch": r.base_branch,
+            "phase": r.phase,
         }
 
     def log(self, step_id: str, level: LogLevel | str, msg: str) -> None:
@@ -176,6 +205,7 @@ class RunContext:
             "type": "log", "step_id": step_id,
             "line": json.loads(line.model_dump_json()),
         })
+        database.save_log(self.run.task_id, step_id, line)
 
     def set_status(self, step_id: str, status: StepStatus) -> None:
         step = self.run.step(step_id)
@@ -187,6 +217,18 @@ class RunContext:
         if status in (StepStatus.DONE, StepStatus.ERROR, StepStatus.SKIPPED):
             step.ended_at = time.time()
         self.emit_step(step)
+        database.save_step(self.run.task_id, step)
+        new_phase = STEP_TO_KANBAN_PHASE.get(step_id, self.run.phase)
+        if status == StepStatus.RUNNING and new_phase != self.run.phase:
+            old_phase = self.run.phase
+            self.run.phase = new_phase
+            database.update_run_status(self.run.task_id, self.run.status.value, new_phase)
+            global_bus.publish({
+                "type": "run_phase_changed",
+                "task_id": self.run.task_id,
+                "phase": new_phase,
+                "prev_phase": old_phase,
+            })
 
     def set_extra(self, step_id: str, extra: dict[str, Any]) -> None:
         step = self.run.step(step_id)
@@ -218,6 +260,7 @@ class RunContext:
     def add_tokens(self, n: int) -> None:
         self.run.tokens += max(0, int(n))
         self.emit_run()
+        database.update_run_tokens(self.run.task_id, self.run.tokens)
 
     def emit_diff(self, diff_text: str) -> None:
         self.run.outputs["_diff"] = diff_text
@@ -329,6 +372,11 @@ class PipelineEngine:
                 ctx.log(order[min(i, len(order) - 1)], LogLevel.ERR, f"Erro inesperado: {exc}")
             ctx.emit_run()
         finally:
+            global_bus.publish({
+                "type": "run_completed",
+                "task_id": ctx.run.task_id,
+                "status": ctx.run.status.value,
+            })
             if ctx.run.status == RunStatus.DONE:
                 ctx.cleanup()
             ctx.bus.close()
@@ -341,6 +389,8 @@ def create_run(task_input: TaskInput) -> RunContext:
     ctx = RunContext(task_input)
     RUNS[task_input.task_id] = ctx
     ctx.save_output("task_input.json", json.loads(task_input.model_dump_json()))
+    database.save_run(ctx.run, task_input)
+    global_bus.publish({"type": "run_created", "run": ctx._run_summary()})
     return ctx
 
 
@@ -349,8 +399,14 @@ def get_run(task_id: str) -> Optional[RunContext]:
 
 
 async def start_pipeline(ctx: RunContext) -> None:
-    engine = PipelineEngine()
-    await engine.run(ctx)
+    if _run_semaphore is not None:
+        await _run_semaphore.acquire()
+    try:
+        engine = PipelineEngine()
+        await engine.run(ctx)
+    finally:
+        if _run_semaphore is not None:
+            _run_semaphore.release()
 
 
 async def resume_pipeline(ctx: RunContext, step_id: str) -> None:
@@ -372,3 +428,10 @@ async def resume_pipeline(ctx: RunContext, step_id: str) -> None:
     ctx.emit_run()
     engine = PipelineEngine()
     await engine.run(ctx)
+
+
+def restore_runs() -> None:
+    """Restaura runs do SQLite no startup. Runs 'running' vao para 'error' (crash recovery)."""
+    for row in database.list_runs(limit=500):
+        if row["status"] in ("running",):
+            database.update_run_status(row["id"], "error", row.get("phase"))

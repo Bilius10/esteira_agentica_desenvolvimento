@@ -1,0 +1,37 @@
+export function formatElapsed(startedAt) {
+  if (!startedAt) return '--';
+  const secs = Math.floor(Date.now() / 1000 - startedAt);
+  if (secs < 0) return '--';
+  if (secs < 3600) {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}m ${s}s`;
+  }
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  return `${h}h ${m}m`;
+}
+
+export function formatTime(ts) {
+  if (!ts) return '--';
+  const d = new Date(ts * 1000);
+  return d.toTimeString().slice(0, 8);
+}
+
+export function truncate(text, maxLen) {
+  if (!text) return '';
+  return text.length > maxLen ? text.slice(0, maxLen) + '...' : text;
+}
+
+export function repoShortName(url) {
+  if (!url) return '';
+  const m = url.match(/github\.com\/(.+?)(?:\.git)?$/);
+  return m ? m[1] : url;
+}
+
+export function escapeHtml(str) {
+  if (!str) return '';
+  const el = document.createElement('span');
+  el.textContent = str;
+  return el.innerHTML;
+}

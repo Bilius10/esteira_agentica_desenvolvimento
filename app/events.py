@@ -65,3 +65,6 @@ class EventBus:
     @property
     def closed(self) -> bool:
         return self._closed
+
+
+global_bus = EventBus()
