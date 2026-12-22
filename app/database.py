@@ -33,48 +33,52 @@ _SECONDS_PER_DAY = 86400
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id              TEXT PRIMARY KEY,
-    title           TEXT,
-    status          TEXT,
+    title           TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'idle',
     phase           TEXT NOT NULL DEFAULT 'backlog',
     model           TEXT,
     repo_url        TEXT,
-    base_branch     TEXT,
+    base_branch     TEXT DEFAULT 'main',
     tokens          INTEGER DEFAULT 0,
-    task_input_json TEXT,
-    outputs_json    TEXT,
+    created_at      REAL NOT NULL,
     started_at      REAL,
     ended_at        REAL,
-    created_at      REAL NOT NULL
+    task_input_json TEXT,
+    outputs_json    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS steps (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id     TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     step_id    TEXT NOT NULL,
     phase      TEXT,
     title      TEXT,
     "desc"     TEXT,
     "type"     TEXT,
-    status     TEXT,
-    attempt    INTEGER,
+    status     TEXT DEFAULT 'pending',
+    attempt    INTEGER DEFAULT 1,
     started_at REAL,
     ended_at   REAL,
     extra_json TEXT,
-    PRIMARY KEY (run_id, step_id)
+    UNIQUE (run_id, step_id)
 );
 
 CREATE TABLE IF NOT EXISTS logs (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id  TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    step_id TEXT,
-    ts      TEXT,
-    level   TEXT,
-    msg     TEXT
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id     TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    step_id    TEXT NOT NULL,
+    ts         TEXT,
+    level      TEXT,
+    msg        TEXT,
+    created_at REAL DEFAULT (strftime('%s', 'now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
 CREATE INDEX IF NOT EXISTS idx_runs_phase ON runs(phase);
+CREATE INDEX IF NOT EXISTS idx_steps_run ON steps(run_id);
+CREATE INDEX IF NOT EXISTS idx_logs_run_step ON logs(run_id, step_id);
+-- Índice extra: list_runs ordena por created_at DESC.
 CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);
-CREATE INDEX IF NOT EXISTS idx_logs_run ON logs(run_id, id);
 """
 
 
@@ -248,8 +252,12 @@ def save_step(run_id: str, step: StepState) -> None:
         )
 
 
-def save_log(run_id: str, step_id: str | None, line: LogLine) -> None:
-    """Acrescenta uma linha de log (append-only, ordenada por ``id``)."""
+def save_log(run_id: str, step_id: str, line: LogLine) -> None:
+    """Acrescenta uma linha de log (append-only, ordenada por ``id``).
+
+    ``step_id`` é obrigatório (coluna ``NOT NULL``); ``created_at`` é preenchido
+    pelo próprio banco.
+    """
     conn = _get_conn()
     with _lock, conn:
         conn.execute(
@@ -281,16 +289,18 @@ def get_run(run_id: str) -> dict | None:
 
 
 def get_run_full(run_id: str) -> dict | None:
-    """Retorna a run com ``steps`` (ordem de inserção) e ``logs`` (ordem de id).
+    """Retorna a run com ``steps`` e ``logs``, ambos na ordem de inserção (``id``).
 
-    Devolve ``None`` se o id não existir.
+    Cada log traz também ``created_at`` (gravado pelo banco). Devolve ``None``
+    se o id não existir.
     """
     run = get_run(run_id)
     if run is None:
         return None
-    step_rows = _fetchall("SELECT * FROM steps WHERE run_id = ? ORDER BY rowid", (run_id,))
+    step_rows = _fetchall("SELECT * FROM steps WHERE run_id = ? ORDER BY id", (run_id,))
     log_rows = _fetchall(
-        "SELECT id, run_id, step_id, ts, level, msg FROM logs WHERE run_id = ? ORDER BY id",
+        "SELECT id, run_id, step_id, ts, level, msg, created_at FROM logs "
+        "WHERE run_id = ? ORDER BY id",
         (run_id,),
     )
     run["steps"] = [_step_row_to_dict(r) for r in step_rows]
@@ -299,7 +309,7 @@ def get_run_full(run_id: str) -> dict | None:
 
 
 def list_runs(
-    status: Any = None, phase: str | None = None, limit: int = 100, offset: int = 0
+    status: Any = None, phase: str | None = None, limit: int = 50, offset: int = 0
 ) -> list[dict]:
     """Lista runs (mais recentes primeiro), com filtros opcionais por status e phase."""
     clauses: list[str] = []

@@ -1,5 +1,6 @@
 """Testes da persistência SQLite das runs (app/database.py) e dos novos settings."""
 import importlib.util
+import inspect
 import os
 import sqlite3
 import time
@@ -9,7 +10,7 @@ import pytest
 
 import app.config
 from app import database
-from app.config import DATA_DIR, settings
+from app.config import DATA_DIR, ROOT_DIR, settings
 from app.models import (
     LogLevel,
     LogLine,
@@ -21,6 +22,12 @@ from app.models import (
 )
 
 DAY = 86400
+
+MULTI_RUN_VARS = (
+    "ESTEIRA_MAX_CONCURRENT_RUNS",
+    "ESTEIRA_RUN_RETENTION_DAYS",
+    "ESTEIRA_DB_PATH",
+)
 
 
 # ──────────────────────────────── fixtures ────────────────────────────────
@@ -95,8 +102,40 @@ def test_init_db_creates_tables_indexes_and_enables_foreign_keys(db):
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert {"runs", "steps", "logs"} <= tables
     indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-    assert {"idx_runs_status", "idx_runs_phase", "idx_runs_created_at", "idx_logs_run"} <= indexes
+    assert {"idx_runs_status", "idx_runs_phase", "idx_steps_run", "idx_logs_run_step"} <= indexes
     assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+
+def test_indexes_cover_the_expected_columns(db):
+    def cols(index):
+        return [r["name"] for r in db.execute(f"PRAGMA index_info({index})")]
+
+    assert cols("idx_runs_status") == ["status"]
+    assert cols("idx_runs_phase") == ["phase"]
+    assert cols("idx_steps_run") == ["run_id"]
+    assert cols("idx_logs_run_step") == ["run_id", "step_id"]
+
+
+def test_schema_defaults_and_constraints(db):
+    with db:
+        db.execute("INSERT INTO runs (id, title, created_at) VALUES ('r', 'T', 1.0)")
+        db.execute("INSERT INTO steps (run_id, step_id) VALUES ('r', 's1')")
+
+    run = db.execute("SELECT status, phase, base_branch, tokens FROM runs WHERE id = 'r'").fetchone()
+    assert tuple(run) == ("idle", "backlog", "main", 0)
+    step = db.execute("SELECT id, status, attempt FROM steps WHERE run_id = 'r'").fetchone()
+    assert isinstance(step["id"], int)
+    assert step["status"] == "pending"
+    assert step["attempt"] == 1
+
+    with pytest.raises(sqlite3.IntegrityError):  # title NOT NULL
+        db.execute("INSERT INTO runs (id, title, created_at) VALUES ('r2', NULL, 1.0)")
+    with pytest.raises(sqlite3.IntegrityError):  # status NOT NULL
+        db.execute("INSERT INTO runs (id, title, status, created_at) VALUES ('r3', 'T', NULL, 1.0)")
+    with pytest.raises(sqlite3.IntegrityError):  # UNIQUE(run_id, step_id)
+        db.execute("INSERT INTO steps (run_id, step_id) VALUES ('r', 's1')")
+    with pytest.raises(sqlite3.IntegrityError):  # logs.step_id NOT NULL
+        db.execute("INSERT INTO logs (run_id, step_id, msg) VALUES ('r', NULL, 'x')")
 
 
 def test_init_db_reinitializes_closing_previous_connection(db):
@@ -245,6 +284,7 @@ def test_save_step_upserts_and_get_run_full_deserializes(db):
 
     steps = database.get_run_full("run-1")["steps"]
     assert [s["step_id"] for s in steps] == ["s1", "s2"]
+    assert steps[0]["id"] < steps[1]["id"]  # upsert mantém o id original
     s1 = steps[0]
     assert s1["status"] == "done"
     assert s1["attempt"] == 2
@@ -261,9 +301,10 @@ def test_save_step_upserts_and_get_run_full_deserializes(db):
 
 def test_save_log_is_append_only_and_ordered(db):
     database.save_run(_make_run())
+    before = time.time()
     database.save_log("run-1", "s1", _make_log("m0", LogLevel.INFO))
     database.save_log("run-1", "s1", _make_log("m1", LogLevel.WARN))
-    database.save_log("run-1", None, _make_log("m2", LogLevel.ERR))
+    database.save_log("run-1", "s2", _make_log("m2", LogLevel.ERR))
     database.save_log("run-1", "s1", _make_log("m0", LogLevel.INFO))
 
     logs = database.get_run_full("run-1")["logs"]
@@ -271,10 +312,22 @@ def test_save_log_is_append_only_and_ordered(db):
     assert [entry["msg"] for entry in logs] == ["m0", "m1", "m2", "m0"]
     assert [entry["level"] for entry in logs] == ["INFO", "WARN", "ERR", "INFO"]
     assert all(type(entry["level"]) is str for entry in logs)
-    assert logs[2]["step_id"] is None
+    assert [entry["step_id"] for entry in logs] == ["s1", "s1", "s2", "s1"]
     assert logs[0]["ts"] == "12:00:00"
     ids = [entry["id"] for entry in logs]
     assert ids == sorted(ids)
+    # created_at é preenchido pelo DEFAULT do banco (segundos, sem fração).
+    assert all(entry["created_at"] is not None for entry in logs)
+    assert abs(float(logs[0]["created_at"]) - before) < 60
+
+
+def test_save_log_requires_step_id(db):
+    database.save_run(_make_run())
+
+    with pytest.raises(sqlite3.IntegrityError):
+        database.save_log("run-1", None, _make_log())
+
+    assert database.get_run_full("run-1")["logs"] == []
 
 
 # ──────────────────────── filtros e contagens ────────────────────────
@@ -300,6 +353,18 @@ def test_list_runs_filters_and_is_parametrized(db):
     assert database.list_runs(status="x' OR '1'='1") == []
     assert database.list_runs(phase="x' OR '1'='1") == []
     assert len(database.list_runs()) == 3
+
+
+def test_list_runs_default_limit_is_50(db):
+    assert inspect.signature(database.list_runs).parameters["limit"].default == 50
+    for i in range(55):
+        database.save_run(_make_run(f"r{i:02d}", started_at=float(i + 1)))
+
+    rows = database.list_runs()
+
+    assert len(rows) == 50
+    assert rows[0]["id"] == "r54"
+    assert rows[-1]["id"] == "r05"
 
 
 def test_count_by_phase_and_count_awaiting(db):
@@ -389,3 +454,28 @@ def test_new_settings_fallback_when_env_is_empty(monkeypatch):
     assert mod.settings.max_concurrent_runs == 3
     assert mod.settings.run_retention_days == 30
     assert Path(mod.settings.db_path) == mod.DATA_DIR / "esteira.db"
+
+
+def test_env_example_multi_run_lines_parse_when_uncommented(monkeypatch, tmp_path):
+    """Descomentar as linhas do .env.example deve gerar valores válidos (sem comentário inline)."""
+    text = (ROOT_DIR / ".env.example").read_text(encoding="utf-8")
+    assert "# ── Multi-run" in text
+    lines = [
+        line[2:]
+        for line in text.splitlines()
+        if any(line.startswith(f"# {var}=") for var in MULTI_RUN_VARS)
+    ]
+    assert len(lines) == len(MULTI_RUN_VARS)
+    env_file = tmp_path / ".env"
+    env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for var in MULTI_RUN_VARS:
+        # setenv + delenv: o monkeypatch registra o valor original e o restaura
+        # no teardown, inclusive as chaves que _load_dotenv vier a criar.
+        monkeypatch.setenv(var, "placeholder")
+        monkeypatch.delenv(var)
+
+    app.config._load_dotenv(env_file)
+
+    assert int(os.environ["ESTEIRA_MAX_CONCURRENT_RUNS"]) == 3
+    assert int(os.environ["ESTEIRA_RUN_RETENTION_DAYS"]) == 30
+    assert os.environ["ESTEIRA_DB_PATH"] == "data/esteira.db"
