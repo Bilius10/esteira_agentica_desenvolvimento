@@ -73,6 +73,15 @@ class Settings:
     # Concluída: mesclar o PR automaticamente após aprovação (ação externa — opt-in).
     auto_merge: bool = os.environ.get("ESTEIRA_AUTO_MERGE", "0").strip() in ("1", "true", "yes")
 
+    # Multi-run: nº máximo de runs executando simultaneamente (usado em fase futura).
+    max_concurrent_runs: int = int(os.environ.get("ESTEIRA_MAX_CONCURRENT_RUNS", "3") or "3")
+
+    # Multi-run: dias de retenção de runs finalizadas no banco. 0 = manter para sempre.
+    run_retention_days: int = int(os.environ.get("ESTEIRA_RUN_RETENTION_DAYS", "30") or "30")
+
+    # Multi-run: caminho do banco SQLite das runs (':memory:' é aceito em testes).
+    db_path: str = os.environ.get("ESTEIRA_DB_PATH", "").strip() or str(DATA_DIR / "esteira.db")
+
 
 settings = Settings()
 

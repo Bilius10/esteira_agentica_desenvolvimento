@@ -1,0 +1,346 @@
+"""Persistência SQLite das runs da esteira.
+
+Camada de dados do multi-run (fase 1): guarda runs, steps e logs em um banco
+SQLite usando apenas ``sqlite3`` da stdlib, sem ORM. Há uma única conexão
+compartilhada (``check_same_thread=False``), protegida por um ``Lock`` para uso
+seguro pelas threads do engine. As escritas usam ``with conn:`` (commit/rollback).
+
+Enums são gravados como string (``.value``) e campos JSON são desserializados
+na leitura. Os upserts usam ``INSERT ... ON CONFLICT DO UPDATE`` — nunca
+``INSERT OR REPLACE``, que apagaria steps e logs em cascata.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from enum import Enum
+from pathlib import Path
+from typing import Any, Optional
+
+from app.config import settings
+from app.models import LogLine, RunState, RunStatus, StepState, TaskInput
+
+_conn: Optional[sqlite3.Connection] = None
+_lock = threading.Lock()
+
+# Status de run considerados finais (gravam ended_at).
+_FINAL_STATUSES = (RunStatus.DONE.value, RunStatus.ERROR.value)
+
+_SECONDS_PER_DAY = 86400
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    id              TEXT PRIMARY KEY,
+    title           TEXT,
+    status          TEXT,
+    phase           TEXT NOT NULL DEFAULT 'backlog',
+    model           TEXT,
+    repo_url        TEXT,
+    base_branch     TEXT,
+    tokens          INTEGER DEFAULT 0,
+    task_input_json TEXT,
+    outputs_json    TEXT,
+    started_at      REAL,
+    ended_at        REAL,
+    created_at      REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS steps (
+    run_id     TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    step_id    TEXT NOT NULL,
+    phase      TEXT,
+    title      TEXT,
+    "desc"     TEXT,
+    "type"     TEXT,
+    status     TEXT,
+    attempt    INTEGER,
+    started_at REAL,
+    ended_at   REAL,
+    extra_json TEXT,
+    PRIMARY KEY (run_id, step_id)
+);
+
+CREATE TABLE IF NOT EXISTS logs (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id  TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    step_id TEXT,
+    ts      TEXT,
+    level   TEXT,
+    msg     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
+CREATE INDEX IF NOT EXISTS idx_runs_phase ON runs(phase);
+CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);
+CREATE INDEX IF NOT EXISTS idx_logs_run ON logs(run_id, id);
+"""
+
+
+# ──────────────────────────── infraestrutura ────────────────────────────
+def init_db(db_path: str | None = None) -> sqlite3.Connection:
+    """Abre (ou reabre) a conexão única e garante o schema.
+
+    ``db_path`` tem precedência sobre ``settings.db_path``; ``':memory:'`` é
+    aceito (útil em testes). O diretório pai é criado quando necessário e uma
+    conexão já aberta é fechada antes, permitindo reinicializar o banco.
+    """
+    global _conn
+    path = db_path or settings.db_path
+    if path != ":memory:":
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with _lock:
+        if _conn is not None:
+            _conn.close()
+            _conn = None
+        conn = sqlite3.connect(path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.executescript(_SCHEMA)
+        _conn = conn
+    return conn
+
+
+def _get_conn() -> sqlite3.Connection:
+    """Devolve a conexão única, inicializando-a sob demanda (lazy)."""
+    if _conn is None:
+        return init_db()
+    return _conn
+
+
+def _val(x: Any) -> Any:
+    """Converte um Enum no seu ``.value``; outros valores passam intactos."""
+    return x.value if isinstance(x, Enum) else x
+
+
+def _dumps(obj: Any) -> str:
+    """Serializa para JSON preservando acentos e tolerando tipos não nativos."""
+    return json.dumps(obj, ensure_ascii=False, default=str)
+
+
+def _loads(raw: Optional[str]) -> Any:
+    """Desserializa JSON; ``None`` continua ``None``."""
+    return json.loads(raw) if raw is not None else None
+
+
+def _fetchall(sql: str, params: Any = ()) -> list[sqlite3.Row]:
+    """Executa uma consulta de leitura sob o lock e devolve todas as linhas."""
+    conn = _get_conn()
+    with _lock:
+        return conn.execute(sql, params).fetchall()
+
+
+# ──────────────────────────── escritas: runs ────────────────────────────
+def save_run(
+    run: RunState, task_input: TaskInput | None = None, phase: str | None = None
+) -> None:
+    """Insere ou atualiza uma run (upsert).
+
+    Preserva ``created_at``, a ``phase`` (quando ``phase`` não é informada), o
+    ``task_input_json`` (quando ``task_input`` não é informado) e as linhas
+    filhas em ``steps`` e ``logs``. Na inserção, a phase padrão é ``'backlog'``.
+    """
+    task_input_json = task_input.model_dump_json() if task_input is not None else None
+    params = (
+        run.task_id,
+        run.title,
+        _val(run.status),
+        phase or "backlog",
+        run.model,
+        run.repo_url,
+        run.base_branch,
+        run.tokens,
+        task_input_json,
+        _dumps(run.outputs),
+        run.started_at,
+        run.ended_at,
+        run.started_at or time.time(),
+        phase,
+    )
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute(
+            """
+            INSERT INTO runs (id, title, status, phase, model, repo_url, base_branch,
+                              tokens, task_input_json, outputs_json, started_at,
+                              ended_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                status = excluded.status,
+                phase = COALESCE(?, runs.phase),
+                model = excluded.model,
+                repo_url = excluded.repo_url,
+                base_branch = excluded.base_branch,
+                tokens = excluded.tokens,
+                task_input_json = COALESCE(excluded.task_input_json, runs.task_input_json),
+                outputs_json = excluded.outputs_json,
+                started_at = excluded.started_at,
+                ended_at = excluded.ended_at
+            """,
+            params,
+        )
+
+
+def update_run_status(run_id: str, status: Any, phase: str | None = None) -> None:
+    """Atualiza o status da run (e a phase, se informada).
+
+    Status finais (``done``/``error``) também gravam ``ended_at`` com o horário atual.
+    """
+    status_value = _val(status)
+    sets = ["status = ?"]
+    params: list[Any] = [status_value]
+    if status_value in _FINAL_STATUSES:
+        sets.append("ended_at = ?")
+        params.append(time.time())
+    if phase is not None:
+        sets.append("phase = ?")
+        params.append(_val(phase))
+    params.append(run_id)
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE id = ?", params)
+
+
+def update_run_tokens(run_id: str, tokens: int) -> None:
+    """Atualiza o total de tokens consumidos pela run."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute("UPDATE runs SET tokens = ? WHERE id = ?", (tokens, run_id))
+
+
+# ──────────────────────── escritas: steps e logs ────────────────────────
+def save_step(run_id: str, step: StepState) -> None:
+    """Insere ou atualiza o estado de um step (upsert). ``step.logs`` não é gravado."""
+    params = (
+        run_id,
+        step.id,
+        step.phase,
+        step.title,
+        step.desc,
+        step.type,
+        _val(step.status),
+        step.attempt,
+        step.started_at,
+        step.ended_at,
+        _dumps(step.extra),
+    )
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute(
+            """
+            INSERT INTO steps (run_id, step_id, phase, title, "desc", "type", status,
+                               attempt, started_at, ended_at, extra_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, step_id) DO UPDATE SET
+                phase = excluded.phase,
+                title = excluded.title,
+                "desc" = excluded."desc",
+                "type" = excluded."type",
+                status = excluded.status,
+                attempt = excluded.attempt,
+                started_at = excluded.started_at,
+                ended_at = excluded.ended_at,
+                extra_json = excluded.extra_json
+            """,
+            params,
+        )
+
+
+def save_log(run_id: str, step_id: str | None, line: LogLine) -> None:
+    """Acrescenta uma linha de log (append-only, ordenada por ``id``)."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute(
+            "INSERT INTO logs (run_id, step_id, ts, level, msg) VALUES (?, ?, ?, ?, ?)",
+            (run_id, step_id, line.ts, _val(line.level), line.msg),
+        )
+
+
+# ──────────────────────────────── leituras ────────────────────────────────
+def _run_row_to_dict(row: sqlite3.Row) -> dict:
+    """Converte uma linha de ``runs`` em dict, desserializando os campos JSON."""
+    data = dict(row)
+    data["task_input"] = _loads(data.pop("task_input_json"))
+    data["outputs"] = _loads(data.pop("outputs_json"))
+    return data
+
+
+def _step_row_to_dict(row: sqlite3.Row) -> dict:
+    """Converte uma linha de ``steps`` em dict, desserializando ``extra``."""
+    data = dict(row)
+    data["extra"] = _loads(data.pop("extra_json")) or {}
+    return data
+
+
+def get_run(run_id: str) -> dict | None:
+    """Retorna a run como dict, ou ``None`` se o id não existir."""
+    rows = _fetchall("SELECT * FROM runs WHERE id = ?", (run_id,))
+    return _run_row_to_dict(rows[0]) if rows else None
+
+
+def get_run_full(run_id: str) -> dict | None:
+    """Retorna a run com ``steps`` (ordem de inserção) e ``logs`` (ordem de id).
+
+    Devolve ``None`` se o id não existir.
+    """
+    run = get_run(run_id)
+    if run is None:
+        return None
+    step_rows = _fetchall("SELECT * FROM steps WHERE run_id = ? ORDER BY rowid", (run_id,))
+    log_rows = _fetchall(
+        "SELECT id, run_id, step_id, ts, level, msg FROM logs WHERE run_id = ? ORDER BY id",
+        (run_id,),
+    )
+    run["steps"] = [_step_row_to_dict(r) for r in step_rows]
+    run["logs"] = [dict(r) for r in log_rows]
+    return run
+
+
+def list_runs(
+    status: Any = None, phase: str | None = None, limit: int = 100, offset: int = 0
+) -> list[dict]:
+    """Lista runs (mais recentes primeiro), com filtros opcionais por status e phase."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(_val(status))
+    if phase is not None:
+        clauses.append("phase = ?")
+        params.append(_val(phase))
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"SELECT * FROM runs{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
+    rows = _fetchall(sql, [*params, limit, offset])
+    return [_run_row_to_dict(r) for r in rows]
+
+
+def count_by_phase() -> dict[str, int]:
+    """Conta as runs agrupadas por phase."""
+    rows = _fetchall("SELECT phase, COUNT(*) FROM runs GROUP BY phase")
+    return {row[0]: row[1] for row in rows}
+
+
+def count_awaiting() -> int:
+    """Conta as runs pausadas aguardando decisão do usuário (status ``waiting``)."""
+    rows = _fetchall("SELECT COUNT(*) FROM runs WHERE status = ?", (RunStatus.WAITING.value,))
+    return rows[0][0]
+
+
+# ──────────────────────────────── retenção ────────────────────────────────
+def delete_old_runs(days: int) -> int:
+    """Apaga runs finalizadas há mais de ``days`` dias e retorna quantas foram removidas.
+
+    Runs em andamento (``ended_at`` nulo) nunca são apagadas. ``days <= 0``
+    significa manter para sempre (nada é apagado). Steps e logs saem em cascata.
+    """
+    if days <= 0:
+        return 0
+    cutoff = time.time() - days * _SECONDS_PER_DAY
+    conn = _get_conn()
+    with _lock, conn:
+        cursor = conn.execute(
+            "DELETE FROM runs WHERE ended_at IS NOT NULL AND ended_at < ?", (cutoff,)
+        )
+    return cursor.rowcount
