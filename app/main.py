@@ -78,6 +78,35 @@ async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
     })
 
 
+@app.get("/api/runs/summary")
+async def runs_summary_endpoint() -> JSONResponse:
+    by_phase = database.count_by_phase()
+    awaiting = database.count_awaiting()
+    total = sum(by_phase.values())
+    done = by_phase.get("concluida", 0)
+    return JSONResponse({
+        "backlog": by_phase.get("backlog", 0),
+        "analise": by_phase.get("analise", 0),
+        "aprovacao": by_phase.get("aprovacao", 0),
+        "desenvolvimento": by_phase.get("desenvolvimento", 0),
+        "validacao": by_phase.get("validacao", 0),
+        "entrega": by_phase.get("entrega", 0),
+        "concluida": done,
+        "total": total,
+        "active": total - done,
+        "awaiting": awaiting,
+    })
+
+
+@app.get("/api/runs/awaiting")
+async def runs_awaiting_endpoint() -> JSONResponse:
+    rows = database.list_runs(status="waiting")
+    return JSONResponse({
+        "count": len(rows),
+        "runs": [{"task_id": r["id"], "title": r["title"], "waiting_since": r["started_at"]} for r in rows],
+    })
+
+
 @app.get("/api/runs/{task_id}")
 async def get_run_endpoint(task_id: str) -> JSONResponse:
     ctx = get_run(task_id)
@@ -188,33 +217,6 @@ async def list_runs_endpoint(
     return JSONResponse({"runs": rows, "total": total})
 
 
-@app.get("/api/runs/summary")
-async def runs_summary_endpoint() -> JSONResponse:
-    by_phase = database.count_by_phase()
-    awaiting = database.count_awaiting()
-    total = sum(by_phase.values())
-    done = by_phase.get("concluida", 0)
-    return JSONResponse({
-        "backlog": by_phase.get("backlog", 0),
-        "analise": by_phase.get("analise", 0),
-        "aprovacao": by_phase.get("aprovacao", 0),
-        "desenvolvimento": by_phase.get("desenvolvimento", 0),
-        "validacao": by_phase.get("validacao", 0),
-        "entrega": by_phase.get("entrega", 0),
-        "concluida": done,
-        "total": total,
-        "active": total - done,
-        "awaiting": awaiting,
-    })
-
-
-@app.get("/api/runs/awaiting")
-async def runs_awaiting_endpoint() -> JSONResponse:
-    rows = database.list_runs(status="waiting")
-    return JSONResponse({
-        "count": len(rows),
-        "runs": [{"task_id": r["id"], "title": r["title"], "waiting_since": r["started_at"]} for r in rows],
-    })
 
 
 @app.get("/api/board/events")
