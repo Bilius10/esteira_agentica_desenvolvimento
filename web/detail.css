@@ -353,3 +353,15 @@
   .drawer.expanded { width: 100vw; }
   .drawer-stats { grid-template-columns: repeat(2, 1fr); }
 }
+
+.log-file { color: var(--accent); font-family: var(--font-mono); }
+.log-hi { color: var(--purple); font-weight: 500; }
+.log-ok { color: var(--accent2); }
+.log-err { color: var(--warn); }
+
+.drawer-artifacts { padding: 0 16px 12px; }
+.artifacts-header { font-size: 12px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); margin-bottom: 8px; }
+.artifact-item { margin-bottom: 4px; }
+.artifact-name { font-size: 13px; font-family: var(--font-mono); color: var(--accent); cursor: pointer; padding: 6px 8px; border-radius: 6px; }
+.artifact-name:hover { background: var(--surface-hover); }
+.artifact-content { font-size: 12px; font-family: var(--font-mono); background: var(--bg-code); border-radius: 6px; padding: 12px; margin: 4px 0 8px; max-height: 400px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; color: var(--text); border: 1px solid var(--border); }

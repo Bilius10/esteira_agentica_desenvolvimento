@@ -2,7 +2,7 @@ import { initBoard, renderBoard, moveCard, updateCard, updateNotifBadge, highlig
 import { initDrawer, openDrawer, closeDrawer } from './drawer.js';
 import { initForm, openForm, closeForm } from './form.js';
 import { connectBoardSSE } from './sse.js';
-import { fetchRuns, fetchSummary, startRun, stopRun, resolveCheckpoint, retryStep } from './api.js';
+import { fetchRuns, fetchRunDetail, fetchSummary, startRun, stopRun, resolveCheckpoint, retryStep } from './api.js';
 import { formatElapsed } from './utils.js';
 
 function init() {
@@ -24,7 +24,10 @@ function init() {
       await stopRun(taskId);
     },
     onRetry: async (taskId) => {
-      await retryStep(taskId, '');
+      const run = await fetchRunDetail(taskId);
+      const failedStep = (run.steps || []).find(s => s.status === 'error');
+      const stepId = failedStep ? (failedStep.id || failedStep.step_id) : '';
+      await retryStep(taskId, stepId);
     },
     onCheckpoint: async (taskId, decision, feedback) => {
       await resolveCheckpoint(taskId, decision, feedback);

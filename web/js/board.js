@@ -4,7 +4,7 @@ import { startRun } from './api.js';
 const COLUMNS = [
   { id: 'col-backlog', title: 'Backlog', phase: 'backlog', color: 'var(--dim)' },
   { id: 'col-ambiente', title: 'Ambiente', phase: 'ambiente', color: 'var(--accent)' },
-  { id: 'col-analise', title: 'Análise', phase: 'analise', color: 'var(--purple)' },
+  { id: 'col-analise', title: 'Análise & Planej.', phase: 'analise', color: 'var(--purple)' },
   { id: 'col-aprovacao', title: 'Aprovação', phase: 'aprovacao', color: 'var(--yellow)' },
   { id: 'col-desenvolvimento', title: 'Desenvolvimento', phase: 'desenvolvimento', color: 'var(--accent)' },
   { id: 'col-validacao', title: 'Validação', phase: 'validacao', color: 'var(--yellow)' },

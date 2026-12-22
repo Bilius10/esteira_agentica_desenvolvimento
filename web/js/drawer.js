@@ -9,6 +9,17 @@ let _expanded = false;
 let _openSteps = new Set();
 let _runData = null;
 
+
+function _sanitizeLogHtml(html) {
+  if (!html) return '';
+  const tmp = document.createElement('div');
+  tmp.textContent = html;
+  let safe = tmp.innerHTML;
+  safe = safe.replace(/&lt;span class=&quot;(file|hi|ok|err)&quot;&gt;/g, '<span class="log-$1">');
+  safe = safe.replace(/&lt;\/span&gt;/g, '</span>');
+  return safe;
+}
+
 const STATUS_ICON = { pending: '\u2015', running: '\u25CF', waiting: '\u23F8', done: '\u2713', error: '\u2715', skipped: '\u2014' };
 
 const KANBAN_PHASES = [
@@ -31,6 +42,7 @@ export function initDrawer(containerEl, callbacks) {
       <div class="drawer-header" id="drawerHeader"></div>
       <div class="drawer-stats" id="drawerStats"></div>
       <div class="drawer-steps" id="drawerSteps"></div>
+      <div class="drawer-artifacts" id="drawerArtifacts"></div>
       <div class="drawer-quick-actions" id="drawerActions"></div>
     </div>
   `;
@@ -67,12 +79,14 @@ export async function openDrawer(taskId) {
     renderStats(run);
     renderSteps(run);
     renderQuickActions(run);
+    renderArtifacts(taskId);
 
     connectRunSSE(taskId, {
       onStep: onStepUpdate,
       onLog: onLogLine,
       onRun: onRunUpdate,
       onCheckpoint: onCheckpointEvent,
+      onContext: (data) => renderArtifacts(_currentTaskId),
     });
   } catch (e) {
     console.error('Failed to load run:', e);
@@ -259,7 +273,7 @@ function _renderLogs(logs) {
     return `<div class="log-line">
       <span class="log-ts">${escapeHtml(l.ts || '')}</span>
       <span class="log-level ${level}">${level}</span>
-      <span class="log-msg">${escapeHtml(l.msg || '')}</span>
+      <span class="log-msg">${_sanitizeLogHtml(l.msg || '')}</span>
     </div>`;
   }).join('');
 }
@@ -296,7 +310,7 @@ function renderQuickActions(run) {
     html += `<button class="action-btn secondary" data-action="reject">Rejeitar</button>`;
   }
   if (status === 'error') {
-    html += `<button class="action-btn secondary" data-action="retry">Retry</button>`;
+    html += `<button class="action-btn primary" data-action="retry">Retry</button>`;
   }
   el.innerHTML = html;
   el.querySelectorAll('button').forEach(btn => {
@@ -304,10 +318,43 @@ function renderQuickActions(run) {
   });
 }
 
+async function renderArtifacts(taskId) {
+  const el = _containerEl.querySelector('#drawerArtifacts');
+  if (!el) return;
+  try {
+    const files = await api.fetchContextFiles(taskId);
+    if (!files || !files.length) {
+      el.innerHTML = '';
+      return;
+    }
+    let html = '<div class="artifacts-header">Artefatos gerados</div>';
+    for (const f of files) {
+      const name = f.name || 'arquivo';
+      const isJson = name.endsWith('.json');
+      let content = f.content || '';
+      if (isJson) {
+        try { content = JSON.stringify(JSON.parse(content), null, 2); } catch(e) {}
+      }
+      html += `<details class="artifact-item">
+        <summary class="artifact-name">${escapeHtml(name)}</summary>
+        <pre class="artifact-content">${escapeHtml(content)}</pre>
+      </details>`;
+    }
+    el.innerHTML = html;
+  } catch (e) {
+    el.innerHTML = '';
+  }
+}
+
 function _handleAction(action) {
   if (!_currentTaskId) return;
+  const container = document.querySelector('.drawer-quick-actions');
+  if (container) container.querySelectorAll('button').forEach(b => { b.disabled = true; b.style.opacity = '0.5'; });
   if (action === 'start' && _callbacks.onStart) _callbacks.onStart(_currentTaskId);
-  if (action === 'stop' && _callbacks.onStop) _callbacks.onStop(_currentTaskId);
+  if (action === 'stop' && _callbacks.onStop) {
+    if (container) container.innerHTML = '<span style="color:var(--warn);font-size:13px;">Parando...</span>';
+    _callbacks.onStop(_currentTaskId);
+  }
   if (action === 'approve' && _callbacks.onCheckpoint) _callbacks.onCheckpoint(_currentTaskId, 'approve', '');
   if (action === 'reject' && _callbacks.onCheckpoint) _callbacks.onCheckpoint(_currentTaskId, 'reject', '');
   if (action === 'retry' && _callbacks.onRetry) _callbacks.onRetry(_currentTaskId);
@@ -344,7 +391,7 @@ function onLogLine(data) {
     const atBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 50;
     const level = line.level || 'INFO';
     bodyEl.insertAdjacentHTML('beforeend',
-      `<div class="log-line"><span class="log-ts">${escapeHtml(line.ts || '')}</span><span class="log-level ${level}">${level}</span><span class="log-msg">${escapeHtml(line.msg || '')}</span></div>`
+      `<div class="log-line"><span class="log-ts">${escapeHtml(line.ts || '')}</span><span class="log-level ${level}">${level}</span><span class="log-msg">${_sanitizeLogHtml(line.msg || '')}</span></div>`
     );
     if (atBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
   }
