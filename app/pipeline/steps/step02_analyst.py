@@ -23,7 +23,7 @@ from app.pipeline.agents.base import (
     run_agent,
 )
 from app.pipeline.context import analyst_to_md
-from app.pipeline.engine import CONTINUE, RunContext, register
+from app.pipeline.engine import CONTINUE, STOP, RunContext, register
 from app.processes.git_ops import workspace_tree
 
 AGENT = "analyst"
@@ -124,11 +124,13 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
                 ),
             )
             if not data.get("impacted_files"):
-                data = _simulate_analyst(ctx)
+                ctx.log("s2", LogLevel.ERR, "LLM não retornou escopo — análise não gerada")
+                ctx.set_status("s2", StepStatus.ERROR)
+                return STOP
         except Exception as exc:
-            ctx.log("s2", LogLevel.WARN, f"Falha no LLM ({exc}) — usando análise heurística")
-            data = _simulate_analyst(ctx)
-            tokens = estimate_tokens(ti.description)
+            ctx.log("s2", LogLevel.ERR, f"Falha no LLM ({exc}) — análise não gerada")
+            ctx.set_status("s2", StepStatus.ERROR)
+            return STOP
 
     out = AnalystOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id})
     ctx.analyst = out  # type: ignore[attr-defined]
