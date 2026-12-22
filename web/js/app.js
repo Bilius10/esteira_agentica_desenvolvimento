@@ -25,8 +25,13 @@ function init() {
     },
     onRetry: async (taskId) => {
       const run = await fetchRunDetail(taskId);
-      const failedStep = (run.steps || []).find(s => s.status === 'error');
-      const stepId = failedStep ? (failedStep.id || failedStep.step_id) : '';
+      const steps = run.steps || [];
+      const target = steps.find(s => s.status === 'error')
+        || steps.find(s => s.status === 'running')
+        || steps.filter(s => s.status !== 'done' && s.status !== 'skipped').pop();
+      if (!target) return;
+      const stepId = target.id || target.step_id;
+      if (!stepId) return;
       await retryStep(taskId, stepId);
     },
     onCheckpoint: async (taskId, decision, feedback) => {

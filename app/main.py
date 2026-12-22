@@ -7,6 +7,7 @@ import json
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.base import BaseHTTPMiddleware
 from sse_starlette.sse import EventSourceResponse
 
 from pydantic import BaseModel
@@ -24,6 +25,17 @@ from app.pipeline.engine import (
 )
 
 app = FastAPI(title="Esteira Agêntica Local", version="0.2.0")
+
+
+class NoCacheStatic(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path.endswith((".js", ".css", ".html")) or path == "/":
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        return response
+
+app.add_middleware(NoCacheStatic)
 
 
 class CheckpointDecision(BaseModel):
