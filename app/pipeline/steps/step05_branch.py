@@ -63,7 +63,7 @@ async def criar_branch(ctx: RunContext) -> Optional[str]:
                 ctx.set_status("s6", StepStatus.ERROR)
                 return STOP
             code_c, out_c = git_ops.run_cmd(
-                ["git", "-C", str(ctx.workspace), "checkout", base],
+                ["git", "-C", str(ctx.workspace), "checkout", "-b", base, f"origin/{base}"],
             )
             if code_c != 0:
                 ctx.log("s6", LogLevel.ERR, f"Falha ao checkout da base {base}: {out_c.strip()[:300]}")
