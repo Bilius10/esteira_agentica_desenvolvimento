@@ -20,16 +20,6 @@ def _commit_message(ctx: RunContext) -> str:
     return f"feat: {ctx.task_input.title}"
 
 
-def _simulated_pr(ctx: RunContext, branch: str) -> PrResult:
-    owner, repo = github.owner_repo(ctx.task_input.repo_url)
-    h = hashlib.sha1(ctx.run.task_id.encode()).hexdigest()
-    number = int(h[:4], 16) % 900 + 10
-    return PrResult(
-        task_id=ctx.run.task_id,
-        pr_url=f"https://github.com/{owner}/{repo}/pull/{number}",
-        pr_number=number, branch_name=branch, commit_sha=h[:12],
-    )
-
 
 @register("s11")
 async def push_pr(ctx: RunContext) -> Optional[str]:
@@ -110,10 +100,9 @@ async def push_pr(ctx: RunContext) -> Optional[str]:
                               pr_number=github.pr_number_from_url(url),
                               branch_name=branch, commit_sha=sha)
     else:
-        ctx.log("s11", LogLevel.INFO, f"$ git add -A && git commit -m \"{title}\"")
-        ctx.log("s11", LogLevel.INFO, f"$ git push origin {branch}")
-        ctx.log("s11", LogLevel.INFO, f'$ gh pr create --title "{title}" --base {base}')
-        result = _simulated_pr(ctx, branch)
+        ctx.log("s11", LogLevel.ERR, "Workspace não disponível — push/PR não pode ser executado")
+        ctx.set_status("s11", StepStatus.ERROR)
+        return STOP
 
     ctx.save_output("pr_result.json", json.loads(result.model_dump_json()))
     ctx.log("s11", LogLevel.OK, f"PR criado: {result.pr_url}")

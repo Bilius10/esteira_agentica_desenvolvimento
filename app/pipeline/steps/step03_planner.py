@@ -16,9 +16,7 @@ from app.models import LogLevel, PlanOutput, PlanStep, StepStatus
 from app.pipeline.retry import retry_agent_call
 from app.pipeline.agents.base import (
     cognitive_base_path,
-    estimate_tokens,
     extract_json,
-    is_simulated,
     resolve_system_prompt,
     run_agent,
 )
@@ -50,53 +48,6 @@ def _test_path_for(path: str) -> str:
         return f"{folder}test_{name}.py"
     return f"{folder}__tests__/{name}.test.{ext}"
 
-
-def _simulate_plan(ctx: RunContext, analyst: dict, feedback: str = "") -> dict:
-    ti = ctx.task_input
-    files = [f for f in analyst.get("impacted_files", []) if "test" not in f.lower()] or ["src/main.ts"]
-    scope = analyst.get("scope", ti.title)
-
-    steps: list[dict] = []
-    order = 1
-    if feedback:
-        steps.append({
-            "order": order,
-            "action": f"Ajustar o plano conforme feedback do checkpoint: {feedback}",
-            "file": files[0],
-            "why": "Feedback do usuário na revisão do plano",
-        })
-        order += 1
-    for f in files:
-        steps.append({
-            "order": order,
-            "action": f"Implementar as mudanças em {f}",
-            "file": f,
-            "why": scope,
-        })
-        order += 1
-    tp = _test_path_for(files[0])
-    steps.append({
-        "order": order,
-        "action": "Escrever testes unitários cobrindo os critérios de aceite",
-        "file": tp,
-        "why": "Garantir os critérios de aceite da tarefa",
-    })
-
-    branch_name = f"feat/{slugify(ti.title)}"
-    checklist = "\n".join(f"- [ ] {s['action']} (`{s['file']}`)" for s in steps)
-    pr_description = (
-        f"## {ti.title}\n\n{scope}\n\n### Mudanças\n{checklist}\n\n"
-        f"_Gerado pela esteira agêntica · task {ti.task_id}_"
-    )
-    return {
-        "task_id": ti.task_id,
-        "branch_name": branch_name,
-        "steps": steps,
-        "pr_description": pr_description,
-        "approved_by": "",
-        "cognitive_base": cognitive_base_path(AGENT),
-        "task_ref": ti.task_id,
-    }
 
 
 def _run_plan_real(ctx: RunContext, analyst_md: str, feedback: str = "") -> tuple[dict, int]:
@@ -151,29 +102,25 @@ async def planejar(ctx: RunContext) -> Optional[str]:
     if feedback:
         ctx.log("s4", LogLevel.INFO, f"Replanejando com feedback do usuário: {feedback}")
 
-    if is_simulated():
-        data = _simulate_plan(ctx, analyst, feedback)
-        tokens = estimate_tokens(json.dumps(analyst), json.dumps(data))
-    else:
-        try:
-            data, tokens = await retry_agent_call(
-                lambda: asyncio.to_thread(
-                    _run_plan_real, ctx, analyst_md or json.dumps(analyst, indent=2), feedback),
-                max_attempts=settings.max_retries,
-                wait_s=settings.retry_wait_s,
-                on_retry=lambda a, m, w: ctx.log(
-                    "s4", LogLevel.WARN,
-                    f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
-                ),
-            )
-            if not data.get("steps"):
-                ctx.log("s4", LogLevel.ERR, "LLM não retornou plano — planejamento não gerado")
-                ctx.set_status("s4", StepStatus.ERROR)
-                return STOP
-        except Exception as exc:
-            ctx.log("s4", LogLevel.ERR, f"Falha no LLM ({exc}) — planejamento não gerado")
+    try:
+        data, tokens = await retry_agent_call(
+            lambda: asyncio.to_thread(
+                _run_plan_real, ctx, analyst_md or json.dumps(analyst, indent=2), feedback),
+            max_attempts=settings.max_retries,
+            wait_s=settings.retry_wait_s,
+            on_retry=lambda a, m, w: ctx.log(
+                "s4", LogLevel.WARN,
+                f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
+            ),
+        )
+        if not data.get("steps"):
+            ctx.log("s4", LogLevel.ERR, "LLM não retornou plano — planejamento não gerado")
             ctx.set_status("s4", StepStatus.ERROR)
             return STOP
+    except Exception as exc:
+        ctx.log("s4", LogLevel.ERR, f"Falha no LLM ({exc}) — planejamento não gerado")
+        ctx.set_status("s4", StepStatus.ERROR)
+        return STOP
 
     plan = PlanOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id})
     ctx.add_tokens(tokens)

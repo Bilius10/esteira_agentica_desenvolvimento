@@ -16,9 +16,7 @@ from app.models import CoderOutput, LogLevel, StepStatus
 from app.pipeline.retry import retry_agent_call
 from app.pipeline.agents.base import (
     cognitive_base_path,
-    estimate_tokens,
     extract_json,
-    is_simulated,
     resolve_system_prompt,
     run_agent,
 )
@@ -53,20 +51,6 @@ def _stub_content(path: str, action: str, title: str) -> str:
     return (f"// {title}\n// {action}\n\n"
             f"export function {name}() {{\n  // TODO: implementar\n}}\n")
 
-
-def _simulate_coder(ctx: RunContext, plan: dict) -> tuple[list[dict], str]:
-    files: list[dict] = []
-    for step in plan.get("steps", []):
-        path = step.get("file")
-        if not path:
-            continue
-        files.append({
-            "path": path,
-            "content": _stub_content(path, step.get("action", ""), ctx.task_input.title),
-            "is_test": _is_test(path),
-        })
-    pr = plan.get("pr_description", "") or f"## {ctx.task_input.title}\n\nImplementação automática."
-    return files, pr
 
 
 def _run_coder_real(
@@ -170,29 +154,25 @@ async def codar(ctx: RunContext) -> Optional[str]:
         ctx.log("s7", LogLevel.INFO,
                 f'Lendo contexto: <span class="file">planner_context.md</span>')
 
-    if is_simulated():
-        files, pr = _simulate_coder(ctx, plan)
-        tokens = estimate_tokens(json.dumps(plan), *[f["content"] for f in files])
-    else:
-        try:
-            files, pr, chosen, tokens = await retry_agent_call(
-                lambda: asyncio.to_thread(
-                    _run_coder_real, ctx, planner_md or json.dumps(plan, indent=2), plan, detected or {}, delta),
-                max_attempts=settings.max_retries,
-                wait_s=settings.retry_wait_s,
-                on_retry=lambda a, m, w: ctx.log(
-                    "s7", LogLevel.WARN,
-                    f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
-                ),
-            )
-            if not files:
-                ctx.log("s7", LogLevel.ERR, "LLM não retornou arquivos — implementação não gerada")
-                ctx.set_status("s7", StepStatus.ERROR)
-                return STOP
-        except Exception as exc:
-            ctx.log("s7", LogLevel.ERR, f"Falha no LLM ({exc}) — implementação não gerada")
+    try:
+        files, pr, chosen, tokens = await retry_agent_call(
+            lambda: asyncio.to_thread(
+                _run_coder_real, ctx, planner_md or json.dumps(plan, indent=2), plan, detected or {}, delta),
+            max_attempts=settings.max_retries,
+            wait_s=settings.retry_wait_s,
+            on_retry=lambda a, m, w: ctx.log(
+                "s7", LogLevel.WARN,
+                f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
+            ),
+        )
+        if not files:
+            ctx.log("s7", LogLevel.ERR, "LLM não retornou arquivos — implementação não gerada")
             ctx.set_status("s7", StepStatus.ERROR)
             return STOP
+    except Exception as exc:
+        ctx.log("s7", LogLevel.ERR, f"Falha no LLM ({exc}) — implementação não gerada")
+        ctx.set_status("s7", StepStatus.ERROR)
+        return STOP
 
     tc = toolchain_mod.choose(detected, chosen) or {}
     if tc:

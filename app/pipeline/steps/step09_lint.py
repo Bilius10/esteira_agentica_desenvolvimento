@@ -11,7 +11,6 @@ from typing import Optional
 
 from app.config import settings
 from app.models import LintResult, LogLevel, StepStatus
-from app.pipeline.agents.base import is_simulated
 from app.pipeline.engine import CONTINUE, RunContext, register
 from app.processes import toolchain
 
@@ -58,17 +57,6 @@ async def lint_format(ctx: RunContext) -> Optional[str]:
         ctx.log("s10", LogLevel.INFO, f"Toolchain {name}: sem format/lint configurado — etapa pulada")
         result = LintResult(task_id=ctx.run.task_id, toolchain=name, skipped=True)
         ctx.set_status("s10", StepStatus.SKIPPED)
-    elif is_simulated() or not settings.execute:
-        # Simulado: assume prettier/eslint ou black/ruff conforme extensão.
-        name = "prettier + eslint"
-        if any(f.endswith(".py") for f in files):
-            name = "black + ruff"
-        ctx.log("s10", LogLevel.INFO, f"Toolchain encontrado: {name}")
-        for f in files[:5]:
-            ctx.log("s10", LogLevel.INFO, f"$ format {f}")
-        ctx.log("s10", LogLevel.OK, f"{len(files)} arquivo(s) formatado(s), 0 avisos")
-        result = LintResult(task_id=ctx.run.task_id, toolchain=name, files_formatted=files)
-        ctx.set_status("s10", StepStatus.DONE)
     else:
         # toolchain não reconhecido → pula (best-effort).
         ctx.log("s10", LogLevel.WARN, "Toolchain não reconhecido — etapa pulada")

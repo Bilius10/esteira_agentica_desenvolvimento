@@ -15,9 +15,7 @@ from app.models import AnalystOutput, LogLevel, StepStatus
 from app.pipeline.retry import retry_agent_call
 from app.pipeline.agents.base import (
     cognitive_base_path,
-    estimate_tokens,
     extract_json,
-    is_simulated,
     load_cognitive_base,
     resolve_system_prompt,
     run_agent,
@@ -28,45 +26,7 @@ from app.processes.git_ops import workspace_tree
 
 AGENT = "analyst"
 
-_HINTS = [
-    (r"\bjwt|token|auth|login|autentica", ["src/middleware/auth.ts"], ["jsonwebtoken"]),
-    (r"\bendpoint|rota|route|/api/|api\b", ["src/api/handler.ts"], []),
-    (r"\bbanco|database|db|query|sql|repos", ["src/db/repository.ts"], []),
-    (r"\bvalida", ["src/validators/schema.ts"], ["express-validator"]),
-    (r"\bupload|arquivo|file", ["src/services/files.ts"], []),
-]
 
-
-def _simulate_analyst(ctx: RunContext) -> dict:
-    ti = ctx.task_input
-    text = (ti.title + " " + ti.description).lower()
-    files: list[str] = []
-    deps: list[str] = []
-    for pattern, f, d in _HINTS:
-        if re.search(pattern, text):
-            files += f
-            deps += d
-    if not files:
-        files = ["src/main.ts"]
-    files = list(dict.fromkeys(files))
-    deps = list(dict.fromkeys(deps))
-    constraints = [
-        s.strip() for s in re.split(r"[.\n]", ti.description)
-        if re.search(r"\bdeve\b|\bmust\b|\bprecisa\b|\d", s)
-    ][:5]
-    n = len(files)
-    complexity = "baixa" if n <= 2 and not deps else ("alta" if n > 5 else "média")
-    scope = ti.description.strip().split(".")[0][:200] or ti.title
-    return {
-        "task_id": ti.task_id,
-        "scope": scope,
-        "impacted_files": files,
-        "dependencies": deps,
-        "constraints": constraints or ["(nenhuma restrição explícita detectada)"],
-        "complexity": complexity,
-        "cognitive_base": cognitive_base_path(AGENT),
-        "task_ref": ti.task_id,
-    }
 
 
 def _run_analyst_real(ctx: RunContext) -> tuple[dict, int]:
@@ -109,28 +69,24 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
     if getattr(ctx, "_cognitive_base", ""):
         ctx.log("s2", LogLevel.INFO, "Base cognitiva disponível — contexto do projeto injetado no prompt")
 
-    if is_simulated():
-        data = _simulate_analyst(ctx)
-        tokens = estimate_tokens(ti.title, ti.description, json.dumps(data))
-    else:
-        try:
-            data, tokens = await retry_agent_call(
-                lambda: asyncio.to_thread(_run_analyst_real, ctx),
-                max_attempts=settings.max_retries,
-                wait_s=settings.retry_wait_s,
-                on_retry=lambda a, m, w: ctx.log(
-                    "s2", LogLevel.WARN,
-                    f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
-                ),
-            )
-            if not data.get("impacted_files"):
-                ctx.log("s2", LogLevel.ERR, "LLM não retornou escopo — análise não gerada")
-                ctx.set_status("s2", StepStatus.ERROR)
-                return STOP
-        except Exception as exc:
-            ctx.log("s2", LogLevel.ERR, f"Falha no LLM ({exc}) — análise não gerada")
+    try:
+        data, tokens = await retry_agent_call(
+            lambda: asyncio.to_thread(_run_analyst_real, ctx),
+            max_attempts=settings.max_retries,
+            wait_s=settings.retry_wait_s,
+            on_retry=lambda a, m, w: ctx.log(
+                "s2", LogLevel.WARN,
+                f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})",
+            ),
+        )
+        if not data.get("impacted_files"):
+            ctx.log("s2", LogLevel.ERR, "LLM não retornou escopo — análise não gerada")
             ctx.set_status("s2", StepStatus.ERROR)
             return STOP
+    except Exception as exc:
+        ctx.log("s2", LogLevel.ERR, f"Falha no LLM ({exc}) — análise não gerada")
+        ctx.set_status("s2", StepStatus.ERROR)
+        return STOP
 
     out = AnalystOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id})
     ctx.analyst = out  # type: ignore[attr-defined]
