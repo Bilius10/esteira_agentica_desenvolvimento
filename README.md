@@ -182,20 +182,24 @@ app/
     steps/             um módulo por etapa (stepNN_*.py)
     agents/base.py     runner de agente (CLI do Claude, sessão isolada)
   processes/           git, toolchain, lint, GitHub, Docker (subprocess)
+    runner.py          roda comandos sem travar o servidor e os encerra ao parar
 agents/<agente>/CLAUDE.md   bases cognitivas isoladas (editáveis pela UI)
 web/
   index.html           página principal (Kanban board)
   styles.css           design tokens + layout global + Kanban
-  detail.css           estilos do drawer de detalhe
+  detail.css           estilos da tela de detalhe e do popup do plano
   form.css             estilos do formulário nova tarefa
+  mobile.css           ajustes para celular (até 700px)
   js/app.js            bootstrap, init, event listeners globais
   js/api.js            funções fetch para a API REST
   js/sse.js            gerenciamento de conexões SSE (global + per-run)
   js/board.js          lógica do Kanban (colunas, cards, movimentação)
-  js/drawer.js         lógica do drawer de detalhe
+  js/drawer.js         tela de detalhe (etapas, logs, diff, artefatos)
+  js/plan-modal.js     popup de aprovação do plano
+  js/overlay.js        botão Voltar fecha a tela aberta
   js/form.js           lógica do formulário de nova tarefa
   js/utils.js          helpers (formatação de tempo, truncar texto)
-tests/                 suíte offline/determinística (pytest, 56 testes)
+tests/                 suíte offline/determinística (pytest, 70 testes)
 ```
 
 ### Contratos de handoff

@@ -1,4 +1,5 @@
 import * as api from './api.js';
+import { overlayOpened, dismissOverlay } from './overlay.js';
 import { connectRunSSE, disconnectRunSSE } from './sse.js';
 import { formatElapsed, escapeHtml, repoShortName, prLink, showToast } from './utils.js';
 import { initPlanModal, openPlanModal, closePlanModal, isPlanModalOpen } from './plan-modal.js';
@@ -86,14 +87,18 @@ export async function openDrawer(taskId) {
   _logFilter = '';
   $('#detail').classList.add('open');
   document.body.classList.add('detail-open');
+  overlayOpened(hideDrawer);
   showTab('steps');
+  _root.querySelectorAll('.detail-pane').forEach(p => { p.scrollTop = 0; });
   await refreshDrawer();
 }
 
 export function closeDrawer() {
-  if (!_taskId) return;
+  dismissOverlay(hideDrawer);
+}
+
+function hideDrawer() {
   disconnectRunSSE();
-  closePlanModal();
   $('#detail').classList.remove('open');
   document.body.classList.remove('detail-open');
   _taskId = null;

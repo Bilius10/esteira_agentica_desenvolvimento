@@ -1,0 +1,88 @@
+/* ── Celular: carregado por último, sobrepõe os demais estilos ── */
+@media (max-width: 700px) {
+  /* Alvos de toque confortáveis */
+  .btn-new, .card-start-btn, .card-pr, .action-btn, .btn-cancel, .btn-start, .btn-plan,
+  .notif-badge, .detail-tab, .artifact-name, .logs-toolbar select {
+    min-height: 44px;
+    font-size: 14px;
+  }
+  .card-pr, .action-btn { display: flex; align-items: center; justify-content: center; }
+  .detail-close, .ntd-close { width: 44px; height: 44px; flex-shrink: 0; }
+  /* Abaixo de 16px o iOS aplica zoom ao focar o campo */
+  .field input, .field textarea, .field select, .plan-footer textarea { font-size: 16px; }
+
+  /* Topo */
+  .topbar { height: 60px; padding: 0 12px; gap: 8px; }
+  .sep, .run-counter, .notif-text { display: none; }
+  .topbar-right { gap: 8px; }
+
+  /* Quadro: raias empilhadas, só as que têm tarefa */
+  .board { flex-direction: column; gap: 16px; padding: 12px; min-height: calc(100vh - 60px); overflow-x: visible; }
+  .column { flex: none; width: 100%; min-width: 0; max-width: none; scroll-margin-top: 68px; }
+  .column:not(:has(.card)) { display: none; }
+  .board:not(:has(.card))::before {
+    content: 'Nenhuma tarefa por aqui. Toque em "+ Nova Tarefa" para começar.';
+    padding: 64px 24px;
+    text-align: center;
+    color: var(--muted);
+  }
+  .col-header { padding: 4px; }
+  .col-title, .col-count { font-size: 13px; }
+  .col-body { padding: 0; overflow: visible; }
+  .card-title { font-size: 16px; }
+  .card-repo { font-size: 13px; }
+  .card-substep-label, .card-time, .card-model { font-size: 12px; }
+  .card-time { color: var(--muted); }
+  .card-substep-dot { width: 8px; height: 8px; }
+
+  /* Formulário em tela cheia */
+  .modal-overlay { padding: 0; }
+  .new-task-drawer { width: 100%; max-height: none; margin: 0; border: none; border-radius: 0; overflow: hidden; }
+  .ntd-header { padding: 12px 16px; }
+  .ntd-body { padding: 4px 16px 16px; overscroll-behavior: contain; }
+  .ntd-footer { flex-wrap: wrap; padding: 12px 16px; }
+  .ntd-footer button { flex: 1; }
+  .ntd-footer .error-msg { flex: 1 0 100%; color: var(--warn); font-size: 13px; }
+
+  /* Detalhe */
+  .detail-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: start; }
+  .detail-title { font-size: 17px; overflow-wrap: anywhere; }
+  .detail-actions { grid-column: 1 / -1; }
+  .detail-actions:empty { display: none; }
+  .detail-actions .action-btn { flex: 1; }
+  .detail-tabs { padding: 0 8px; }
+  .detail-tab { flex: 1; }
+  .detail-pane { overscroll-behavior: contain; }
+  .detail-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+  .detail-stat { padding: 8px 2px; }
+  .detail-stat-val { font-size: 16px; }
+  .phase-name, .phase-status { font-size: 12px; }
+  .step-card-head { min-height: 56px; }
+  .step-card-title { font-size: 14px; }
+  .step-card-sub, .step-time { font-size: 12px; }
+  .step-card-right { flex-wrap: wrap; justify-content: flex-end; max-width: 40%; }
+  .type-badge { display: none; }
+  .step-card-body { max-height: 60vh; }
+
+  /* Logs: a mensagem ocupa a linha inteira, abaixo de hora, nível e etapa */
+  .log-line, .logs-view .log-line { flex-wrap: wrap; gap: 0 8px; padding: 4px 0; font-size: 12px; }
+  .log-msg { flex: 1 0 100%; min-width: 0; overflow-wrap: anywhere; }
+  .log-step { flex: 1 1 0; min-width: 0; }
+  .logs-toolbar select { flex: 1; min-width: 0; font-size: 16px; }
+  .logs-view { padding: 8px 12px; }
+
+  .diff-file summary { padding: 12px; }
+  .diff-lines { font-size: 11px; }
+  .diff-line { padding: 0 10px; }
+  .artifact-name { padding: 12px 8px; }
+
+  /* Popup do plano em tela cheia */
+  .plan-overlay { padding: 0; }
+  .plan-box { max-width: none; height: 100%; max-height: none; border: none; border-radius: 0; }
+  .plan-header, .plan-footer { padding: 12px 16px; }
+  .plan-sub { overflow-wrap: anywhere; }
+  .plan-body { padding: 4px 16px; overscroll-behavior: contain; }
+  .plan-buttons .action-btn { flex: 1; }
+
+  .toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
+}

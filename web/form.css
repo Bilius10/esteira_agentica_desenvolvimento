@@ -144,7 +144,3 @@
 }
 .btn-start:hover { opacity: 0.9; }
 .btn-start:disabled { opacity: 0.5; cursor: not-allowed; }
-
-@media (max-width: 600px) {
-  .new-task-drawer { width: calc(100vw - 40px); margin-right: 0; }
-}

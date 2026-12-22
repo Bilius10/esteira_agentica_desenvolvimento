@@ -1,4 +1,5 @@
 import * as api from './api.js';
+import { overlayOpened, dismissOverlay } from './overlay.js';
 
 let _containerEl = null;
 let _callbacks = {};
@@ -24,12 +25,12 @@ export function initForm(containerEl, callbacks) {
           </div>
           <div class="field">
             <label class="field-label">URL do Repositório</label>
-            <input type="text" id="fRepo" placeholder="https://github.com/org/repo">
+            <input type="url" id="fRepo" placeholder="https://github.com/org/repo">
           </div>
           <div class="field-row">
             <div class="field">
               <label class="field-label">Branch Base</label>
-              <input type="text" id="fBranch" value="main">
+              <input type="text" autocapitalize="off" id="fBranch" value="main">
             </div>
             <div class="field">
               <label class="field-label">Modelo</label>
@@ -75,7 +76,7 @@ export function initForm(containerEl, callbacks) {
           </div>
           <div class="field">
             <label class="field-label">Base Cognitiva (URL opcional)</label>
-            <input type="text" id="fCogBase" placeholder="https://...">
+            <input type="url" id="fCogBase" placeholder="https://...">
           </div>
         </div>
         <div class="ntd-footer">
@@ -103,9 +104,14 @@ export function initForm(containerEl, callbacks) {
 export function openForm() {
   _containerEl.querySelector('#newTaskModal').classList.add('open');
   _containerEl.querySelector('#fTitle').focus();
+  overlayOpened(hideForm);
 }
 
 export function closeForm() {
+  dismissOverlay(hideForm);
+}
+
+function hideForm() {
   _containerEl.querySelector('#newTaskModal').classList.remove('open');
   _clearErrors();
   _containerEl.querySelector('#fTitle').value = '';

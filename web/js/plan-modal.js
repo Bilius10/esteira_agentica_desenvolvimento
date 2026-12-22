@@ -1,3 +1,4 @@
+import { overlayOpened, dismissOverlay } from './overlay.js';
 import { escapeHtml } from './utils.js';
 
 let _overlay = null;
@@ -60,9 +61,14 @@ export function openPlanModal({ steps = [], branch_name: branch = '' }) {
   field.value = '';
   field.classList.remove('invalid');
   _overlay.classList.add('open');
+  overlayOpened(hidePlanModal);
 }
 
 export function closePlanModal() {
+  dismissOverlay(hidePlanModal);
+}
+
+function hidePlanModal() {
   _overlay.classList.remove('open');
 }
 
