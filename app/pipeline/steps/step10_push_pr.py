@@ -105,6 +105,7 @@ async def push_pr(ctx: RunContext) -> Optional[str]:
         return STOP
 
     ctx.save_output("pr_result.json", json.loads(result.model_dump_json()))
+    ctx.emit_run()
     ctx.log("s11", LogLevel.OK, f"PR criado: {result.pr_url}")
     ctx.set_status("s11", StepStatus.DONE)
 

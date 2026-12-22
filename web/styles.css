@@ -109,10 +109,7 @@ body {
   overflow-x: auto;
   scroll-snap-type: x proximity;
   min-height: calc(100vh - 52px);
-  transition: padding-right 0.3s;
 }
-.board.drawer-open { padding-right: 400px; }
-.board.drawer-expanded { padding-right: 640px; }
 
 /* ── Column ── */
 .column {
@@ -172,11 +169,6 @@ body {
   transition: transform 0.15s, border-color 0.2s, box-shadow 0.2s;
 }
 .card:hover { transform: translateY(-2px); border-color: var(--dim); }
-
-.card.active {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent), 0 4px 12px rgba(79, 110, 247, 0.15);
-}
 
 .card.running .card-substep-dot.active {
   animation: pulse 1.5s ease-in-out infinite;
@@ -293,6 +285,19 @@ body {
   cursor: pointer;
   transition: background .15s;
 }
+.card-pr {
+  display: block;
+  margin: 8px 0;
+  padding: 6px 0;
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  border-radius: 6px;
+  color: var(--accent2);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: center;
+  text-decoration: none;
+}
+.card-pr:hover { background: rgba(34, 197, 94, 0.1); }
 .card-start-btn:hover { background: #3b5de7; }
 .card-start-btn:disabled { opacity: .5; cursor: wait; }
 

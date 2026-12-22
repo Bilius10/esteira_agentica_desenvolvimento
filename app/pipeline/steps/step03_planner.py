@@ -14,6 +14,7 @@ from typing import Optional
 from app.config import settings
 from app.models import LogLevel, PlanOutput, PlanStep, StepStatus
 from app.pipeline.retry import retry_agent_call
+from app.pipeline import pr_feedback
 from app.pipeline.agents.base import (
     cognitive_base_path,
     extract_json,
@@ -25,6 +26,13 @@ from app.pipeline.engine import CONTINUE, STOP, RunContext, register
 from app.processes.git_ops import workspace_tree, read_key_files
 
 AGENT = "planner"
+
+REWORK_INSTRUCTIONS = (
+    "Planeje SOMENTE os passos incrementais que o ajuste exige, citando os arquivos que já "
+    "existem. Não inclua passos para recriar o que já está pronto. Inclua os testes que "
+    "precisam ser alterados ou acrescentados. Em `pr_description`, descreva a entrega "
+    "completa já com o ajuste."
+)
 
 
 def slugify(text: str, maxlen: int = 40) -> str:
@@ -85,6 +93,7 @@ async def _run_plan_real(ctx: RunContext, analyst_md: str, feedback: str = "") -
         + tree_section
         + _key_files_section(ctx)
         + cb_section
+        + pr_feedback.rework_section(ctx, REWORK_INSTRUCTIONS)
         + "\nProduza o plan_output.json conforme sua base cognitiva." + fb
     )
     result = await run_agent_async(ti.model, system, user, effort=ti.effort, ctx=ctx)
@@ -92,6 +101,8 @@ async def _run_plan_real(ctx: RunContext, analyst_md: str, feedback: str = "") -
     data.setdefault("task_id", ti.task_id)
     data.setdefault("task_ref", ti.task_id)
     data["cognitive_base"] = cognitive_base_path(AGENT)
+    if pr_feedback.rounds(ctx) and getattr(ctx, "branch_name", None):
+        data["branch_name"] = ctx.branch_name
     if not data.get("branch_name"):
         data["branch_name"] = f"feat/{slugify(ti.title)}"
     return data, result.total_tokens

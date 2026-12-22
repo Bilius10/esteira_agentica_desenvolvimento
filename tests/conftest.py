@@ -13,9 +13,12 @@ from unittest.mock import patch
 import pytest
 
 import app.config as app_config
+import app.database as database_mod
+import app.pipeline.engine as engine_mod
 import app.pipeline.agents.base as agent_base
 import app.pipeline.steps.step02_analyst as step02_mod
 import app.pipeline.steps.step03_planner as step03_mod
+import app.pipeline.steps.step05_branch as step05_mod
 import app.pipeline.steps.step06_coder as step06_mod
 import app.pipeline.steps.step08_reviewer as step08_mod
 import app.processes.git_ops as git_ops_mod
@@ -225,6 +228,10 @@ def _mock_external_deps(monkeypatch, tmp_path):
                         lambda tag, cmd, cwd="/workspace", mount=None, timeout=600: (
                             0, "tests/test_auth.py ..\nTests run: 2, Failures: 0, Errors: 0\n2 passed\n\nTotal coverage: 85%\n"))
 
-    # Workspace dir (usado pelo WORKSPACES_DIR para criação de workspaces)
+    # Banco e diretórios temporários: os testes nunca tocam o data/ do servidor.
     monkeypatch.setattr(app_config, "WORKSPACES_DIR", tmp_path / "workspaces")
+    monkeypatch.setattr(step05_mod, "WORKSPACES_DIR", tmp_path / "workspaces")
+    monkeypatch.setattr(engine_mod, "RUNS_DIR", tmp_path / "runs")
     (tmp_path / "workspaces").mkdir(exist_ok=True)
+    monkeypatch.setattr(app_config.settings, "db_path", str(tmp_path / "test.db"))
+    database_mod.init_db()

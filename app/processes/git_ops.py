@@ -100,6 +100,13 @@ def diff(repo: Path, staged: bool = False) -> str:
     return out
 
 
+def changed_files(repo: Path, base: str) -> list[str]:
+    """Todos os arquivos que a branch alterou em relação à base remota."""
+    code, out = run_cmd(["git", "-C", str(repo), "-c", "core.quotepath=false",
+                         "diff", "--name-only", f"origin/{base}"])
+    return [line for line in out.splitlines() if line.strip()] if code == 0 else []
+
+
 def workspace_tree(repo: Path, max_depth: int = 4, max_entries: int = 300) -> str:
     """Árvore de diretórios do workspace, excluindo ruído (.git, node_modules, etc.)."""
     _EXCLUDE = {

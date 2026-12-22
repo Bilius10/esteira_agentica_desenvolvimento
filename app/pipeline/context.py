@@ -92,6 +92,17 @@ def coder_to_md(data: dict) -> str:
 """
 
 
+def pr_feedback_to_md(rounds: list[str]) -> str:
+    body = "\n\n".join(f"## Rodada {i}\n{text}" for i, text in enumerate(rounds, 1))
+    return f"""# Ajustes solicitados no PR
+
+Pedidos feitos pelo usuário no PR, do mais antigo para o mais recente. Eles fazem
+parte da tarefa e prevalecem sobre a descrição original em caso de conflito.
+
+{body}
+"""
+
+
 def test_result_to_md(data: dict) -> str:
     errors = "\n".join(f"- {e}" for e in data.get("errors", [])) or "- (nenhum)"
     return f"""# Resultado dos Testes

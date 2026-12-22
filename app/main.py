@@ -165,7 +165,10 @@ async def checkpoint_endpoint(task_id: str, body: CheckpointDecision) -> JSONRes
 async def retry_step_endpoint(task_id: str, step_id: str) -> JSONResponse:
     ctx = get_run(task_id)
     if ctx is None:
-        raise HTTPException(status_code=404, detail="run não encontrado")
+        raise HTTPException(
+            status_code=404,
+            detail="O servidor foi reiniciado e esta run não pode ser retomada. Crie a tarefa de novo.",
+        )
     step = ctx.run.step(step_id)
     if step is None:
         raise HTTPException(status_code=404, detail=f"step {step_id} não encontrado")
@@ -181,9 +184,16 @@ async def retry_step_endpoint(task_id: str, step_id: str) -> JSONResponse:
 async def context_files_endpoint(task_id: str) -> JSONResponse:
     """Lista os arquivos .md de contexto gerados pelos agentes."""
     ctx = get_run(task_id)
-    if ctx is None:
+    if ctx:
+        return JSONResponse(ctx.list_context_files())
+    row = database.get_run(task_id)
+    if row is None:
         raise HTTPException(status_code=404, detail="run não encontrado")
-    return JSONResponse(ctx.list_context_files())
+    prefix = "_context:"
+    return JSONResponse([
+        {"name": key[len(prefix):], "content": content}
+        for key, content in sorted((row["outputs"] or {}).items()) if key.startswith(prefix)
+    ])
 
 
 @app.get("/api/runs/{task_id}/events")
@@ -229,15 +239,18 @@ async def list_runs_endpoint(
 ) -> JSONResponse:
     rows = database.list_runs(status=status, phase=phase, limit=limit, offset=offset)
     for row in rows:
+        outputs = row.pop("outputs") or {}
+        row["pr_url"] = (outputs.get("pr_result.json") or {}).get("pr_url", "")
         ctx = get_run(row["id"])
         if ctx:
+            row.update(ctx.card())
             for s in ctx.run.steps:
                 if s.status.value == "running":
                     row["current_step"] = {"step_id": s.id, "title": s.title, "status": s.status.value}
                     break
     total_rows = database._fetchall("SELECT COUNT(*) FROM runs")
     total = total_rows[0][0] if total_rows else 0
-    return JSONResponse({"runs": rows, "total": total})
+    return JSONResponse({"runs": rows, "total": total, "last_event_id": global_bus._seq})
 
 
 

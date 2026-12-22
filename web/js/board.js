@@ -1,4 +1,4 @@
-import { formatElapsed, repoShortName, truncate } from './utils.js';
+import { escapeHtml, formatElapsed, prLink, repoShortName, showToast, truncate } from './utils.js';
 import { startRun } from './api.js';
 
 const COLUMNS = [
@@ -64,23 +64,23 @@ export function renderBoard(runs) {
 
 export function renderCard(run) {
   const el = document.createElement('div');
-  el.className = 'card';
+  el.className = `card ${run.status || 'idle'}`;
   el.dataset.taskId = run.task_id || run.id;
-  _applyCardStatus(el, run);
 
   const phase = run.phase || 'backlog';
   const stepsInPhase = PHASE_STEPS[phase] || [];
   const steps = run.steps || [];
 
   el.innerHTML = `
-    <div class="card-title">${truncate(run.title, 60)}</div>
-    <div class="card-repo">${repoShortName(run.repo_url)}</div>
+    <div class="card-title">${escapeHtml(truncate(run.title, 60))}</div>
+    <div class="card-repo">${escapeHtml(repoShortName(run.repo_url))}</div>
     <div class="card-substeps">${getSubStepDots(steps, stepsInPhase)}</div>
-    <div class="card-substep-label">${getSubStepLabel(steps, stepsInPhase)}</div>
+    <div class="card-substep-label">${escapeHtml(getSubStepLabel(steps, stepsInPhase))}</div>
     ${(run.status === 'idle') ? '<button class="card-start-btn" data-start-task="' + (run.task_id || run.id) + '">Iniciar</button>' : ''}
+    ${prLink(run.pr_url, 'card-pr')}
     <div class="card-footer">
-      <span class="card-time" data-started="${run.started_at || ''}">${formatElapsed(run.started_at)}</span>
-      <span class="card-model">${run.model || 'default'}</span>
+      <span class="card-time" data-started="${run.started_at || ''}">${formatElapsed(run.started_at, ['done', 'error'].includes(run.status) ? run.ended_at : null)}</span>
+      <span class="card-model">${escapeHtml(run.model || 'default')}</span>
     </div>
   `;
 
@@ -90,9 +90,16 @@ export function renderCard(run) {
       e.stopPropagation();
       startBtn.disabled = true;
       startBtn.textContent = 'Iniciando...';
-      await startRun(startBtn.dataset.startTask);
+      try {
+        await startRun(startBtn.dataset.startTask);
+      } catch (err) {
+        showToast(err.message);
+        startBtn.disabled = false;
+        startBtn.textContent = 'Iniciar';
+      }
     });
   }
+  el.querySelector('.card-pr')?.addEventListener('click', (e) => e.stopPropagation());
   el.addEventListener('click', () => {
     if (_onCardClick) _onCardClick(el.dataset.taskId);
   });
@@ -100,40 +107,19 @@ export function renderCard(run) {
   return el;
 }
 
-function _applyCardStatus(el, run) {
-  el.classList.remove('idle', 'running', 'waiting', 'error', 'done');
-  const status = run.status;
-  if (status === 'running') el.classList.add('running');
-  else if (status === 'waiting') el.classList.add('waiting');
-  else if (status === 'error') el.classList.add('error');
-  else if (status === 'done') el.classList.add('done');
-  else if (status === 'idle') el.classList.add('idle');
-}
-
-export function updateCard(taskId, data) {
-  const el = document.querySelector(`.card[data-task-id="${taskId}"]`);
-  if (!el) return;
-  if (data.status) _applyCardStatus(el, data);
-  if (data.title) {
-    const titleEl = el.querySelector('.card-title');
-    if (titleEl) titleEl.textContent = truncate(data.title, 60);
-  }
-}
-
-export function moveCard(taskId, fromPhase, toPhase) {
-  const el = document.querySelector(`.card[data-task-id="${taskId}"]`);
-  if (!el) return;
-  const target = _containers[toPhase];
+/** Redesenha o card e o coloca na raia da fase atual. */
+export function upsertCard(run) {
+  const target = _containers[run.phase || 'backlog'];
   if (!target) return;
-  el.classList.add('card-entering');
-  target.prepend(el);
-  setTimeout(() => el.classList.remove('card-entering'), 300);
-  updateColumnCounts();
-}
-
-export function removeCard(taskId) {
-  const el = document.querySelector(`.card[data-task-id="${taskId}"]`);
-  if (el) el.remove();
+  const current = document.querySelector(`.card[data-task-id="${run.task_id || run.id}"]`);
+  const card = renderCard(run);
+  if (current && current.parentElement === target) {
+    current.replaceWith(card);
+  } else {
+    if (current) current.remove();
+    card.classList.add('card-entering');
+    target.prepend(card);
+  }
   updateColumnCounts();
 }
 
@@ -156,14 +142,6 @@ export function updateNotifBadge(count) {
   badge.style.display = count > 0 ? 'flex' : 'none';
 }
 
-export function highlightCard(taskId) {
-  document.querySelectorAll('.card.active').forEach(c => c.classList.remove('active'));
-  if (taskId) {
-    const el = document.querySelector(`.card[data-task-id="${taskId}"]`);
-    if (el) el.classList.add('active');
-  }
-}
-
 function getSubStepDots(steps, stepsInPhase) {
   return stepsInPhase.map(sid => {
     const step = steps.find(s => (s.id || s.step_id) === sid);
@@ -171,7 +149,7 @@ function getSubStepDots(steps, stepsInPhase) {
     if (step) {
       const st = step.status;
       if (st === 'done' || st === 'skipped') cls = 'done';
-      else if (st === 'running') cls = 'active';
+      else if (st === 'running' || st === 'waiting') cls = 'active';
       else if (st === 'error') cls = 'error';
     }
     return `<div class="card-substep-dot ${cls}"></div>`;

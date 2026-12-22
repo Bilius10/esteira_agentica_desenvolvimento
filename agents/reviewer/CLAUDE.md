@@ -22,6 +22,8 @@ Você agora recebe:
 
 ## Regras obrigatórias
 - Confronte a entrega contra a **tarefa original** (fonte primária), não apenas contra o analyst_output.
+- Se houver **ajustes solicitados no PR**, eles fazem parte da tarefa e prevalecem sobre a
+  descrição original. Nunca aponte como gap algo que o usuário pediu no PR.
 - Se o Analyst omitiu um requisito que está na tarefa original, **aponte como gap**.
 - **Leia o código real** dos arquivos alterados — não confie apenas no relato do Coder.
 - Verifique se os **testes cobrem os cenários certos**, não apenas se passaram.

@@ -14,6 +14,7 @@ from typing import Optional
 from app.config import settings
 from app.models import DeltaTask, LogLevel, ReviewOutput, StepStatus
 from app.pipeline.retry import retry_agent_call
+from app.pipeline import pr_feedback
 from app.pipeline.agents.base import (
     cognitive_base_path,
     extract_json,
@@ -66,18 +67,21 @@ async def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict
 
         # Código real dos arquivos alterados
         code_section = ""
-        changed = coder.get("files_changed", []) + coder.get("tests_written", [])
+        changed = pr_feedback.delivered_files(ctx)
         if changed and ctx.workspace and ctx.workspace.exists():
             code_content = read_changed_files(ctx.workspace, changed)
             if code_content:
                 code_section = (
                     "\n\n## Código real dos arquivos alterados\n"
+                    "Arquivos alterados na branch (o coder_output cita só os da última "
+                    "tentativa): " + ", ".join(changed) + "\n"
                     "Leia o código para verificar se a implementação atende à tarefa.\n\n"
                     + code_content
                 )
 
         user = (
             task_original
+            + pr_feedback.request_section(ctx)
             + "\nanalyst_output.json:\n```json\n" + json.dumps(analyst, ensure_ascii=False)
             + "\n```\ncoder_output.json:\n```json\n" + json.dumps(coder, ensure_ascii=False)
             + "\n```\ntest_result.json:\n```json\n" + json.dumps(test_result, ensure_ascii=False)
@@ -85,7 +89,11 @@ async def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict
             + plan_section
             + code_section
             + tree_section + cb_section
-            + "\nAvalie a completude confrontando com a TAREFA ORIGINAL, não apenas com o analyst_output."
+            + "\nAvalie a completude confrontando com a TAREFA ORIGINAL"
+            + (" somada aos ajustes solicitados no PR. O que foi pedido no PR é decisão do "
+               "usuário e NÃO é gap, mesmo que contrarie a descrição original"
+               if pr_feedback.rounds(ctx) else "")
+            + ", não apenas com o analyst_output."
         )
         # Offload só da chamada bloqueante do CLI; as emissões (add_tokens/log)
         # ficam no event loop, pois a fila do SSE não é thread-safe.

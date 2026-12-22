@@ -151,6 +151,7 @@ class RunContext:
         path = self.context_dir / name
         path.write_text(content, encoding="utf-8")
         self.run.outputs[f"_context:{name}"] = content
+        database.update_run_outputs(self.run.task_id, self.run.outputs)
         self.bus.publish({"type": "context", "name": name, "content": content})
         return path
 
@@ -183,6 +184,17 @@ class RunContext:
     def emit_run(self) -> None:
         self.bus.publish({"type": "run", "run": self._run_summary()})
         database.update_run_status(self.run.task_id, self.run.status.value, self.run.phase)
+        self.emit_card()
+
+    def card(self) -> dict[str, Any]:
+        """Dados do card no quadro: resumo da run + situação de cada etapa."""
+        return {
+            **self._run_summary(),
+            "steps": [{"id": s.id, "title": s.title, "status": s.status.value} for s in self.run.steps],
+        }
+
+    def emit_card(self) -> None:
+        global_bus.publish({"type": "run_updated", "run": self.card()})
 
     def emit_step(self, step: StepState) -> None:
         self.bus.publish({"type": "step", "step": json.loads(step.model_dump_json())})
@@ -194,6 +206,7 @@ class RunContext:
             "tokens": r.tokens, "started_at": r.started_at, "ended_at": r.ended_at,
             "model": r.model, "repo_url": r.repo_url, "base_branch": r.base_branch,
             "phase": r.phase,
+            "pr_url": (r.outputs.get("pr_result.json") or {}).get("pr_url", ""),
         }
 
     def log(self, step_id: str, level: LogLevel | str, msg: str) -> None:
@@ -213,14 +226,15 @@ class RunContext:
         if step is None:
             return
         step.status = status
-        if status == StepStatus.RUNNING and step.started_at is None:
+        active = status in (StepStatus.RUNNING, StepStatus.WAITING)
+        if active and step.started_at is None:
             step.started_at = time.time()
         if status in (StepStatus.DONE, StepStatus.ERROR, StepStatus.SKIPPED):
             step.ended_at = time.time()
         self.emit_step(step)
         database.save_step(self.run.task_id, step)
         new_phase = STEP_TO_KANBAN_PHASE.get(step_id, self.run.phase)
-        if status == StepStatus.RUNNING and new_phase != self.run.phase:
+        if active and new_phase != self.run.phase:
             old_phase = self.run.phase
             self.run.phase = new_phase
             database.update_run_status(self.run.task_id, self.run.status.value, new_phase)
@@ -230,6 +244,7 @@ class RunContext:
                 "phase": new_phase,
                 "prev_phase": old_phase,
             })
+        self.emit_card()
 
     def set_extra(self, step_id: str, extra: dict[str, Any]) -> None:
         step = self.run.step(step_id)
@@ -265,6 +280,7 @@ class RunContext:
 
     def emit_diff(self, diff_text: str) -> None:
         self.run.outputs["_diff"] = diff_text
+        database.update_run_outputs(self.run.task_id, self.run.outputs)
         self.bus.publish({"type": "diff", "diff": diff_text})
 
     def emit_ci(self, ci: dict[str, Any]) -> None:
@@ -303,7 +319,19 @@ class RunContext:
         path = run_dir / name
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         self.run.outputs[name] = data
+        database.update_run_outputs(self.run.task_id, self.run.outputs)
         return path
+
+    def _interrupt(self, step_id: str) -> None:
+        """Encerra a run a pedido do usuário, deixando a etapa atual pronta para retry."""
+        step = self.run.step(step_id)
+        if step and step.status in (StepStatus.RUNNING, StepStatus.WAITING):
+            step.extra.pop("checkpoint", None)
+            self.set_status(step_id, StepStatus.ERROR)
+        self.log(step_id, LogLevel.WARN, "Execução interrompida pelo usuário")
+        self.run.status = RunStatus.ERROR
+        self.run.ended_at = time.time()
+        self.emit_run()
 
     # ---- cleanup ao encerrar ----
     def cleanup(self) -> None:
@@ -332,13 +360,7 @@ class PipelineEngine:
             while i < len(order) and hops < max_hops:
                 hops += 1
                 if ctx.stopped:
-                    cur = ctx.run.step(order[min(i, len(order) - 1)])
-                    if cur and cur.status == StepStatus.RUNNING:
-                        ctx.set_status(cur.id, StepStatus.ERROR)
-                    ctx.log(order[min(i, len(order) - 1)], LogLevel.WARN, "Execução interrompida pelo usuário")
-                    ctx.run.status = RunStatus.ERROR
-                    ctx.run.ended_at = time.time()
-                    ctx.emit_run()
+                    ctx._interrupt(order[i])
                     return
                 step_id = order[i]
                 handler = HANDLERS.get(step_id)
@@ -349,6 +371,8 @@ class PipelineEngine:
                 if signal and signal.startswith(GOTO_PREFIX):
                     target = signal[len(GOTO_PREFIX):]
                     if target in order:
+                        if step_id == "s12":
+                            hops = 0  # rodada pedida por uma pessoa no PR, não é laço
                         i = order.index(target)
                         continue
                 if signal == STOP:
@@ -374,13 +398,7 @@ class PipelineEngine:
                 ctx.run.ended_at = time.time()
                 ctx.emit_run()
         except asyncio.CancelledError:
-            cur = ctx.run.step(order[min(i, len(order) - 1)])
-            if cur and cur.status == StepStatus.RUNNING:
-                ctx.set_status(cur.id, StepStatus.ERROR)
-            ctx.log(order[min(i, len(order) - 1)], LogLevel.WARN, "Execução interrompida pelo usuário")
-            ctx.run.status = RunStatus.ERROR
-            ctx.run.ended_at = time.time()
-            ctx.emit_run()
+            ctx._interrupt(order[min(i, len(order) - 1)])
         except Exception as exc:
             ctx.run.status = RunStatus.ERROR
             ctx.run.ended_at = time.time()
@@ -447,7 +465,7 @@ async def resume_pipeline(ctx: RunContext, step_id: str) -> None:
 
 
 def restore_runs() -> None:
-    """Restaura runs do SQLite no startup. Runs 'running' vao para 'error' (crash recovery)."""
+    """No startup, runs que estavam em execução ou aguardando aprovação vão para 'error'."""
     for row in database.list_runs(limit=500):
-        if row["status"] in ("running",):
+        if row["status"] in ("running", "waiting"):
             database.update_run_status(row["id"], "error", row.get("phase"))

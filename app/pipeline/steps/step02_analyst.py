@@ -13,6 +13,7 @@ from typing import Optional
 from app.config import settings
 from app.models import AnalystOutput, LogLevel, StepStatus
 from app.pipeline.retry import retry_agent_call
+from app.pipeline import pr_feedback
 from app.pipeline.agents.base import (
     cognitive_base_path,
     extract_json,
@@ -25,6 +26,13 @@ from app.pipeline.engine import CONTINUE, STOP, RunContext, register
 from app.processes.git_ops import workspace_tree, read_key_files
 
 AGENT = "analyst"
+
+REWORK_INSTRUCTIONS = (
+    "- `scope`: descreva o ajuste pedido e o que já está pronto e deve ser preservado.\n"
+    "- `impacted_files`: somente os arquivos que precisam mudar para atender o ajuste.\n"
+    "- `constraints`: mantenha as anteriores que continuam válidas, corrija ou remova as "
+    "que contradizem o pedido e acrescente o pedido como requisito."
+)
 
 
 
@@ -64,6 +72,7 @@ async def _run_analyst_real(ctx: RunContext) -> tuple[dict, int]:
         + tree_section
         + _key_files_section(ctx)
         + cb_section
+        + pr_feedback.rework_section(ctx, REWORK_INSTRUCTIONS)
         + "\nProduza o analyst_output.json conforme sua base cognitiva."
     )
     result = await run_agent_async(ti.model, system, user, effort=ti.effort, ctx=ctx)
@@ -79,6 +88,11 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
     ti = ctx.task_input
     ctx.set_status("s2", StepStatus.RUNNING)
     ctx.log("s2", LogLevel.INFO, f'Lendo tarefa: "{ti.title}"')
+    adjustments = pr_feedback.rounds(ctx)
+    if adjustments:
+        ctx.set_extra("s2", {"pr_round": len(adjustments)})
+        ctx.log("s2", LogLevel.WARN, f"Ajuste pedido no PR (rodada {len(adjustments)}): {adjustments[-1]}")
+        ctx.log("s2", LogLevel.INFO, "Atualizando a análise anterior com base no código já entregue")
     if getattr(ctx, "_cognitive_base", ""):
         ctx.log("s2", LogLevel.INFO, "Base cognitiva disponível — contexto do projeto injetado no prompt")
 

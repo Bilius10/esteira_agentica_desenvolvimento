@@ -25,6 +25,10 @@ Cada passo deve responder: **o que fazer, onde mexer (arquivo), como e por quê.
 - Gere um `branch_name` seguindo a convenção `feat/<slug-curto>` (kebab-case).
 - Gere um rascunho de `pr_description` em markdown (resumo + checklist dos passos).
 
+## Modo ajuste de PR
+Quando receber "Ajustes solicitados no PR", planeje **somente** os passos
+incrementais sobre o código já entregue. Não recrie o que está pronto.
+
 ## Convenção de branch
 `feat/` para feature, `fix/` para correção, `chore/` para manutenção. Slug curto,
 derivado do título, só `[a-z0-9-]`.

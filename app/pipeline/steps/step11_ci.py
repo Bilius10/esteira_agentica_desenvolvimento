@@ -4,7 +4,8 @@ Depois do PR aberto (s11), a **Validação** monitora o CI e aguarda a decisão 
 review do PR no GitHub:
 
 * **CI vermelho** → ❌ validação interrompida (run ERROR).
-* **CHANGES_REQUESTED** → pega o texto do review e relança o Agente (GOTO s7).
+* **Ajuste pedido no PR** (review ou comentário) → volta ao Analyst (GOTO s2), que
+  atualiza a análise anterior em vez de recomeçar.
 * **APPROVED** (ou aguardo encerrado) → ✅ segue para a Concluída.
 
 A **Concluída** (s13) encerra a entrega; com ``ESTEIRA_AUTO_MERGE=1`` mescla o PR.
@@ -18,6 +19,7 @@ from typing import Optional
 
 from app.config import settings
 from app.models import CiResult, LogLevel, StepStatus
+from app.pipeline import pr_feedback
 from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
 
 JOB_NAMES = ["build", "test", "lint"]
@@ -83,31 +85,49 @@ async def _ci_real(ctx: RunContext, pr: dict) -> bool:
     return final != "failure"
 
 
-def _retry_from_review(ctx: RunContext, body: str) -> Optional[str]:
-    """Monta o delta a partir do review e relança o Agente (GOTO s7)."""
-    retry_max = ctx.task_input.settings.retry_max
-    attempt = getattr(ctx, "attempt", 1)
-    if attempt >= retry_max:
-        ctx.log("s12", LogLevel.ERR,
-                f"PR reprovado e limite de tentativas ({retry_max}) atingido.")
-        ctx.set_extra("s12", {"fail_badge": True})
-        ctx.set_status("s12", StepStatus.ERROR)
-        return STOP
+# Etapas refeitas quando o PR pede ajuste (clone e Docker são reaproveitados).
+REWORK_STEPS = ["s2", "s3", "s4", "s5", "s7", "s8", "s9", "s10", "s11", "s12"]
 
-    new_attempt = attempt + 1
-    gap = body.strip() or "Ajustes solicitados no review do PR."
-    ctx.log("s12", LogLevel.WARN, "PR reprovado (CHANGES_REQUESTED) — relançando o Agente.")
-    for line in gap.splitlines():
-        if line.strip():
-            ctx.log("s12", LogLevel.INFO, f"Ajuste do review: {line.strip()[:160]}")
-    delta = {"task_id": ctx.run.task_id, "attempt": new_attempt,
-             "gaps": [gap], "source": "pr_review"}
+
+def _restart_from_review(ctx: RunContext, feedback: str, info: dict) -> str:
+    """Registra o pedido do PR e reabre a esteira no Analyst (GOTO s2)."""
+    pr_feedback.register_round(ctx, feedback, {
+        "reviews": len(info.get("reviews") or []),
+        "comments": len(info.get("comments") or []),
+    })
+    delta = {"task_id": ctx.run.task_id, "attempt": 1,
+             "gaps": [feedback], "source": "pr_review"}
     ctx.save_output("delta_task.json", delta)
-    ctx.attempt = new_attempt           # type: ignore[attr-defined]
+    ctx.attempt = 1                     # type: ignore[attr-defined]
     ctx.delta = delta                   # type: ignore[attr-defined]
-    ctx.set_extra("s12", {"retry_badge": attempt})
-    ctx.set_status("s12", StepStatus.DONE)
-    return GOTO_PREFIX + "s7"
+    for step_id in REWORK_STEPS:
+        ctx.reset_step(step_id)
+    return GOTO_PREFIX + "s2"
+
+
+def _requested_changes(info: dict, baseline: dict, handled_before: bool) -> str:
+    """Texto do que foi pedido no PR desde ``baseline``; vazio se nada novo.
+
+    O GitHub mantém CHANGES_REQUESTED até um novo review. Depois de uma rodada já
+    tratada, só um review novo conta — senão o mesmo pedido se repetiria sem fim.
+    """
+    from app.processes import github
+
+    reviews = info.get("reviews") or []
+    comments = info.get("comments") or []
+    new_reviews = reviews[baseline["reviews"]:]
+    new_comments = comments[baseline["comments"]:]
+    bodies = [e["body"].strip() for e in [*new_reviews, *new_comments] if e.get("body", "").strip()]
+    if bodies:
+        return "\n\n".join(bodies)
+
+    if handled_before:
+        requested = any(r.get("state") == "CHANGES_REQUESTED" for r in new_reviews)
+        return "Ajustes solicitados no review do PR." if requested else ""
+    if info["decision"] == "CHANGES_REQUESTED":
+        return (github.latest_change_request(reviews, comments)
+                or "Ajustes solicitados no review do PR.")
+    return ""
 
 
 async def _await_review_real(
@@ -128,12 +148,8 @@ async def _await_review_real(
     number = pr["pr_number"]
     waited = 0.0
     interval = max(1.0, settings.ci_poll_interval)
-    initial_review_count: Optional[int] = (
-        initial_counts["reviews"] if initial_counts else None
-    )
-    initial_comment_count: Optional[int] = (
-        initial_counts["comments"] if initial_counts else None
-    )
+    handled = pr_feedback.seen(ctx)
+    baseline = handled or initial_counts
     consecutive_failures = 0
     ctx.log("s12", LogLevel.INFO, "Aguardando review, comentário ou aprovação no PR...")
     while True:
@@ -173,32 +189,12 @@ async def _await_review_real(
             ctx.log("s12", LogLevel.OK, "PR aprovado no review.")
             ctx.set_status("s12", StepStatus.DONE)
             return CONTINUE
-        if info["decision"] == "CHANGES_REQUESTED":
-            return _retry_from_review(
-                ctx, github.latest_change_request(info["reviews"], info.get("comments")))
 
-        reviews = info.get("reviews") or []
-        comments = info.get("comments") or []
-        if initial_review_count is None:
-            initial_review_count = len(reviews)
-            initial_comment_count = len(comments)
-        else:
-            new_reviews = reviews[initial_review_count:]
-            new_comments = comments[initial_comment_count:]
-            feedback = ""
-            for r in reversed(new_reviews):
-                if r.get("body", "").strip():
-                    feedback = r["body"].strip()
-                    break
-            if not feedback:
-                for c in reversed(new_comments):
-                    if c.get("body", "").strip():
-                        feedback = c["body"].strip()
-                        break
-            if feedback:
-                ctx.log("s12", LogLevel.INFO,
-                        "Comentário detectado no PR — tratando como pedido de ajuste.")
-                return _retry_from_review(ctx, feedback)
+        if baseline is None:
+            baseline = {"reviews": len(info["reviews"]), "comments": len(info["comments"])}
+        feedback = _requested_changes(info, baseline, handled_before=handled is not None)
+        if feedback:
+            return _restart_from_review(ctx, feedback, info)
 
         await asyncio.sleep(interval)
 

@@ -1,458 +1,440 @@
 import * as api from './api.js';
 import { connectRunSSE, disconnectRunSSE } from './sse.js';
-import { formatElapsed, formatTime, escapeHtml, repoShortName } from './utils.js';
+import { formatElapsed, escapeHtml, repoShortName, prLink, showToast } from './utils.js';
+import { initPlanModal, openPlanModal, closePlanModal, isPlanModalOpen } from './plan-modal.js';
 
-let _containerEl = null;
-let _callbacks = {};
-let _currentTaskId = null;
-let _expanded = false;
-let _openSteps = new Set();
-let _runData = null;
-
-
-function _sanitizeLogHtml(html) {
-  if (!html) return '';
-  const tmp = document.createElement('div');
-  tmp.textContent = html;
-  let safe = tmp.innerHTML;
-  safe = safe.replace(/&lt;span class=&quot;(file|hi|ok|err)&quot;&gt;/g, '<span class="log-$1">');
-  safe = safe.replace(/&lt;\/span&gt;/g, '</span>');
-  return safe;
-}
-
-const STATUS_ICON = { pending: '\u2015', running: '\u25CF', waiting: '\u23F8', done: '\u2713', error: '\u2715', skipped: '\u2014' };
+const STATUS_ICON = { pending: '\u2015', waiting: '\u23F8', done: '\u2713', error: '\u2715', skipped: '\u2014' };
+const STATUS_LABEL = { idle: 'não iniciada', running: 'em execução', waiting: 'aguardando aprovação', done: 'concluída', error: 'erro' };
+const TYPE_LABEL = { agent: 'Agente', ui: 'UI', process: 'Processo' };
 
 const KANBAN_PHASES = [
-  { id: 'backlog', title: 'Backlog', steps: ['s1'] },
-  { id: 'ambiente', title: 'Ambiente', steps: ['s6', 's6b'] },
-  { id: 'analise', title: 'An\u00e1lise', steps: ['s2', 's3', 's4'] },
-  { id: 'aprovacao', title: 'Aprova\u00e7\u00e3o', steps: ['s5'] },
-  { id: 'desenvolvimento', title: 'Desenvolvimento', steps: ['s7'] },
-  { id: 'validacao', title: 'Valida\u00e7\u00e3o', steps: ['s8', 's9', 's10'] },
-  { id: 'entrega', title: 'Entrega', steps: ['s11', 's12'] },
-  { id: 'concluida', title: 'Conclu\u00edda', steps: ['s13'] },
+  { title: 'Backlog', steps: ['s1'] },
+  { title: 'Ambiente', steps: ['s6', 's6b'] },
+  { title: 'Análise & Planejamento', steps: ['s2', 's3', 's4'] },
+  { title: 'Aprovação', steps: ['s5'] },
+  { title: 'Desenvolvimento', steps: ['s7'] },
+  { title: 'Validação', steps: ['s8', 's9', 's10'] },
+  { title: 'Entrega', steps: ['s11', 's12'] },
+  { title: 'Concluída', steps: ['s13'] },
 ];
 
-export function initDrawer(containerEl, callbacks) {
-  _containerEl = containerEl;
-  _callbacks = callbacks;
+let _root = null;
+let _taskId = null;
+let _run = null;
+let _tab = 'steps';
+let _logFilter = '';
+let _openSteps = new Set();
+
+const $ = (sel) => _root.querySelector(sel);
+
+export function initDrawer(containerEl) {
+  _root = containerEl;
   containerEl.innerHTML = `
-    <div class="drawer-overlay" id="drawerOverlay"></div>
-    <div class="drawer" id="drawer">
-      <div class="drawer-header" id="drawerHeader"></div>
-      <div class="drawer-stats" id="drawerStats"></div>
-      <div class="drawer-steps" id="drawerSteps"></div>
-      <div class="drawer-diff" id="drawerDiff"></div>
-      <div class="drawer-artifacts" id="drawerArtifacts"></div>
-      <div class="drawer-quick-actions" id="drawerActions"></div>
+    <div class="detail" id="detail">
+      <div class="detail-header">
+        <div class="detail-info" id="detailInfo"></div>
+        <div class="detail-actions" id="detailActions"></div>
+        <button class="detail-close" id="btnCloseDetail" title="Fechar (Esc)">\u2715</button>
+      </div>
+      <div class="detail-tabs">
+        <button class="detail-tab" data-tab="steps">Etapas</button>
+        <button class="detail-tab" data-tab="logs">Logs</button>
+        <button class="detail-tab" data-tab="diff">Diff <span class="tab-count" id="diffCount"></span></button>
+      </div>
+      <div class="detail-pane" data-pane="steps">
+        <div class="detail-stats" id="detailStats"></div>
+        <div class="detail-grid">
+          <div id="detailSteps"></div>
+          <div class="detail-artifacts" id="detailArtifacts"></div>
+        </div>
+      </div>
+      <div class="detail-pane" data-pane="logs">
+        <div class="logs-toolbar">
+          <select id="logFilter"></select>
+          <span id="logTotal"></span>
+        </div>
+        <div class="logs-view" id="logsView"></div>
+      </div>
+      <div class="detail-pane" data-pane="diff" id="diffView"></div>
     </div>
   `;
-  containerEl.querySelector('#drawerOverlay').addEventListener('click', () => closeDrawer());
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && _currentTaskId) closeDrawer();
+
+  $('#btnCloseDetail').addEventListener('click', closeDrawer);
+  $('#logFilter').addEventListener('change', (e) => { _logFilter = e.target.value; renderLogs(); });
+  _root.querySelectorAll('.detail-tab').forEach(btn => {
+    btn.addEventListener('click', () => showTab(btn.dataset.tab));
   });
+  $('#detailSteps').addEventListener('click', onStepsClick);
+  $('#detailActions').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action]');
+    if (btn) runAction(btn.dataset.action);
+  });
+
+  initPlanModal((decision, feedback) => runAction(decision, feedback));
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !_taskId) return;
+    if (isPlanModalOpen()) closePlanModal();
+    else closeDrawer();
+  });
+  setInterval(tick, 1000);
 }
 
 export async function openDrawer(taskId) {
-  _currentTaskId = taskId;
-  _expanded = false;
+  _taskId = taskId;
   _openSteps = new Set();
-
-  const drawer = _containerEl.querySelector('#drawer');
-  const overlay = _containerEl.querySelector('#drawerOverlay');
-  drawer.classList.remove('expanded');
-  drawer.classList.add('open');
-  overlay.classList.add('open');
-  document.querySelector('.board')?.classList.add('drawer-open');
-
-  try {
-    const run = await api.fetchRunDetail(taskId);
-    _runData = run;
-    _openSteps = new Set();
-    if (run.steps) {
-      for (const s of run.steps) {
-        if (s.status === 'running' || s.status === 'waiting' || s.status === 'error') {
-          _openSteps.add(s.id || s.step_id);
-        }
-      }
-    }
-    renderHeader(run);
-    renderStats(run);
-    renderSteps(run);
-    renderQuickActions(run);
-    renderArtifacts(taskId);
-
-    renderDiff(run);
-
-    connectRunSSE(taskId, {
-      onStep: onStepUpdate,
-      onLog: onLogLine,
-      onRun: onRunUpdate,
-      onCheckpoint: onCheckpointEvent,
-      onContext: (data) => renderArtifacts(_currentTaskId),
-      onDiff: (diff) => _updateDiff(diff),
-    });
-  } catch (e) {
-    console.error('Failed to load run:', e);
-  }
-  if (_callbacks.onOpen) _callbacks.onOpen(taskId);
+  _logFilter = '';
+  $('#detail').classList.add('open');
+  document.body.classList.add('detail-open');
+  showTab('steps');
+  await refreshDrawer();
 }
 
 export function closeDrawer() {
-  if (!_currentTaskId) return;
+  if (!_taskId) return;
   disconnectRunSSE();
-  const drawer = _containerEl.querySelector('#drawer');
-  const overlay = _containerEl.querySelector('#drawerOverlay');
-  drawer.classList.remove('open', 'expanded');
-  overlay.classList.remove('open');
-  document.querySelector('.board')?.classList.remove('drawer-open', 'drawer-expanded');
-  if (_callbacks.onClose) _callbacks.onClose(_currentTaskId);
-  _currentTaskId = null;
-  _runData = null;
+  closePlanModal();
+  $('#detail').classList.remove('open');
+  document.body.classList.remove('detail-open');
+  _taskId = null;
+  _run = null;
 }
 
-export function toggleExpand() {
-  _expanded = !_expanded;
-  const drawer = _containerEl.querySelector('#drawer');
-  const board = document.querySelector('.board');
-  if (_expanded) {
-    drawer.classList.add('expanded');
-    board?.classList.add('drawer-expanded');
-    board?.classList.remove('drawer-open');
-  } else {
-    drawer.classList.remove('expanded');
-    board?.classList.remove('drawer-expanded');
-    board?.classList.add('drawer-open');
+/** Recarrega a run e reconecta os eventos (também usado após um retry ou reconexão). */
+export async function refreshDrawer() {
+  const taskId = _taskId;
+  if (!taskId) return;
+  let run;
+  try {
+    run = await api.fetchRunDetail(taskId);
+  } catch (e) {
+    showToast(`Não foi possível abrir a tarefa: ${e.message}`);
+    return;
+  }
+  if (taskId !== _taskId) return;
+  _run = normalizeRun(run);
+  renderHeader();
+  renderActions();
+  renderStats();
+  renderSteps();
+  renderArtifacts();
+  renderDiff();
+  renderLogs();
+
+  connectRunSSE(taskId, run.last_event_id || 0, {
+    onStep: onStepUpdate,
+    onLog: onLogLine,
+    onRun: onRunUpdate,
+    onContext: renderArtifacts,
+    onDiff: (diff) => { _run.outputs._diff = diff; renderDiff(); },
+  });
+}
+
+/** Runs lidas do banco trazem ``step_id`` e uma lista única de logs; em memória, ``id`` e logs por etapa. */
+function normalizeRun(run) {
+  const steps = (run.steps || []).map(s => {
+    const id = s.step_id || s.id;
+    const logs = s.logs || (run.logs || []).filter(l => l.step_id === id);
+    return { ...s, id, logs, extra: s.extra || {} };
+  });
+  return { ...run, steps, outputs: run.outputs || {} };
+}
+
+function showTab(tab) {
+  _tab = tab;
+  _root.querySelectorAll('.detail-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  _root.querySelectorAll('.detail-pane').forEach(p => p.classList.toggle('active', p.dataset.pane === tab));
+  if (tab === 'logs') renderLogs();
+}
+
+/* ── Cabeçalho e ações ── */
+function renderHeader() {
+  const status = _run.status || 'idle';
+  $('#detailInfo').innerHTML = `
+    <div class="detail-title">${escapeHtml(_run.title)}</div>
+    <div class="detail-meta">
+      <span class="status-badge ${status}">${STATUS_LABEL[status] || status}</span>
+      <span id="detailElapsed">${runElapsed()}</span>
+      <span>${escapeHtml(repoShortName(_run.repo_url))}</span>
+    </div>`;
+}
+
+function runElapsed() {
+  const finished = _run.status === 'done' || _run.status === 'error';
+  return formatElapsed(_run.started_at, finished ? _run.ended_at : null);
+}
+
+function renderActions() {
+  const status = _run.status || 'idle';
+  const button = (action, cls, label) => `<button class="action-btn ${cls}" data-action="${action}">${label}</button>`;
+  let html = prLink(_run.pr_url || (_run.outputs['pr_result.json'] || {}).pr_url, 'action-btn pr');
+  if (status === 'idle') html += button('start', 'primary', 'Iniciar execução');
+  if (status === 'waiting') {
+    html += button('plan', 'secondary', 'Ver plano');
+    html += button('approve', 'primary', 'Aprovar');
+  }
+  if (status === 'error') html += button('retry', 'primary', 'Tentar de novo');
+  if (status === 'running' || status === 'waiting') html += button('stop', 'danger', 'Parar');
+  $('#detailActions').innerHTML = html;
+}
+
+async function runAction(action, feedback = '') {
+  const taskId = _taskId;
+  if (!taskId) return;
+  if (action === 'plan') {
+    showPlan();
+    return;
+  }
+  $('#detailActions').querySelectorAll('button').forEach(b => { b.disabled = true; });
+  try {
+    if (action === 'start') await api.startRun(taskId);
+    if (action === 'stop') await api.stopRun(taskId);
+    if (action === 'approve' || action === 'reject') await api.resolveCheckpoint(taskId, action, feedback);
+    if (action === 'retry') {
+      const failed = _run.steps.find(s => s.status === 'error');
+      if (!failed) throw new Error('nenhuma etapa com erro para retomar');
+      await api.retryStep(taskId, failed.id);
+      await refreshDrawer();
+    }
+  } catch (e) {
+    showToast(e.message);
+    if (_run) renderActions();
   }
 }
 
-function renderHeader(run) {
-  const el = _containerEl.querySelector('#drawerHeader');
-  const status = run.status || 'idle';
-  el.innerHTML = `
-    <div class="drawer-header-info">
-      <div class="drawer-task-title">${escapeHtml(run.title)}</div>
-      <div class="drawer-task-meta">
-        <span class="status-badge ${status}">${status}</span>
-        <span>${formatElapsed(run.started_at)}</span>
-        <span>${repoShortName(run.repo_url)}</span>
-      </div>
-    </div>
-    <div class="drawer-actions">
-      <button id="btnExpand" title="Expandir">\u21D4</button>
-      <button id="btnCloseDrawer" title="Fechar">\u2715</button>
-    </div>
-  `;
-  el.querySelector('#btnExpand').addEventListener('click', toggleExpand);
-  el.querySelector('#btnCloseDrawer').addEventListener('click', closeDrawer);
+function showPlan() {
+  const checkpoint = _run.steps.map(s => s.extra.checkpoint).find(Boolean);
+  if (checkpoint) openPlanModal(checkpoint);
 }
 
-function renderStats(run) {
-  const el = _containerEl.querySelector('#drawerStats');
-  const steps = run.steps || [];
-  const done = steps.filter(s => s.status === 'done' || s.status === 'skipped').length;
-  const running = steps.filter(s => s.status === 'running').length;
-  const remaining = steps.length - done - running;
-  el.innerHTML = `
-    <div class="drawer-stat"><div class="drawer-stat-val">${done}</div><div class="drawer-stat-lbl">conclu\u00eddas</div></div>
-    <div class="drawer-stat"><div class="drawer-stat-val">${running}</div><div class="drawer-stat-lbl">ativa</div></div>
-    <div class="drawer-stat"><div class="drawer-stat-val">${remaining}</div><div class="drawer-stat-lbl">restantes</div></div>
-    <div class="drawer-stat"><div class="drawer-stat-val">${_formatTokens(run.tokens || 0)}</div><div class="drawer-stat-lbl">tokens</div></div>
-  `;
+/* ── Etapas ── */
+function renderStats() {
+  const count = (...statuses) => _run.steps.filter(s => statuses.includes(s.status)).length;
+  const done = count('done', 'skipped');
+  const active = count('running', 'waiting');
+  const stat = (value, label) => `<div class="detail-stat"><div class="detail-stat-val">${value}</div><div class="detail-stat-lbl">${label}</div></div>`;
+  $('#detailStats').innerHTML = stat(done, 'concluídas') + stat(active, 'ativa')
+    + stat(_run.steps.length - done - active, 'restantes') + stat(formatTokens(_run.tokens || 0), 'tokens');
 }
 
-function _formatTokens(n) {
+function formatTokens(n) {
   if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
   if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
   return String(n);
 }
 
-function renderSteps(run) {
-  const el = _containerEl.querySelector('#drawerSteps');
-  const steps = run.steps || [];
-  const logs = {};
-  if (run.logs) {
-    for (const l of run.logs) {
-      const sid = l.step_id || l.stepId;
-      if (sid) { (logs[sid] = logs[sid] || []).push(l); }
-    }
-  }
-  for (const s of steps) {
-    if (s.logs && s.logs.length) logs[s.id || s.step_id] = s.logs;
-  }
-
-  let html = '';
-  for (const phase of KANBAN_PHASES) {
-    const phaseSteps = steps.filter(s => phase.steps.includes(s.id || s.step_id));
-    if (!phaseSteps.length) continue;
-    const pStatus = _phaseStatus(phaseSteps);
-    const pLabel = pStatus === 'done' ? 'conclu\u00eddo' : pStatus === 'running' ? 'em andamento' : pStatus === 'error' ? 'erro' : 'aguardando';
-
-    html += `<div class="phase-row">
-      <div class="phase-dot ${pStatus}"></div>
+function renderSteps() {
+  $('#detailSteps').innerHTML = KANBAN_PHASES.map(phase => {
+    const steps = _run.steps.filter(s => phase.steps.includes(s.id));
+    if (!steps.length) return '';
+    const status = phaseStatus(steps);
+    const label = { done: 'concluído', running: 'em andamento', waiting: 'aguardando você', error: 'erro' }[status] || 'pendente';
+    return `<div class="phase-row">
+      <div class="phase-dot ${status}"></div>
       <div class="phase-name">${phase.title}</div>
       <div class="phase-line"></div>
-      <div class="phase-status">${pLabel}</div>
-    </div>`;
-
-    for (const step of phaseSteps) {
-      const sid = step.id || step.step_id;
-      const st = step.status || 'pending';
-      const isOpen = _openSteps.has(sid);
-      const stepLogs = logs[sid] || [];
-      const hasBody = stepLogs.length > 0 || (step.extra && step.extra.checkpoint);
-      const time = _stepTime(step);
-      const typeCls = step.type === 'agent' ? 'agent' : step.type === 'ui' ? 'ui' : 'process';
-      const typeLabel = step.type === 'agent' ? 'Agente' : step.type === 'ui' ? 'UI' : 'Processo';
-      const isActive = st === 'running';
-
-      let flag = '';
-      if (step.extra && step.extra.retry_badge) flag = `<span class="attempt-badge">RETRY #${step.extra.retry_badge}</span>`;
-      if (step.extra && step.extra.fail_badge) flag = `<span class="flag-fail">FALHA</span>`;
-      if (st === 'running' && step.attempt > 1) flag = `<span class="attempt-badge">attempt ${step.attempt}</span>`;
-
-      let icon = STATUS_ICON[st] || '';
-      if (st === 'running') icon = '<span class="step-spinner">\u21BB</span>';
-
-      html += `<div class="step-card ${isActive ? 'active' : ''}" data-step-id="${sid}">
-        <div class="step-card-head" data-step="${sid}">
-          <div class="step-icon ${st}">${icon}</div>
-          <div class="step-card-info">
-            <div class="step-card-title ${st === 'pending' ? 'pending' : ''}">${escapeHtml(step.title)}</div>
-            <div class="step-card-sub">${escapeHtml(step.desc || '')}</div>
-          </div>
-          <div class="step-card-right">
-            ${flag}
-            <span class="type-badge ${typeCls}">${typeLabel}</span>
-            <span class="step-time">${time}</span>
-            ${hasBody ? `<span class="step-chevron ${isOpen ? 'open' : ''}">\u25B6</span>` : '<span style="width:16px"></span>'}
-          </div>
-        </div>
-        <div class="step-card-body ${isOpen ? 'open' : ''}" id="body-${sid}">${_renderBody(step, stepLogs)}</div>
-      </div>`;
-    }
-  }
-  html += `<details class="all-logs-toggle"><summary class="all-logs-header">Ver todos os logs</summary><div class="all-logs-body" id="allLogsBody"></div></details>`;
-  el.innerHTML = html;
-  _attachStepListeners();
-  const allLogsBody = el.querySelector('#allLogsBody');
-  if (allLogsBody) {
-    let allLogs = [];
-    for (const s of steps) {
-      const sid = s.id || s.step_id;
-      const sLogs = logs[sid] || s.logs || [];
-      for (const l of sLogs) allLogs.push({ ...l, _step: sid, _title: s.title });
-    }
-    allLogsBody.innerHTML = allLogs.map(l => {
-      const level = l.level || 'INFO';
-      return `<div class="log-line"><span class="log-ts">${escapeHtml(l.ts || '')}</span><span class="log-level ${level}">${level}</span><span class="log-step-tag">${escapeHtml(l._title)}</span><span class="log-msg">${_sanitizeLogHtml(l.msg || '')}</span></div>`;
-    }).join('');
-  }
-}
-
-function _phaseStatus(steps) {
-  if (steps.some(s => s.status === 'error')) return 'error';
-  if (steps.some(s => s.status === 'running' || s.status === 'waiting')) return 'running';
-  const settled = steps.filter(s => s.status === 'done' || s.status === 'skipped');
-  if (settled.length === steps.length && steps.some(s => s.status === 'done')) return 'done';
-  return 'pending';
-}
-
-function _stepTime(step) {
-  if (!step.started_at) return '-';
-  const end = step.ended_at || (Date.now() / 1000);
-  const s = Math.round(end - step.started_at);
-  return String(Math.floor(s / 60)) + ':' + String(s % 60).padStart(2, '0');
-}
-
-function _renderBody(step, logs) {
-  let html = '';
-  if (step.extra && step.extra.checkpoint) {
-    html += _renderLogs(logs);
-    html += `<div class="cp-inline">
-      <span>\u23F8 Plano aguardando sua aprova\u00e7\u00e3o</span>
-      <button type="button" data-cp-reopen="${step.id || step.step_id}">Abrir</button>
-    </div>`;
-    return html;
-  }
-  html += _renderLogs(logs);
-  if (step.extra && step.extra.retry_banner) {
-    const b = step.extra.retry_banner;
-    const gaps = (b.gaps || []).map(g => `<li>${escapeHtml(g)}</li>`).join('');
-    html += `<div class="retry-banner"><strong>Tentativa ${b.attempt} de ${b.max}</strong><ul>${gaps}</ul></div>`;
-  }
-  return html;
-}
-
-function _renderLogs(logs) {
-  if (!logs.length) return '';
-  return logs.map(l => {
-    const level = l.level || 'INFO';
-    return `<div class="log-line">
-      <span class="log-ts">${escapeHtml(l.ts || '')}</span>
-      <span class="log-level ${level}">${level}</span>
-      <span class="log-msg">${_sanitizeLogHtml(l.msg || '')}</span>
-    </div>`;
+      <div class="phase-status">${label}</div>
+    </div>${steps.map(renderStep).join('')}`;
   }).join('');
 }
 
-function _attachStepListeners() {
-  const el = _containerEl.querySelector('#drawerSteps');
-  el.querySelectorAll('.step-card-head').forEach(h => {
-    h.addEventListener('click', (e) => {
-      if (e.target.closest('button')) return;
-      const sid = h.getAttribute('data-step');
-      if (_openSteps.has(sid)) _openSteps.delete(sid);
-      else _openSteps.add(sid);
-      if (_runData) renderSteps(_runData);
-    });
-  });
-  el.querySelectorAll('[data-cp-reopen]').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-    });
-  });
-}
-
-function renderQuickActions(run) {
-  const el = _containerEl.querySelector('#drawerActions');
-  const status = run.status || 'idle';
-  let html = '';
-  if (status === 'idle') {
-    html += `<button class="action-btn primary" data-action="start">Iniciar execu\u00e7\u00e3o</button>`;
-  } else {
-    html += `<button class="action-btn danger" data-action="stop">Parar</button>`;
+function phaseStatus(steps) {
+  for (const status of ['error', 'waiting', 'running']) {
+    if (steps.some(s => s.status === status)) return status;
   }
-  if (status === 'waiting') {
-    html += `<button class="action-btn primary" data-action="approve">Aprovar</button>`;
-    html += `<button class="action-btn secondary" data-action="reject">Rejeitar</button>`;
+  const settled = steps.every(s => s.status === 'done' || s.status === 'skipped');
+  return settled && steps.some(s => s.status === 'done') ? 'done' : 'pending';
+}
+
+function renderStep(step) {
+  const status = step.status || 'pending';
+  const { extra } = step;
+  const open = _openSteps.has(step.id);
+  const hasBody = step.logs.length > 0 || extra.retry_banner;
+
+  let flag = '';
+  if (extra.pr_round) flag = `<span class="attempt-badge">AJUSTE DO PR #${extra.pr_round}</span>`;
+  if (extra.retry_badge) flag = `<span class="attempt-badge">RETRY #${extra.retry_badge}</span>`;
+  if (extra.fail_badge) flag = '<span class="flag-fail">FALHA</span>';
+  if (status === 'running' && step.attempt > 1) flag = `<span class="attempt-badge">tentativa ${step.attempt}</span>`;
+
+  const icon = status === 'running' ? '<span class="step-spinner">\u21BB</span>' : (STATUS_ICON[status] || '');
+  return `<div class="step-card ${status === 'running' ? 'active' : ''} ${status === 'waiting' ? 'waiting' : ''} ${open ? 'open' : ''}" data-step="${step.id}">
+    <div class="step-card-head">
+      <div class="step-icon ${status}">${icon}</div>
+      <div class="step-card-info">
+        <div class="step-card-title ${status === 'pending' ? 'pending' : ''}">${escapeHtml(step.title)}</div>
+        <div class="step-card-sub">${escapeHtml(step.desc || '')}</div>
+      </div>
+      <div class="step-card-right">
+        ${extra.checkpoint ? '<button type="button" class="btn-plan" data-open-plan>Abrir plano</button>' : ''}
+        ${flag}
+        <span class="type-badge ${step.type}">${TYPE_LABEL[step.type] || TYPE_LABEL.process}</span>
+        <span class="step-time">${stepTime(step)}</span>
+        <span class="step-chevron">${hasBody ? '\u25B6' : ''}</span>
+      </div>
+    </div>
+    <div class="step-card-body">${step.logs.map(l => logLine(l)).join('')}${retryBanner(extra.retry_banner)}</div>
+  </div>`;
+}
+
+function retryBanner(banner) {
+  if (!banner) return '';
+  const gaps = (banner.gaps || []).map(g => `<li>${escapeHtml(g)}</li>`).join('');
+  return `<div class="retry-banner"><strong>Tentativa ${banner.attempt} de ${banner.max}</strong><ul>${gaps}</ul></div>`;
+}
+
+function stepTime(step) {
+  if (!step.started_at) return '-';
+  const active = step.status === 'running' || step.status === 'waiting';
+  const end = active ? Date.now() / 1000 : (step.ended_at || step.started_at);
+  const secs = Math.max(0, Math.round(end - step.started_at));
+  return Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
+}
+
+function onStepsClick(e) {
+  if (e.target.closest('[data-open-plan]')) {
+    showPlan();
+    return;
   }
-  if (status === 'error') {
-    html += `<button class="action-btn primary" data-action="retry">Retry</button>`;
+  const head = e.target.closest('.step-card-head');
+  if (!head) return;
+  const card = head.parentElement;
+  const open = card.classList.toggle('open');
+  if (open) _openSteps.add(card.dataset.step);
+  else _openSteps.delete(card.dataset.step);
+}
+
+function tick() {
+  if (!_run) return;
+  if (_run.status === 'running' || _run.status === 'waiting') $('#detailElapsed').textContent = runElapsed();
+  for (const step of _run.steps) {
+    if (step.status !== 'running' && step.status !== 'waiting') continue;
+    const el = $(`.step-card[data-step="${step.id}"] .step-time`);
+    if (el) el.textContent = stepTime(step);
   }
-  el.innerHTML = html;
-  el.querySelectorAll('button').forEach(btn => {
-    btn.addEventListener('click', () => _handleAction(btn.dataset.action));
-  });
 }
 
-function renderDiff(run) {
-  const el = _containerEl.querySelector('#drawerDiff');
-  if (!el) return;
-  const diff = (run.outputs && run.outputs._diff) || '';
-  if (!diff) { el.innerHTML = ''; return; }
-  el.innerHTML = `<details class="diff-section" open>
-    <summary class="diff-header">Diff das alterações</summary>
-    <pre class="diff-content">${_colorDiff(diff)}</pre>
-  </details>`;
+/* ── Logs ── */
+function logMessage(msg) {
+  return escapeHtml(msg).replace(
+    /&lt;span class=&quot;(file|hi|ok|err)&quot;&gt;([\s\S]*?)&lt;\/span&gt;/g,
+    '<span class="log-$1">$2</span>',
+  );
 }
 
-function _updateDiff(diffText) {
-  const el = _containerEl.querySelector('#drawerDiff');
-  if (!el) return;
-  if (_runData) { if (!_runData.outputs) _runData.outputs = {}; _runData.outputs._diff = diffText; }
-  el.innerHTML = `<details class="diff-section" open>
-    <summary class="diff-header">Diff das alterações</summary>
-    <pre class="diff-content">${_colorDiff(diffText)}</pre>
-  </details>`;
+function logLine(line, stepTitle = '') {
+  const level = line.level || 'INFO';
+  return `<div class="log-line">
+    <span class="log-ts">${escapeHtml(line.ts || '')}</span>
+    <span class="log-level ${level}">${level}</span>
+    ${stepTitle ? `<span class="log-step">${escapeHtml(stepTitle)}</span>` : ''}
+    <span class="log-msg">${logMessage(line.msg || '')}</span>
+  </div>`;
 }
 
-function _colorDiff(text) {
-  return escapeHtml(text).split('\n').map(line => {
-    if (line.startsWith('+') && !line.startsWith('+++')) return `<span class="diff-add">${line}</span>`;
-    if (line.startsWith('-') && !line.startsWith('---')) return `<span class="diff-del">${line}</span>`;
-    if (line.startsWith('@@')) return `<span class="diff-hunk">${line}</span>`;
-    return line;
-  }).join('\n');
+function renderLogs() {
+  if (!_run || _tab !== 'logs') return;
+  const withLogs = _run.steps.filter(s => s.logs.length);
+  $('#logFilter').innerHTML = '<option value="">Todas as etapas</option>'
+    + withLogs.map(s => `<option value="${s.id}">${escapeHtml(s.title)}</option>`).join('');
+  $('#logFilter').value = _logFilter;
+
+  const shown = withLogs.filter(s => !_logFilter || s.id === _logFilter);
+  const lines = shown.flatMap(s => s.logs.map(l => logLine(l, s.title)));
+  $('#logTotal').textContent = `${lines.length} linha(s)`;
+  const view = $('#logsView');
+  const follow = isAtBottom(view);
+  view.innerHTML = lines.join('') || '<div class="pane-empty">Os logs aparecem aqui quando a tarefa começar.</div>';
+  if (follow) view.scrollTop = view.scrollHeight;
 }
 
-async function renderArtifacts(taskId) {
-  const el = _containerEl.querySelector('#drawerArtifacts');
-  if (!el) return;
-  try {
-    const files = await api.fetchContextFiles(taskId);
-    if (!files || !files.length) {
-      el.innerHTML = '';
-      return;
+function isAtBottom(el) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 50;
+}
+
+/* ── Diff ── */
+function parseDiff(text) {
+  const files = [];
+  for (const line of text.split('\n')) {
+    if (line.startsWith('diff --git ') || !files.length) {
+      const match = line.match(/ b\/(.+)$/);
+      files.push({ path: match ? match[1] : 'alterações', lines: [], add: 0, del: 0, inHunk: false });
+      if (match) continue;
     }
-    let html = '<div class="artifacts-header">Artefatos gerados</div>';
-    for (const f of files) {
-      const name = f.name || 'arquivo';
-      const isJson = name.endsWith('.json');
-      let content = f.content || '';
-      if (isJson) {
-        try { content = JSON.stringify(JSON.parse(content), null, 2); } catch(e) {}
-      }
-      html += `<details class="artifact-item">
-        <summary class="artifact-name">${escapeHtml(name)}</summary>
-        <pre class="artifact-content">${escapeHtml(content)}</pre>
-      </details>`;
-    }
-    el.innerHTML = html;
-  } catch (e) {
-    el.innerHTML = '';
+    const file = files[files.length - 1];
+    if (line.startsWith('@@')) file.inHunk = true;
+    if (!file.inHunk) continue;
+    const cls = line.startsWith('@@') ? 'hunk' : line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : '';
+    if (cls === 'add') file.add += 1;
+    if (cls === 'del') file.del += 1;
+    file.lines.push(`<span class="diff-line ${cls}">${escapeHtml(line) || ' '}</span>`);
   }
+  return files;
 }
 
-function _handleAction(action) {
-  if (!_currentTaskId) return;
-  const container = document.querySelector('.drawer-quick-actions');
-  if (container) container.querySelectorAll('button').forEach(b => { b.disabled = true; b.style.opacity = '0.5'; });
-  if (action === 'start' && _callbacks.onStart) _callbacks.onStart(_currentTaskId);
-  if (action === 'stop' && _callbacks.onStop) {
-    if (container) container.innerHTML = '<span style="color:var(--warn);font-size:13px;">Parando...</span>';
-    _callbacks.onStop(_currentTaskId);
+function renderDiff() {
+  const diff = _run.outputs._diff || '';
+  const files = diff.trim() ? parseDiff(diff) : [];
+  $('#diffCount').textContent = files.length || '';
+  if (!files.length) {
+    $('#diffView').innerHTML = '<div class="pane-empty">O diff aparece aqui depois da etapa de implementação.</div>';
+    return;
   }
-  if (action === 'approve' && _callbacks.onCheckpoint) _callbacks.onCheckpoint(_currentTaskId, 'approve', '');
-  if (action === 'reject' && _callbacks.onCheckpoint) _callbacks.onCheckpoint(_currentTaskId, 'reject', '');
-  if (action === 'retry' && _callbacks.onRetry) _callbacks.onRetry(_currentTaskId);
+  $('#diffView').innerHTML = files.map(f => `<details class="diff-file" open>
+    <summary>
+      <span class="diff-path">${escapeHtml(f.path)}</span>
+      <span class="diff-add">+${f.add}</span>
+      <span class="diff-del">\u2212${f.del}</span>
+    </summary>
+    <div class="diff-lines">${f.lines.join('') || '<span class="diff-line">Sem alteração de texto</span>'}</div>
+  </details>`).join('');
 }
 
-function onStepUpdate(stepData) {
-  if (!_runData) return;
-  const sid = stepData.id || stepData.step_id;
-  const idx = _runData.steps.findIndex(s => (s.id || s.step_id) === sid);
-  if (idx >= 0) {
-    _runData.steps[idx] = { ..._runData.steps[idx], ...stepData };
+/* ── Artefatos ── */
+async function renderArtifacts() {
+  const taskId = _taskId;
+  const files = await api.fetchContextFiles(taskId).catch(() => []);
+  if (taskId !== _taskId) return;
+  const el = $('#detailArtifacts');
+  const open = new Set([...el.querySelectorAll('details[open]')].map(d => d.dataset.name));
+  el.innerHTML = files.length ? '<div class="artifacts-header">Artefatos gerados</div>' + files.map(f => `
+    <details class="artifact-item" data-name="${escapeHtml(f.name)}" ${open.has(f.name) ? 'open' : ''}>
+      <summary class="artifact-name">${escapeHtml(f.name)}</summary>
+      <pre class="artifact-content">${escapeHtml(f.content)}</pre>
+    </details>`).join('') : '';
+}
+
+/* ── Eventos ao vivo ── */
+function onStepUpdate(data) {
+  const idx = _run.steps.findIndex(s => s.id === data.id);
+  if (idx < 0) return;
+  const logsChanged = _run.steps[idx].logs.length !== data.logs.length;
+  _run.steps[idx] = data;
+  if (!_run.steps.some(s => s.extra.checkpoint)) closePlanModal();
+  renderStats();
+  renderSteps();
+  if (logsChanged) renderLogs();
+}
+
+function onLogLine({ step_id: stepId, line }) {
+  const step = _run.steps.find(s => s.id === stepId);
+  if (!step) return;
+  step.logs.push(line);
+  if (step.logs.length === 1) {
+    renderSteps();
   } else {
-    _runData.steps.push(stepData);
+    const body = $(`.step-card[data-step="${stepId}"] .step-card-body`);
+    const follow = isAtBottom(body);
+    body.insertAdjacentHTML('beforeend', logLine(line));
+    if (follow) body.scrollTop = body.scrollHeight;
   }
-  if (stepData.status === 'running' || stepData.status === 'waiting' || stepData.status === 'error') {
-    _openSteps.add(sid);
-  }
-  renderStats(_runData);
-  renderSteps(_runData);
+  renderLogs();
 }
 
-function onLogLine(data) {
-  if (!_runData) return;
-  const line = data.line || data;
-  const sid = data.step_id || line.step_id;
-  if (!sid) return;
-  const step = _runData.steps.find(s => (s.id || s.step_id) === sid);
-  if (step) {
-    if (!step.logs) step.logs = [];
-    step.logs.push(line);
-  }
-  const bodyEl = _containerEl.querySelector(`#body-${sid}`);
-  if (bodyEl && bodyEl.classList.contains('open')) {
-    const atBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 50;
-    const level = line.level || 'INFO';
-    bodyEl.insertAdjacentHTML('beforeend',
-      `<div class="log-line"><span class="log-ts">${escapeHtml(line.ts || '')}</span><span class="log-level ${level}">${level}</span><span class="log-msg">${_sanitizeLogHtml(line.msg || '')}</span></div>`
-    );
-    if (atBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
-  }
-}
-
-function onRunUpdate(runData) {
-  if (!_runData) return;
-  Object.assign(_runData, runData);
-  renderHeader(_runData);
-  renderStats(_runData);
-  renderQuickActions(_runData);
-}
-
-function onCheckpointEvent(data) {
-  renderQuickActions({ status: 'waiting' });
+function onRunUpdate(data) {
+  Object.assign(_run, data);
+  renderHeader();
+  renderActions();
+  renderStats();
 }

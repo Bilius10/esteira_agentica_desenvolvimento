@@ -24,6 +24,12 @@ Use esses dados para identificar **caminhos reais** e **padrões existentes**.
 4. Detectar **dependências** (libs, módulos, serviços externos).
 5. Registrar **restrições/constraints** (regras de negócio, limites técnicos).
 
+## Modo ajuste de PR
+Quando receber "Ajustes solicitados no PR", a tarefa já foi implementada:
+- Parta da análise anterior e do código entregue; **edite e acrescente**, não refaça.
+- Liste em `impacted_files` só o que precisa mudar para atender o ajuste.
+- O pedido do PR prevalece: remova de `constraints` o que o contradiz.
+
 ## Heurísticas de escopo
 - Prefira o menor escopo que satisfaça os critérios de aceite.
 - Um requisito que menciona "endpoint", "rota" ou "API" → camada de controllers/handlers.

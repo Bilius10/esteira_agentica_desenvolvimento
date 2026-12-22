@@ -1,76 +1,19 @@
-import { initBoard, renderBoard, moveCard, updateCard, updateNotifBadge, highlightCard, updateColumnCounts } from './board.js';
-import { initDrawer, openDrawer, closeDrawer } from './drawer.js';
-import { initForm, openForm, closeForm } from './form.js';
+import { initBoard, renderBoard, upsertCard, updateNotifBadge } from './board.js';
+import { initDrawer, openDrawer, refreshDrawer } from './drawer.js';
+import { initForm, openForm } from './form.js';
 import { connectBoardSSE } from './sse.js';
-import { fetchRuns, fetchRunDetail, fetchSummary, startRun, stopRun, resolveCheckpoint, retryStep } from './api.js';
+import { fetchRuns, fetchSummary } from './api.js';
 import { formatElapsed } from './utils.js';
 
+const RECONNECT_MS = 3000;
+let _summaryTimer = null;
+
 function init() {
-  const boardEl = document.getElementById('board');
-  const drawerContainer = document.getElementById('drawerContainer');
-  const formContainer = document.getElementById('formContainer');
+  initBoard(document.getElementById('board'), openDrawer);
+  initDrawer(document.getElementById('drawerContainer'));
+  initForm(document.getElementById('formContainer'), {});
+  syncBoard();
 
-  initBoard(boardEl, (taskId) => {
-    highlightCard(taskId);
-    openDrawer(taskId);
-  });
-
-  initDrawer(drawerContainer, {
-    onClose: (taskId) => highlightCard(null),
-    onStart: async (taskId) => {
-      await startRun(taskId);
-    },
-    onStop: async (taskId) => {
-      await stopRun(taskId);
-    },
-    onRetry: async (taskId) => {
-      const run = await fetchRunDetail(taskId);
-      const steps = run.steps || [];
-      const target = steps.find(s => s.status === 'error')
-        || steps.find(s => s.status === 'running')
-        || steps.filter(s => s.status !== 'done' && s.status !== 'skipped').pop();
-      if (!target) return;
-      const stepId = target.id || target.step_id;
-      if (!stepId) return;
-      await retryStep(taskId, stepId);
-    },
-    onCheckpoint: async (taskId, decision, feedback) => {
-      await resolveCheckpoint(taskId, decision, feedback);
-    },
-  });
-
-  initForm(formContainer, {
-    onSubmit: (result) => {
-      // Card will appear via SSE run_created
-    },
-  });
-
-  // Load initial data
-  loadBoard();
-
-  // Global SSE
-  connectBoardSSE({
-    onRunCreated: (run) => {
-      const container = document.querySelector(`#col-${run.phase || 'backlog'} .col-body`);
-      if (container) {
-        const { renderCard } = boardModule();
-        // Simpler: just reload the board
-        loadBoard();
-      } else {
-        loadBoard();
-      }
-    },
-    onPhaseChanged: ({ task_id, phase, prev_phase }) => {
-      moveCard(task_id, prev_phase, phase);
-      updateSummary();
-    },
-    onRunCompleted: ({ task_id, status }) => {
-      updateCard(task_id, { status });
-      updateSummary();
-    },
-  });
-
-  // Timer for elapsed time
   setInterval(() => {
     document.querySelectorAll('.card.running .card-time, .card.waiting .card-time').forEach(el => {
       const started = parseFloat(el.dataset.started);
@@ -78,22 +21,35 @@ function init() {
     });
   }, 1000);
 
-  // Global events
   document.getElementById('btnNewTask').addEventListener('click', () => openForm());
   document.getElementById('notifBadge')?.addEventListener('click', () => {
-    const col = document.getElementById('col-aprovacao');
-    if (col) col.scrollIntoView({ behavior: 'smooth', inline: 'start' });
+    document.getElementById('col-aprovacao')?.scrollIntoView({ behavior: 'smooth', inline: 'start' });
   });
 }
 
-async function loadBoard() {
+/** Carrega o quadro e segue os eventos a partir dali; refaz tudo se a conexão cair. */
+async function syncBoard() {
   try {
-    const { runs } = await fetchRuns({ limit: 200 });
+    const { runs, last_event_id: lastId } = await fetchRuns({ limit: 200 });
     renderBoard(runs);
     updateSummary();
+    connectBoardSSE(lastId, {
+      onRunUpdated: (run) => {
+        upsertCard(run);
+        clearTimeout(_summaryTimer);
+        _summaryTimer = setTimeout(updateSummary, 300);
+      },
+      onLost: () => setTimeout(resync, RECONNECT_MS),
+    });
   } catch (e) {
     console.error('Failed to load board:', e);
+    setTimeout(resync, RECONNECT_MS);
   }
+}
+
+function resync() {
+  syncBoard();
+  refreshDrawer();
 }
 
 async function updateSummary() {
@@ -105,11 +61,6 @@ async function updateSummary() {
   } catch (e) {
     console.error('Failed to load summary:', e);
   }
-}
-
-function boardModule() {
-  // Dynamic import reference for renderCard
-  return { renderCard: null };
 }
 
 document.addEventListener('DOMContentLoaded', init);

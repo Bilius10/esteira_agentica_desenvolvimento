@@ -214,6 +214,13 @@ def update_run_tokens(run_id: str, tokens: int) -> None:
         conn.execute("UPDATE runs SET tokens = ? WHERE id = ?", (tokens, run_id))
 
 
+def update_run_outputs(run_id: str, outputs: dict) -> None:
+    """Grava os artefatos da run (planos, diff, PR), para sobreviverem a um restart."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute("UPDATE runs SET outputs_json = ? WHERE id = ?", (_dumps(outputs), run_id))
+
+
 # ──────────────────────── escritas: steps e logs ────────────────────────
 def save_step(run_id: str, step: StepState) -> None:
     """Insere ou atualiza o estado de um step (upsert). ``step.logs`` não é gravado."""

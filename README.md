@@ -159,6 +159,11 @@ qualquer código ser escrito. Em caso de gaps ou testes vermelhos, o Reviewer
 relança o Coder em uma nova sessão (até o limite de tentativas) com um
 `delta_task.json` apontando apenas o que corrigir.
 
+Quando você pede um **ajuste no PR** (review ou comentário), a esteira volta ao
+**Analyst**. Ele recebe o pedido junto com a análise, o plano e o código já
+entregues, e atualiza a entrega em vez de recomeçar. O Reviewer também recebe o
+pedido, que prevalece sobre a descrição original da tarefa.
+
 ---
 
 ## Arquitetura

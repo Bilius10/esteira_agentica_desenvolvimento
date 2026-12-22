@@ -3,8 +3,8 @@ const BASE = '/api';
 async function _fetch(path, opts = {}) {
   const res = await fetch(BASE + path, opts);
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`API ${res.status}: ${text}`);
+    const body = await res.json().catch(() => ({}));
+    throw new Error(typeof body.detail === 'string' ? body.detail : `Erro ${res.status} no servidor`);
   }
   return res.json();
 }
@@ -48,8 +48,7 @@ export async function createRun(data) {
 }
 
 export async function startRun(taskId) {
-  const res = await fetch(`/api/runs/${taskId}/start`, { method: "POST" });
-  return res.json();
+  return _fetch(`/runs/${taskId}/start`, { method: 'POST' });
 }
 
 export async function stopRun(taskId) {
