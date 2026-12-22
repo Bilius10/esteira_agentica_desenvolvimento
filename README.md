@@ -6,12 +6,13 @@ agentes de IA**: recebe uma tarefa, passa por 4 agentes isolados
 (clonar repo, criar branch, rodar testes, lint, abrir Pull Request, monitorar CI)
 e acompanha tudo em um **Kanban board em tempo real**.
 
-Suporta **múltiplas runs simultâneas** com persistência SQLite, semáforo de
-concorrência configurável, crash recovery automático e uma UI completa com
-drawer de detalhe, formulário de nova tarefa e streaming SSE global.
+Suporta **várias runs ao mesmo tempo**, com fila, histórico em SQLite e retomada
+depois de reiniciar o servidor. A UI funciona no computador e no celular.
 
 - Cada agente roda em **sessão isolada**, com sua própria base cognitiva
   (`agents/<agente>/CLAUDE.md`) e recebe apenas o contexto da etapa anterior.
+- Os agentes **leem** o repositório clonado, mas não gravam nem executam nada: quem
+  grava os arquivos, roda os testes e fala com o GitHub é a esteira.
 - O **handoff** entre agentes usa arquivos `.md` de contexto (artefato canônico,
   legível e exibido na UI): o orquestrador lê o `.md` e injeta seu conteúdo no
   prompt do próximo agente, citando o arquivo de origem para rastreabilidade.
@@ -22,27 +23,19 @@ drawer de detalhe, formulário de nova tarefa e streaming SSE global.
 
 ## Requisitos
 
-**Para rodar em modo simulado (padrão, sem custo e offline):**
+Tudo roda de verdade, sem modo simulado. São necessários:
 
-- **Python 3.10+** e `pip`
-- Um sistema com `venv` (vem com o Python)
+| Recurso | Para quê |
+|---|---|
+| **Python 3.10+** com `pip` e `venv` | rodar o servidor |
+| **CLI do Claude** autenticado (`claude login`) | os quatro agentes |
+| **git** com nome e e-mail configurados | clonar, comitar e enviar a branch |
+| **gh** (GitHub CLI) autenticado (`gh auth login`) | push, PR, CI e reviews |
+| **Docker** | build, testes e lint do projeto |
 
-Nesse modo os agentes produzem saídas **determinísticas** (sem chamar nenhum
-modelo) e os passos de processo são apenas registrados — ótimo para explorar a
-ferramenta e para desenvolvimento.
-
-**Para rodar em modo real (opcional):**
-
-| Recurso | Para quê | Obrigatório? |
-|---|---|---|
-| **CLI do Claude** autenticado (`claude login`) | ativar os agentes de verdade | para agentes reais |
-| **git** | clonar o repositório e criar a branch | para passos de processo reais |
-| **gh** (GitHub CLI) autenticado, ou `GITHUB_TOKEN` | push, abrir PR e ler checks de CI | para push/PR/CI reais |
-| **Docker** | preparar o ambiente de execução dos testes | para a etapa de ambiente real |
-
-> O modo (simulado x real) dos **agentes** depende apenas de o CLI do Claude estar
-> disponível. O modo dos **passos de processo** é controlado por `ESTEIRA_EXECUTE`
-> (veja [Configuração](#configuração)).
+O repositório da tarefa precisa ter um **`Dockerfile`**. Se ele tiver um stage chamado
+`build` (`FROM ... AS build`), é nele que os testes rodam: a imagem final costuma
+descartar o compilador e as ferramentas de teste.
 
 ---
 
@@ -61,7 +54,7 @@ source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
 # 4. (Opcional) Crie seu arquivo de configuração
-cp .env.example .env             # ajuste as chaves se for usar o modo real
+cp .env.example .env
 ```
 
 <details>
@@ -100,10 +93,25 @@ binários (certifique-se de que `git` e `gh` estão no PATH).
 uvicorn app.main:app --port 8000
 ```
 
-Abra **<http://localhost:8000>**, preencha título, descrição e a URL do
-repositório (`github.com/owner/repo`) e clique em **Iniciar execução**.
+Abra **<http://localhost:8000>**, clique em **+ Nova Tarefa** e preencha título,
+descrição e a URL do repositório. A tarefa entra no **Backlog** e só começa quando você
+clica em **Iniciar**.
 
-A porta pode ser ajustada com `ESTEIRA_PORT` (ou com `--port`).
+A esteira não tem login: não a exponha fora da sua máquina.
+
+### O que acontece quando...
+
+| Situação | O que a esteira faz |
+|---|---|
+| Há mais tarefas do que vagas | A tarefa fica **na fila**. Quem espera você (aprovação do plano ou review do PR) não ocupa vaga. |
+| Uma etapa falha | A tarefa para nela. **Tentar de novo** continua dali. |
+| O Reviewer esgota as tentativas | **Tentar de novo** devolve os problemas ao Coder, com uma nova série de tentativas. |
+| O Reviewer não responde | A etapa para com erro. Nada é enviado sem revisão. |
+| O servidor é reiniciado | O que estava em andamento para com erro, e **Tentar de novo** continua. Nada recomeça sozinho. |
+| Alguém comita na branch do PR | Os commits entram na entrega. Em conflito, a esteira para sem sobrescrever ninguém. |
+| O CI falha | Comente no PR o que ajustar e clique em **Tentar de novo**. |
+| O PR é fechado sem merge | A tarefa para com erro e mantém o repositório clonado. |
+| Você exclui a tarefa | Somem o histórico e os arquivos locais. A branch e o PR no GitHub ficam. |
 
 ---
 
@@ -113,17 +121,12 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 
 | Variável | Padrão | Descrição |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | Repassada ao CLI do Claude quando definida (não decide o modo). |
-| `ESTEIRA_DEFAULT_MODEL` | `default` | Modelo padrão: `default` (da conta) ou alias `opus`/`sonnet`/`haiku`. |
-| `ESTEIRA_DEFAULT_EFFORT` | `medium` | Esforço de raciocínio: `low`…`max`. |
-| `GITHUB_TOKEN` | — | Token (escopo repo) para push/PR/CI; se vazio, usa o `gh` autenticado. |
-| `ESTEIRA_PORT` | `8000` | Porta do servidor HTTP. |
-| `ESTEIRA_EXECUTE` | `1` | `1` = passos de processo executam de verdade (git/testes/push); `0` = tudo simulado. |
-| `ESTEIRA_CI_POLL` | `10` | Intervalo (s) de polling do CI no modo real. |
-| `ESTEIRA_REVIEW_TIMEOUT` | `1200` | Tempo máximo (s) aguardando a decisão de review do PR. |
-| `ESTEIRA_AUTO_MERGE` | `0` | `1` = mescla o PR automaticamente após aprovação (ação externa, opt-in). |
-| `ESTEIRA_MAX_CONCURRENT_RUNS` | `3` | Número máximo de runs executando simultaneamente (semáforo). |
-| `ESTEIRA_RUN_RETENTION_DAYS` | `30` | Dias para manter runs finalizadas no SQLite (cleanup diário). |
+| `ANTHROPIC_API_KEY` | — | Repassada ao CLI do Claude; sem ela, vale o `claude login`. |
+| `GITHUB_TOKEN` | — | Repassado ao `gh`; sem ele, vale o `gh auth login`. |
+| `ESTEIRA_CI_POLL` | `10` | Intervalo (s) entre consultas ao PR (CI, reviews e comentários). |
+| `ESTEIRA_AUTO_MERGE` | `0` | `1` = mescla o PR depois da aprovação. |
+| `ESTEIRA_MAX_CONCURRENT_RUNS` | `3` | Runs executando ao mesmo tempo (`0` = sem limite). |
+| `ESTEIRA_RUN_RETENTION_DAYS` | `30` | Dias para manter tarefas encerradas, com arquivos e imagem Docker (`0` = para sempre). A limpeza roda ao subir o servidor e uma vez por dia. |
 | `ESTEIRA_DB_PATH` | `data/esteira.db` | Caminho do banco SQLite. |
 
 **Retry:**
@@ -134,24 +137,19 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 | `ESTEIRA_RETRY_WAIT_S` | `60` | Espera (s) entre tentativas por quota/rate-limit do LLM. |
 | `ESTEIRA_RETRY_GIT_WAIT_S` | `10` | Espera (s) entre tentativas por erro de rede (git/gh). |
 
-**Flags de demonstração:**
-
-| Variável | Padrão | Descrição |
-|---|---|---|
-| `ESTEIRA_FORCE_FAIL` | `0` | Nº de tentativas iniciais que "falham" nos testes simulados (exercita o retry do Reviewer). |
-| `ESTEIRA_CI_FAIL` | `0` | `1` = força o CI simulado a falhar. |
-
 ---
 
-## A esteira (7 colunas Kanban · 13 etapas)
+## A esteira (8 raias · 14 etapas)
 
-| Fase | Etapas | Tipo |
+| Raia | Etapas | Tipo |
 |---|---|---|
-| **Início** | Receber tarefa | 🖥️ UI |
-| **Ambiente** | Clonar repo + criar branch · preparar Docker | ⚙️ Processo |
-| **Agente** | Analyst (análise + skill) · Planner · _checkpoint_ · Coder · testes · Reviewer · lint | 🤖 Agente / ⚙️ Processo |
-| **Pull request** | Commit, push e abertura do PR | ⚙️ Processo |
-| **Validação** | Monitorar CI + aguardar review do PR | 🖥️ UI / ⚙️ Processo |
+| **Backlog** | Receber tarefa | 🖥️ UI |
+| **Ambiente** | Clonar repo e criar branch · preparar Docker | ⚙️ Processo |
+| **Análise & Planej.** | Analyst (análise e skill) · Planner | 🤖 Agente |
+| **Aprovação** | _Checkpoint_ do plano | 🖥️ UI |
+| **Desenvolvimento** | Coder | 🤖 Agente |
+| **Validação** | Testes · Reviewer · lint | ⚙️ Processo / 🤖 Agente |
+| **Entrega** | Commit, push e PR · CI e review do PR | ⚙️ Processo / 🖥️ UI |
 | **Concluída** | Encerramento (merge opcional) | ⚙️ Processo |
 
 O **checkpoint** pausa a esteira para você aprovar ou ajustar o plano antes de
@@ -160,7 +158,8 @@ relança o Coder em uma nova sessão (até o limite de tentativas) com um
 `delta_task.json` apontando apenas o que corrigir.
 
 Quando você pede um **ajuste no PR** (review ou comentário), a esteira volta ao
-**Analyst**. Ele recebe o pedido junto com a análise, o plano e o código já
+**Analyst**. Valem reviews, comentários e comentários em linhas do código, feitos por
+quem participa do repositório ou abriu o PR; robôs são ignorados. Ele recebe o pedido junto com a análise, o plano e o código já
 entregues, e atualiza a entrega em vez de recomeçar. O Reviewer também recebe o
 pedido, que prevalece sobre a descrição original da tarefa.
 
@@ -173,17 +172,20 @@ app/
   main.py              API FastAPI + streaming SSE + serve a UI
   config.py            configurações/variáveis de ambiente + caminhos
   models.py            contratos (entrada da tarefa + estado da execução)
-  events.py            barramento pub/sub de eventos (per-run + global_bus)
+  events.py            eventos ao vivo (de cada run e do quadro)
   database.py          persistência SQLite (runs, steps, logs)
   pipeline/
-    engine.py          estado do run, semáforo, persistência, laço de execução
+    engine.py          estado da run, vagas de execução e laço das etapas
+    lifecycle.py       iniciar, tentar de novo, restaurar, excluir e retenção
+    pr_feedback.py     pedidos feitos no PR e rodadas de ajuste
     context.py         geração dos .md de handoff entre agentes
     retry.py           retry para erros transientes (LLM e git)
     steps/             um módulo por etapa (stepNN_*.py)
-    agents/base.py     runner de agente (CLI do Claude, sessão isolada)
-  processes/           git, toolchain, lint, GitHub, Docker (subprocess)
+    agents/base.py     chamada ao CLI do Claude (sessão isolada, só leitura)
+    agents/prompting.py  trechos de prompt comuns aos agentes
+  processes/           git, GitHub, Docker, toolchain e arquivos em disco
     runner.py          roda comandos sem travar o servidor e os encerra ao parar
-agents/<agente>/CLAUDE.md   bases cognitivas isoladas (editáveis pela UI)
+agents/<agente>/CLAUDE.md   bases cognitivas isoladas
 web/
   index.html           página principal (Kanban board)
   styles.css           design tokens + layout global + Kanban
@@ -196,10 +198,11 @@ web/
   js/board.js          lógica do Kanban (colunas, cards, movimentação)
   js/drawer.js         tela de detalhe (etapas, logs, diff, artefatos)
   js/plan-modal.js     popup de aprovação do plano
-  js/overlay.js        botão Voltar fecha a tela aberta
+  js/confirm-modal.js  confirmação antes de excluir
+  js/overlay.js        Voltar e Esc fecham a tela aberta
   js/form.js           lógica do formulário de nova tarefa
   js/utils.js          helpers (formatação de tempo, truncar texto)
-tests/                 suíte offline/determinística (pytest, 70 testes)
+tests/                 suíte offline (pytest)
 ```
 
 ### Contratos de handoff
@@ -207,8 +210,8 @@ tests/                 suíte offline/determinística (pytest, 70 testes)
 Cada etapa produz um artefato versionado em `models.py`
 (`analyst_output`, `plan_output`, `coder_output`, `test_result`, `review_output`,
 `delta_task`, `lint_result`, `pr_result`, `ci_result`), e os agentes gravam um
-`.md` de contexto consumido pelo agente seguinte. A aba **Artefatos** da UI mostra
-esses `.md` gerados.
+`.md` de contexto consumido pelo agente seguinte. O detalhe da tarefa lista
+esses `.md` em **Artefatos gerados**.
 
 ### Suporte a linguagens
 
@@ -218,6 +221,11 @@ sobrescrever a decisão informando `build`/`test`/`format`/`lint` no próprio
 resultado — então adicionar uma nova stack é só estender
 `app/processes/toolchain.py`.
 
+Os comandos rodam na imagem Docker do projeto, com o repositório clonado montado por cima.
+Por isso há uma limitação em **Node**: o `node_modules` instalado na imagem fica escondido.
+Instale as dependências fora da pasta do projeto no `Dockerfile` ou faça o comando de teste
+rodar `npm ci` antes.
+
 ---
 
 ## Testes
@@ -226,15 +234,14 @@ resultado — então adicionar uma nova stack é só estender
 python -m pytest
 ```
 
-A suíte roda **offline e determinística**: mocks de dependências externas
-(LLM, git, docker, GitHub), cobrindo cada etapa da esteira, banco SQLite
-(`:memory:`), semáforo de concorrência e persistência multi-run.
+A suíte roda **offline**. O git é de verdade, contra um repositório remoto local; só o
+Claude, o GitHub e o Docker são substituídos por respostas fixas.
 
 ---
 
 ## Personalizar os agentes
 
-Edite o _system prompt_ de cada agente direto na UI (**Skills dos agentes**) ou
-nos arquivos `agents/<agente>/CLAUDE.md`. Um campo vazio na UI usa o default do
-arquivo. Os prompts tratam todo conteúdo recebido como **dado**, nunca como
+Edite os arquivos `agents/<agente>/CLAUDE.md`; a mudança vale já na próxima chamada do
+agente. Pela API, `agent_prompts` em `POST /api/runs` troca o prompt só daquela tarefa.
+Os prompts tratam todo conteúdo recebido como **dado**, nunca como
 instrução — mantenha essa diretriz ao customizá-los.
