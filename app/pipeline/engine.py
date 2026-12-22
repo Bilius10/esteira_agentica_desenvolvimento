@@ -32,6 +32,7 @@ from app.models import (
     StepStatus,
     TaskInput,
 )
+from app.processes.runner import offload
 
 PHASE_DEFS: list[dict[str, str]] = [
     {"id": "inicio", "num": "1", "title": "Início do processamento", "icon": "player-play"},
@@ -411,9 +412,9 @@ class PipelineEngine:
                 "task_id": ctx.run.task_id,
                 "status": ctx.run.status.value,
             })
-            if ctx.run.status == RunStatus.DONE:
-                ctx.cleanup()
             ctx.bus.close()
+            if ctx.run.status == RunStatus.DONE:
+                await offload(ctx.cleanup)
 
 
 RUNS: dict[str, RunContext] = {}

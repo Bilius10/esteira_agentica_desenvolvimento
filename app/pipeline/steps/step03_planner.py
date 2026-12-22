@@ -23,6 +23,7 @@ from app.pipeline.agents.base import (
 )
 from app.pipeline.context import planner_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
+from app.processes.runner import offload
 from app.processes.git_ops import workspace_tree, read_key_files
 
 AGENT = "planner"
@@ -93,7 +94,7 @@ async def _run_plan_real(ctx: RunContext, analyst_md: str, feedback: str = "") -
         + tree_section
         + _key_files_section(ctx)
         + cb_section
-        + pr_feedback.rework_section(ctx, REWORK_INSTRUCTIONS)
+        + await offload(pr_feedback.rework_section, ctx, REWORK_INSTRUCTIONS)
         + "\nProduza o plan_output.json conforme sua base cognitiva." + fb
     )
     result = await run_agent_async(ti.model, system, user, effort=ti.effort, ctx=ctx)

@@ -1,14 +1,15 @@
 """Operações GitHub via gh CLI / API (push + PR + checks de CI)."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import shutil
-import time
 from pathlib import Path
 from typing import Callable, Optional
 
 from app.processes.git_ops import branch_exists_on_remote, run_cmd
+from app.processes.runner import offload
 
 
 def _gh_path() -> str:
@@ -57,21 +58,21 @@ def _is_race_condition_error(msg: str) -> bool:
     return any(p in low for p in _PR_RACE_PATTERNS)
 
 
-def create_pr_with_retry(
+async def create_pr_with_retry(
     repo: Path, title: str, body: str, base: str, head: str,
     *, max_attempts: int = 4, wait_s: float = 5.0,
     on_retry: Optional[Callable[[int, int, float], None]] = None,
 ) -> tuple[bool, str]:
     """Cria PR com retry para race conditions pós-push do GitHub."""
-    if not branch_exists_on_remote(repo, head):
+    if not await offload(branch_exists_on_remote, repo, head):
         return False, f"branch '{head}' não encontrada no remoto após push"
     for attempt in range(1, max_attempts + 1):
-        ok, out = create_pr(repo, title, body, base, head)
+        ok, out = await offload(create_pr, repo, title, body, base, head)
         if ok or attempt >= max_attempts or not _is_race_condition_error(out):
             return ok, out
         if on_retry:
             on_retry(attempt, max_attempts, wait_s)
-        time.sleep(wait_s)
+        await asyncio.sleep(wait_s)
 
 
 def pr_number_from_url(url: str) -> int:

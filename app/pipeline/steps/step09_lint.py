@@ -13,6 +13,7 @@ from app.config import settings
 from app.models import LintResult, LogLevel, StepStatus
 from app.pipeline.engine import CONTINUE, RunContext, register
 from app.processes import toolchain
+from app.processes.runner import offload
 
 
 @register("s10")
@@ -41,10 +42,10 @@ async def lint_format(ctx: RunContext) -> Optional[str]:
         for f in files:
             if tc.get("format"):
                 ctx.log("s10", LogLevel.INFO, f"$ {' '.join(tc['format'])} {f}")
-                git_ops.run_cmd(tc["format"] + [f], cwd=ctx.workspace)
+                await offload(git_ops.run_cmd, tc["format"] + [f], cwd=ctx.workspace)
             if tc.get("lint"):
                 ctx.log("s10", LogLevel.INFO, f"$ {' '.join(tc['lint'])} {f}")
-                code, out = git_ops.run_cmd(tc["lint"] + [f], cwd=ctx.workspace)
+                code, out = await offload(git_ops.run_cmd, tc["lint"] + [f], cwd=ctx.workspace)
                 if code != 0:
                     warnings.append(out.strip()[:200])
         result = LintResult(task_id=ctx.run.task_id, toolchain=name,

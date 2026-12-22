@@ -18,6 +18,7 @@ from app.config import settings
 from app.models import LogLevel, StepStatus, TestResult
 from app.pipeline.engine import CONTINUE, RunContext, register
 from app.processes import toolchain
+from app.processes.runner import offload
 
 # Linhas que indicam a causa real de uma falha (compile/test/contexto).
 _ERROR_MARKERS = (
@@ -159,17 +160,18 @@ def _parse_test_counts(output: str) -> tuple[int, int]:
     return 0, 0
 
 
-def _run_cmd(ctx: RunContext, cmd: list[str], timeout: int = 600) -> tuple[int, str]:
+async def _run_cmd(ctx: RunContext, cmd: list[str], timeout: int = 600) -> tuple[int, str]:
     """Roda comando no Docker (se disponível) ou direto no host."""
     docker_tag = getattr(ctx, "docker_build_tag", None)
     if docker_tag and ctx.workspace:
         from app.processes import docker_ops
-        return docker_ops.run_in_container(docker_tag, cmd, cwd="/workspace", mount=ctx.workspace, timeout=timeout)
+        return await offload(docker_ops.run_in_container, docker_tag, cmd,
+                             cwd="/workspace", mount=ctx.workspace, timeout=timeout)
     from app.processes import git_ops
-    return git_ops.run_cmd(cmd, cwd=ctx.workspace, timeout=timeout)
+    return await offload(git_ops.run_cmd, cmd, cwd=ctx.workspace, timeout=timeout)
 
 
-def _real_tests(ctx: RunContext) -> TestResult:
+async def _real_tests(ctx: RunContext) -> TestResult:
     repo = ctx.workspace
     coder = ctx.run.outputs.get("coder_output.json")
     tc = toolchain.resolve(coder, repo)
@@ -192,7 +194,7 @@ def _real_tests(ctx: RunContext) -> TestResult:
     build_cmd = tc.get("build")
     if build_cmd:
         ctx.log("s8", LogLevel.INFO, f"$ {' '.join(build_cmd)}")
-        bcode, bout = _run_cmd(ctx, build_cmd, timeout=600)
+        bcode, bout = await _run_cmd(ctx, build_cmd, timeout=600)
         if bcode != 0:
             return TestResult(
                 task_id=ctx.run.task_id, status="build_error", build_ok=False,
@@ -201,7 +203,7 @@ def _real_tests(ctx: RunContext) -> TestResult:
         ctx.log("s8", LogLevel.OK, "Build OK")
 
     ctx.log("s8", LogLevel.INFO, f"$ {' '.join(tc['test'])}")
-    tcode, tout = _run_cmd(ctx, tc["test"], timeout=900)
+    tcode, tout = await _run_cmd(ctx, tc["test"], timeout=900)
     cov = toolchain.parse_coverage(tout)
 
     if tcode != 0:
@@ -259,7 +261,7 @@ async def rodar_testes(ctx: RunContext) -> Optional[str]:
         return CONTINUE
 
     ctx.log("s8", LogLevel.INFO, "Detectando toolchain...")
-    result = _real_tests(ctx)
+    result = await _real_tests(ctx)
 
     if result.status == "pass":
         ctx.log("s8", LogLevel.OK, f"{result.tests_passed} testes passaram, {result.tests_failed} falharam")

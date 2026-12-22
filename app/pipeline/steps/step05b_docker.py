@@ -14,6 +14,7 @@ from app.config import settings
 from app.models import LogLevel, StepStatus
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
 from app.processes import docker_ops
+from app.processes.runner import offload
 
 
 @register("s6b")
@@ -48,7 +49,7 @@ async def preparar_docker(ctx: RunContext) -> Optional[str]:
 
     # 1. Tentar construir o build stage (para ter ferramentas de build/test)
     ctx.log("s6b", LogLevel.INFO, f"$ docker build --target build -t {build_tag} .")
-    ok_build, out_build = docker_ops.build(ctx.workspace, build_tag, target="build")
+    ok_build, out_build = await offload(docker_ops.build, ctx.workspace, build_tag, target="build")
 
     if ok_build:
         ctx.docker_build_tag = build_tag  # type: ignore[attr-defined]
@@ -58,7 +59,7 @@ async def preparar_docker(ctx: RunContext) -> Optional[str]:
 
     # 2. Construir imagem final (runtime)
     ctx.log("s6b", LogLevel.INFO, f"$ docker build -t {tag} .")
-    ok, out = docker_ops.build(ctx.workspace, tag)
+    ok, out = await offload(docker_ops.build, ctx.workspace, tag)
     if not ok:
         last_lines = "\n".join(out.strip().splitlines()[-5:])
         ctx.log("s6b", LogLevel.ERR, f"Falha ao construir imagem Docker:\n{last_lines[:500]}")

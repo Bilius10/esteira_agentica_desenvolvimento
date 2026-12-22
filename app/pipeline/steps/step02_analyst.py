@@ -23,6 +23,7 @@ from app.pipeline.agents.base import (
 )
 from app.pipeline.context import analyst_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
+from app.processes.runner import offload
 from app.processes.git_ops import workspace_tree, read_key_files
 
 AGENT = "analyst"
@@ -72,7 +73,7 @@ async def _run_analyst_real(ctx: RunContext) -> tuple[dict, int]:
         + tree_section
         + _key_files_section(ctx)
         + cb_section
-        + pr_feedback.rework_section(ctx, REWORK_INSTRUCTIONS)
+        + await offload(pr_feedback.rework_section, ctx, REWORK_INSTRUCTIONS)
         + "\nProduza o analyst_output.json conforme sua base cognitiva."
     )
     result = await run_agent_async(ti.model, system, user, effort=ti.effort, ctx=ctx)

@@ -22,6 +22,7 @@ from app.pipeline.agents.base import (
     run_agent_async,
 )
 from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
+from app.processes.runner import offload
 from app.processes.git_ops import workspace_tree, read_changed_files
 
 AGENT = "reviewer"
@@ -67,7 +68,7 @@ async def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict
 
         # Código real dos arquivos alterados
         code_section = ""
-        changed = pr_feedback.delivered_files(ctx)
+        changed = await offload(pr_feedback.delivered_files, ctx)
         if changed and ctx.workspace and ctx.workspace.exists():
             code_content = read_changed_files(ctx.workspace, changed)
             if code_content:

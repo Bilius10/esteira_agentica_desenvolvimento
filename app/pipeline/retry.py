@@ -1,16 +1,16 @@
 """Retry para falhas transientes: quota/rate-limit do LLM e rede/git.
 
-Dois modos:
-- ``retry_agent_call``: async, usa ``asyncio.sleep`` entre tentativas — não bloqueia
-  o event loop enquanto aguarda a quota refill (pode ser minutos).
-- ``retry_git``: síncrono, usa ``time.sleep`` — adequado para erros de rede em ops
-  git/gh, onde o tempo de espera é curto (segundos) e as chamadas já bloqueavam.
+- ``retry_agent_call``: reexecuta a chamada de um agente enquanto aguarda a quota.
+- ``retry_git``: reexecuta uma operação git/gh (em uma thread) após erro de rede.
+
+Nenhum dos dois bloqueia o event loop.
 """
 from __future__ import annotations
 
 import asyncio
-import time
 from typing import Awaitable, Callable, Optional, TypeVar
+
+from app.processes.runner import offload
 
 T = TypeVar("T")
 
@@ -81,7 +81,7 @@ async def retry_agent_call(
                 raise
 
 
-def retry_git(
+async def retry_git(
     fn: Callable[[], tuple[bool, str]],
     *,
     max_attempts: int,
@@ -91,14 +91,14 @@ def retry_git(
     """Reexecuta ``fn()`` em caso de erro transiente de rede em ops git/gh.
 
     ``fn`` deve retornar ``(ok, output)`` como as funções de ``git_ops``.
-    Usa ``time.sleep`` — adequado pois as chamadas git já são bloqueantes.
+    ``fn`` roda em uma thread; ``on_retry`` roda no event loop e pode emitir logs.
     """
     ok, out = False, ""
     for attempt in range(1, max_attempts + 1):
-        ok, out = fn()
+        ok, out = await offload(fn)
         if ok or attempt >= max_attempts or not is_git_transient_error(out):
             return ok, out
         if on_retry:
             on_retry(attempt, max_attempts, wait_s)
-        time.sleep(wait_s)
+        await asyncio.sleep(wait_s)
     return ok, out

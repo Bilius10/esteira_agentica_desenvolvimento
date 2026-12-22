@@ -15,6 +15,7 @@ from app.models import LogLevel, StepStatus
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
 from app.pipeline.retry import retry_git
 from app.processes import git_ops
+from app.processes.runner import offload
 
 
 def _slug(text: str) -> str:
@@ -37,7 +38,7 @@ async def criar_branch(ctx: RunContext) -> Optional[str]:
             base = ctx.task_input.base_branch or None
             base_label = f" (branch: {base})" if base else ""
             ctx.log("s6", LogLevel.INFO, f"$ git clone {ctx.task_input.repo_url} {dest.name}{base_label}")
-            ok, out = retry_git(
+            ok, out = await retry_git(
                 lambda: git_ops.clone(ctx.task_input.repo_url, dest, branch=base),
                 max_attempts=settings.max_retries,
                 wait_s=settings.retry_git_wait_s,
@@ -53,7 +54,7 @@ async def criar_branch(ctx: RunContext) -> Optional[str]:
             ctx.workspace = dest
 
         ctx.log("s6", LogLevel.INFO, f"$ git checkout -b {branch}")
-        status, out = git_ops.checkout_new_branch(ctx.workspace, branch)
+        status, out = await offload(git_ops.checkout_new_branch, ctx.workspace, branch)
         ctx.branch_name = branch  # type: ignore[attr-defined]
         ctx.branch_status = status  # type: ignore[attr-defined]
         if status == "created":

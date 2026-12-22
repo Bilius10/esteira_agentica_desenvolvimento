@@ -21,6 +21,7 @@ from app.config import settings
 from app.models import CiResult, LogLevel, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
+from app.processes.runner import offload
 
 JOB_NAMES = ["build", "test", "lint"]
 
@@ -50,7 +51,7 @@ async def _ci_real(ctx: RunContext, pr: dict) -> bool:
     jobs: list[dict] = [{"name": n, "status": "wait", "duration_s": 0} for n in JOB_NAMES]
 
     while waited < deadline:
-        checks = github.checks_status(ctx.workspace, number)
+        checks = await offload(github.checks_status, ctx.workspace, number)
         if checks:
             no_checks_count = 0
             jobs = [{
@@ -153,7 +154,7 @@ async def _await_review_real(
     consecutive_failures = 0
     ctx.log("s12", LogLevel.INFO, "Aguardando review, comentário ou aprovação no PR...")
     while True:
-        info = github.review_decision(ctx.workspace, number)
+        info = await offload(github.review_decision, ctx.workspace, number)
         if info is None:
             consecutive_failures += 1
             if consecutive_failures >= 3:
@@ -161,15 +162,15 @@ async def _await_review_real(
                         f"gh pr view falhou {consecutive_failures}x seguidas — verificando via API direta...")
                 owner, repo = github.owner_repo(ctx.task_input.repo_url)
                 from app.processes.git_ops import run_cmd
-                code, out = run_cmd(
-                    [github._gh_path(), "api", f"repos/{owner}/{repo}/pulls/{number}",
+                code, out = await offload(
+                    run_cmd, [github._gh_path(), "api", f"repos/{owner}/{repo}/pulls/{number}",
                      "--jq", ".state"])
                 if code == 0:
                     api_state = out.strip().upper()
                     if api_state == "CLOSED":
                         from app.processes.git_ops import run_cmd as _rc
-                        code2, out2 = _rc(
-                            [github._gh_path(), "api", f"repos/{owner}/{repo}/pulls/{number}",
+                        code2, out2 = await offload(
+                            _rc, [github._gh_path(), "api", f"repos/{owner}/{repo}/pulls/{number}",
                              "--jq", ".merged"])
                         if code2 == 0 and out2.strip() == "true":
                             api_state = "MERGED"
@@ -209,7 +210,7 @@ async def validar_pr(ctx: RunContext) -> Optional[str]:
 
     initial_counts: Optional[dict] = None
     from app.processes import github as _gh
-    info = _gh.review_decision(ctx.workspace, pr["pr_number"])
+    info = await offload(_gh.review_decision, ctx.workspace, pr["pr_number"])
     if info:
         initial_counts = {
             "reviews": len(info.get("reviews") or []),
@@ -238,7 +239,7 @@ async def concluir(ctx: RunContext) -> Optional[str]:
     if settings.execute and ctx.workspace is not None and pr and settings.auto_merge:
         from app.processes import github
         ctx.log("s13", LogLevel.INFO, f"$ gh pr merge {pr['pr_number']} --merge")
-        ok, out = github.merge_pr(ctx.workspace, pr["pr_number"])
+        ok, out = await offload(github.merge_pr, ctx.workspace, pr["pr_number"])
         if ok:
             ctx.log("s13", LogLevel.OK, "PR mesclado.")
         else:

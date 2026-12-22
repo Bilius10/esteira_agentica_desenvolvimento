@@ -5,23 +5,10 @@ Usadas pelos passos de processo (criar branch, commit, push). Todas retornam
 """
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 from typing import Optional
 
-
-def run_cmd(args: list[str], cwd: Optional[Path] = None, timeout: int = 300) -> tuple[int, str]:
-    """Executa um comando e retorna (returncode, stdout+stderr)."""
-    try:
-        proc = subprocess.run(
-            args, cwd=str(cwd) if cwd else None,
-            capture_output=True, text=True, timeout=timeout,
-        )
-        return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
-    except FileNotFoundError:
-        return 127, f"comando não encontrado: {args[0]}"
-    except subprocess.TimeoutExpired:
-        return 124, f"timeout após {timeout}s: {' '.join(args)}"
+from app.processes.runner import run_cmd
 
 
 def normalize_repo_url(url: str) -> str:

@@ -24,6 +24,7 @@ from app.pipeline.context import coder_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
 from app.processes import toolchain as toolchain_mod
 from app.processes.git_ops import read_workspace_files, workspace_tree
+from app.processes.runner import offload
 
 AGENT = "coder"
 
@@ -146,8 +147,8 @@ async def codar(ctx: RunContext) -> Optional[str]:
     # mostre somente o que mudou entre tentativas, em vez de todo o arquivo como novo.
     if attempt > 1 and ctx.workspace is not None:
         from app.processes import git_ops as _git
-        _git.run_cmd(["git", "-C", str(ctx.workspace), "add", "-A"])
-        _git.run_cmd(["git", "-C", str(ctx.workspace), "commit",
+        await offload(_git.run_cmd, ["git", "-C", str(ctx.workspace), "add", "-A"])
+        await offload(_git.run_cmd, ["git", "-C", str(ctx.workspace), "commit",
                       "-m", f"wip: attempt {attempt - 1}", "--no-verify", "--allow-empty"])
 
     if planner_md:
@@ -195,8 +196,8 @@ async def codar(ctx: RunContext) -> Optional[str]:
 
     if ctx.workspace is not None:
         from app.processes import git_ops
-        git_ops.run_cmd(["git", "-C", str(ctx.workspace), "add", "-A"])
-        real_diff = git_ops.diff(ctx.workspace, staged=True)
+        await offload(git_ops.run_cmd, ["git", "-C", str(ctx.workspace), "add", "-A"])
+        real_diff = await offload(git_ops.diff, ctx.workspace, staged=True)
         ctx.emit_diff(real_diff or "\n".join(diff_parts))
     else:
         ctx.emit_diff("\n".join(diff_parts))

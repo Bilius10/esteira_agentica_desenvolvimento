@@ -166,8 +166,8 @@ def _mock_diff(workspace, staged=False):
     return "diff --git a/app/auth.py b/app/auth.py\n--- /dev/null\n+++ b/app/auth.py\n@@ -0,0 +1,2 @@\n+# JWT auth\n+def verify_token(token): pass\n"
 
 
-def _mock_create_pr(workspace, title, body, base, branch, max_attempts=4,
-                     wait_s=5.0, on_retry=None):
+async def _mock_create_pr(workspace, title, body, base, branch, max_attempts=4,
+                           wait_s=5.0, on_retry=None):
     return True, "https://github.com/acme/api/pull/42"
 
 
