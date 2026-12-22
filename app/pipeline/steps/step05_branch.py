@@ -2,8 +2,7 @@
 
 A branch é criada no Ambiente, ANTES do Agente planejar, então o nome é derivado
 do título da tarefa (``feat/<slug>``) — não do ``plan_output.json`` (que ainda não
-existe nesta altura). Em modo de execução (ESTEIRA_EXECUTE=1) clona o repo e roda
-de verdade; caso contrário, simula (log determinístico, sem efeitos).
+existe nesta altura). Clona o repo e cria a feature branch.
 """
 from __future__ import annotations
 
@@ -68,10 +67,7 @@ async def criar_branch(ctx: RunContext) -> Optional[str]:
         ctx.set_status("s6", StepStatus.ERROR)
         return STOP
 
-    # Modo simulado
-    ctx.log("s6", LogLevel.INFO, f"$ git checkout -b {branch}")
-    ctx.log("s6", LogLevel.OK, f"Branch criada: {branch}")
-    ctx.branch_name = branch  # type: ignore[attr-defined]
-    ctx.branch_status = "created"  # type: ignore[attr-defined]
-    ctx.set_status("s6", StepStatus.DONE)
-    return CONTINUE
+    # Sem execute: branch não pode ser criada
+    ctx.log("s6", LogLevel.ERR, "Execução desabilitada — branch não pode ser criada")
+    ctx.set_status("s6", StepStatus.ERROR)
+    return STOP

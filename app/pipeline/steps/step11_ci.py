@@ -8,7 +8,7 @@ review do PR no GitHub:
 * **APPROVED** (ou aguardo encerrado) → ✅ segue para a Concluída.
 
 A **Concluída** (s13) encerra a entrega; com ``ESTEIRA_AUTO_MERGE=1`` mescla o PR.
-Modo simulado: o CI progride wait→run→done e o review é auto-aprovado.
+Monitora CI real e aguarda review no GitHub.
 """
 from __future__ import annotations
 
@@ -34,46 +34,6 @@ def _bucket_to_status(check: dict) -> str:
     return "in_progress"
 
 
-async def _ci_sim(ctx: RunContext, pr: dict) -> bool:
-    """Roda o CI simulado, emitindo eventos. Retorna True se passou."""
-    branch, pr_url = pr["branch_name"], pr["pr_url"]
-    jobs = [{"name": n, "status": "wait", "duration_s": 0} for n in JOB_NAMES]
-
-    def emit(status="pending", error=None):
-        ci = {"branch_name": branch, "pr_url": pr_url, "status": status, "jobs": jobs}
-        if error:
-            ci["error"] = error
-        ctx.emit_ci(ci)
-
-    emit()
-    failed = False
-    for i, job in enumerate(jobs):
-        job["status"] = "in_progress"
-        emit()
-        await asyncio.sleep(0.4)
-        if settings.force_ci_fail and job["name"] == "test":
-            job["status"] = "failure"
-            job["duration_s"] = 7
-            failed = True
-            emit(status="failure", error={
-                "job": job["name"],
-                "log": "AssertionError: expected 200 but got 401\n  at test/auth.test.ts:42",
-            })
-            break
-        job["status"] = "success"
-        job["duration_s"] = 5 + i * 3
-        emit()
-
-    if not failed:
-        emit(status="success")
-    result = CiResult(
-        task_id=ctx.run.task_id, pr_number=pr["pr_number"],
-        status="failure" if failed else "success",
-        jobs=[{"name": j["name"], "status": j["status"], "duration_s": j["duration_s"]} for j in jobs],
-        run_url=pr_url + "/checks",
-    )
-    ctx.save_output("ci_result.json", json.loads(result.model_dump_json()))
-    return not failed
 
 
 async def _ci_real(ctx: RunContext, pr: dict) -> bool:
@@ -252,30 +212,26 @@ async def validar_pr(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s12", StepStatus.RUNNING)
 
     initial_counts: Optional[dict] = None
-    if settings.execute and ctx.workspace is not None:
-        from app.processes import github as _gh
-        info = _gh.review_decision(ctx.workspace, pr["pr_number"])
-        if info:
-            initial_counts = {
-                "reviews": len(info.get("reviews") or []),
-                "comments": len(info.get("comments") or []),
-            }
+    from app.processes import github as _gh
+    info = _gh.review_decision(ctx.workspace, pr["pr_number"])
+    if info:
+        initial_counts = {
+            "reviews": len(info.get("reviews") or []),
+            "comments": len(info.get("comments") or []),
+        }
 
-    ci_ok = await (_ci_real(ctx, pr) if (settings.execute and ctx.workspace is not None)
-                   else _ci_sim(ctx, pr))
+    if ctx.workspace is None:
+        ctx.log("s12", LogLevel.ERR, "Workspace não disponível — CI não pode ser monitorado")
+        ctx.set_status("s12", StepStatus.ERROR)
+        return STOP
+    ci_ok = await _ci_real(ctx, pr)
     if not ci_ok:
         ctx.log("s12", LogLevel.ERR, "CI falhou — validação interrompida.")
         ctx.set_extra("s12", {"fail_badge": True})
         ctx.set_status("s12", StepStatus.ERROR)
         return STOP
 
-    if settings.execute and ctx.workspace is not None:
-        return await _await_review_real(ctx, pr, initial_counts)
-
-    # Simulado: review auto-aprovado para a demo concluir.
-    ctx.log("s12", LogLevel.OK, "PR aprovado (simulado).")
-    ctx.set_status("s12", StepStatus.DONE)
-    return CONTINUE
+    return await _await_review_real(ctx, pr, initial_counts)
 
 
 @register("s13")
