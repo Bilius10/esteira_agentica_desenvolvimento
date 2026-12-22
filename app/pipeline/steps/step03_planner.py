@@ -22,7 +22,7 @@ from app.pipeline.agents.base import (
 )
 from app.pipeline.context import planner_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
-from app.processes.git_ops import workspace_tree
+from app.processes.git_ops import workspace_tree, read_key_files
 
 AGENT = "planner"
 
@@ -50,6 +50,18 @@ def _test_path_for(path: str) -> str:
 
 
 
+def _key_files_section(ctx: RunContext) -> str:
+    if not ctx.workspace or not ctx.workspace.exists():
+        return ""
+    content = read_key_files(ctx.workspace)
+    if not content:
+        return ""
+    return (
+        "\n\n## Conteúdo dos arquivos-chave\n"
+        "Leia estes arquivos para entender o projeto real e planejar com base no código existente.\n\n" + content
+    )
+
+
 def _run_plan_real(ctx: RunContext, analyst_md: str, feedback: str = "") -> tuple[dict, int]:
     ti = ctx.task_input
     system = resolve_system_prompt(AGENT, getattr(ctx, "_agent_prompts", None))
@@ -71,6 +83,7 @@ def _run_plan_real(ctx: RunContext, analyst_md: str, feedback: str = "") -> tupl
         "## Contexto do Analyst (origem: analyst_context.md)\n\n"
         + analyst_md
         + tree_section
+        + _key_files_section(ctx)
         + cb_section
         + "\nProduza o plan_output.json conforme sua base cognitiva." + fb
     )

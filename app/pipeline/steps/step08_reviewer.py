@@ -21,7 +21,7 @@ from app.pipeline.agents.base import (
     run_agent,
 )
 from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
-from app.processes.git_ops import workspace_tree
+from app.processes.git_ops import workspace_tree, read_changed_files
 
 AGENT = "reviewer"
 
@@ -46,12 +46,46 @@ async def _decide(ctx: RunContext, analyst: dict, coder: dict, test_result: dict
         if ctx.workspace and ctx.workspace.exists():
             tree = workspace_tree(ctx.workspace)
             tree_section = f"\n\n## Estrutura real do repositório\n```\n{tree}\n```"
+        # Task original para validação cruzada
+        ti = ctx.task_input
+        task_original = (
+            "## Tarefa original (fonte primária — valide contra isto)\n"
+            f"**Título:** {ti.title}\n"
+            f"**Descrição:** {ti.description}\n"
+        )
+
+        # Plano aprovado
+        plan = ctx.run.outputs.get("plan_output.json", {})
+        plan_section = ""
+        if plan:
+            plan_section = (
+                "\n\nplan_output.json:\n```json\n"
+                + json.dumps(plan, ensure_ascii=False)
+                + "\n```"
+            )
+
+        # Código real dos arquivos alterados
+        code_section = ""
+        changed = coder.get("files_changed", []) + coder.get("tests_written", [])
+        if changed and ctx.workspace and ctx.workspace.exists():
+            code_content = read_changed_files(ctx.workspace, changed)
+            if code_content:
+                code_section = (
+                    "\n\n## Código real dos arquivos alterados\n"
+                    "Leia o código para verificar se a implementação atende à tarefa.\n\n"
+                    + code_content
+                )
+
         user = (
-            "analyst_output.json:\n```json\n" + json.dumps(analyst, ensure_ascii=False)
+            task_original
+            + "\nanalyst_output.json:\n```json\n" + json.dumps(analyst, ensure_ascii=False)
             + "\n```\ncoder_output.json:\n```json\n" + json.dumps(coder, ensure_ascii=False)
             + "\n```\ntest_result.json:\n```json\n" + json.dumps(test_result, ensure_ascii=False)
-            + "\n```" + tree_section + cb_section
-            + "\nAvalie a completude conforme sua base cognitiva."
+            + "\n```"
+            + plan_section
+            + code_section
+            + tree_section + cb_section
+            + "\nAvalie a completude confrontando com a TAREFA ORIGINAL, não apenas com o analyst_output."
         )
         # Offload só da chamada bloqueante do CLI; as emissões (add_tokens/log)
         # ficam no event loop, pois a fila do SSE não é thread-safe.
