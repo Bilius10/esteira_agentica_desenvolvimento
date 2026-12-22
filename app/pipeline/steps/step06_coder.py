@@ -186,7 +186,9 @@ async def codar(ctx: RunContext) -> Optional[str]:
                 ),
             )
             if not files:
-                files, pr = _simulate_coder(ctx, plan)
+                ctx.log("s7", LogLevel.ERR, "LLM não retornou arquivos — implementação não gerada")
+                ctx.set_status("s7", StepStatus.ERROR)
+                return STOP
         except Exception as exc:
             ctx.log("s7", LogLevel.ERR, f"Falha no LLM ({exc}) — implementação não gerada")
             ctx.set_status("s7", StepStatus.ERROR)
