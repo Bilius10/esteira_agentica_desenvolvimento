@@ -4,6 +4,7 @@ import { connectRunSSE, disconnectRunSSE } from './sse.js';
 import { clickOnKeys, formatElapsed, escapeHtml, repoShortName, prLink, showToast } from './utils.js';
 import { initPlanModal, openPlanModal, closePlanModal, clearPlanDraft } from './plan-modal.js';
 import { confirmAction } from './confirm-modal.js';
+import { openEditForm } from './form.js';
 
 const RECONNECT_MS = 3000;
 
@@ -198,7 +199,10 @@ function renderActions() {
   const { status, queued } = _run;
   const button = (action, cls, label) => `<button class="action-btn ${cls}" data-action="${action}">${label}</button>`;
   let html = prLink(_run.pr_url || (_run.outputs['pr_result.json'] || {}).pr_url, 'action-btn pr');
-  if (status === 'idle' && !queued) html += button('start', 'primary', 'Iniciar execução');
+  if (status === 'idle' && !queued) {
+    html += button('start', 'primary', 'Iniciar execução');
+    html += button('edit', 'secondary', 'Editar');
+  }
   if (status === 'waiting') {
     html += button('plan', 'secondary', 'Ver plano');
     html += button('approve', 'primary', 'Aprovar');
@@ -218,6 +222,20 @@ function renderActions() {
 async function runAction(action, feedback = '') {
   const taskId = _taskId;
   if (!taskId) return;
+  if (action === 'edit') {
+    const input = _run && _run.outputs['task_input.json'];
+    if (!input) {
+      showToast('Não foi possível carregar os dados desta tarefa para edição');
+      return;
+    }
+    openEditForm(taskId, input, () => {
+      if (taskId === _taskId) {
+        showToast('Tarefa atualizada');
+        refreshDrawer();
+      }
+    });
+    return;
+  }
   if (action === 'plan') {
     showPlan();
     return;

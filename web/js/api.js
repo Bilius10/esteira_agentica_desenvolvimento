@@ -41,6 +41,14 @@ export async function createRun(data) {
   });
 }
 
+export async function updateRun(taskId, data) {
+  return _fetch(`/runs/${taskId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
+
 export async function startRun(taskId) {
   return _fetch(`/runs/${taskId}/start`, { method: 'POST' });
 }

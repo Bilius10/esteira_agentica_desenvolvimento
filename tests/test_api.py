@@ -1,10 +1,24 @@
 """Rotas da API: erros claros e dados do quadro."""
+import json
+from types import SimpleNamespace
+
 import pytest
 from fastapi.testclient import TestClient
 
+import app.config as app_config
+from app import database
 from app.main import app
 from app.models import RunStatus
+from app.pipeline import lifecycle
+from app.pipeline.engine import RUNS, get_run
 from tests.conftest import make_ctx
+
+EDIT = {
+    "title": "Busca v2", "description": "nova desc", "repo_url": "github.com/c/d",
+    "base_branch": "develop", "model": "opus", "effort": "high",
+    "cognitive_base_url": "https://base",
+    "settings": {"retry_max": 5, "checkpoint_enabled": False, "lint_enabled": False},
+}
 
 
 @pytest.fixture
@@ -40,3 +54,100 @@ def test_resumo_conta_so_o_que_esta_ativo(client):
         ctx.run.status = status
         ctx.emit_run()
     assert client.get("/api/runs/summary").json() == {"active": 2, "awaiting": 1, "total": 4}
+
+
+# ── edição de run não iniciada ──
+def test_editar_run_parada_atualiza_tudo(client):
+    body = {"title": "Busca", "description": "x", "repo_url": "github.com/a/b",
+            "agent_prompts": {"coder": "skill custom"}}
+    run_id = client.post("/api/runs", json=body).json()["task_id"]
+
+    response = client.put(f"/api/runs/{run_id}", json=EDIT)
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "task_id": run_id}
+
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert (detail["title"], detail["model"], detail["repo_url"], detail["base_branch"]) == (
+        "Busca v2", "opus", "github.com/c/d", "develop")
+    assert detail["status"] == "idle" and detail["phase"] == "backlog"
+    saved_input = detail["outputs"]["task_input.json"]
+    assert saved_input["title"] == "Busca v2"
+    assert saved_input["description"] == "nova desc"
+    assert saved_input["effort"] == "high"
+    assert saved_input["cognitive_base_url"] == "https://base"
+    assert saved_input["task_id"] == run_id
+    assert saved_input["agent_prompts"] == {"coder": "skill custom"}
+
+    row = database.get_run(run_id)
+    assert row["title"] == "Busca v2"
+    assert row["task_input"]["title"] == "Busca v2"
+    assert row["task_input"]["base_branch"] == "develop"
+    assert row["phase"] == "backlog"
+
+    ctx = get_run(run_id)
+    assert ctx.task_input.settings.retry_max == 5
+    assert ctx.task_input.settings.checkpoint_enabled is False
+
+    artifact = app_config.RUNS_DIR / run_id / "task_input.json"
+    assert json.loads(artifact.read_text(encoding="utf-8"))["title"] == "Busca v2"
+
+    response = client.put(f"/api/runs/{run_id}", json={**EDIT, "agent_prompts": {"coder": "outra"}})
+    assert response.status_code == 200
+    assert get_run(run_id).task_input.agent_prompts == {"coder": "outra"}
+
+
+def test_edicao_sobrevive_ao_reinicio(client):
+    run_id = make_ctx().run.task_id
+    assert client.put(f"/api/runs/{run_id}", json=EDIT).status_code == 200
+
+    RUNS.clear()
+    lifecycle.restore_runs()
+
+    ctx = get_run(run_id)
+    assert ctx is not None
+    assert ctx.task_input.title == "Busca v2"
+    assert ctx.run.title == "Busca v2"
+    assert ctx.run.base_branch == "develop"
+    assert ctx.task_input.base_branch == "develop"
+    assert ctx.run.status == RunStatus.IDLE
+
+
+def _assert_edit_conflict(client, ctx, original_title):
+    response = client.put(f"/api/runs/{ctx.run.task_id}", json=EDIT)
+    assert response.status_code == 409 and response.json()["detail"]
+    assert database.get_run(ctx.run.task_id)["title"] == original_title
+    assert ctx.task_input.title == original_title
+
+
+def test_editar_fora_de_hora_responde_409(client):
+    for status in (RunStatus.RUNNING, RunStatus.WAITING, RunStatus.ERROR):
+        ctx = make_ctx()
+        ctx.run.status = status
+        _assert_edit_conflict(client, ctx, "Adicionar auth JWT")
+
+    queued = make_ctx()
+    queued.queued = True
+    _assert_edit_conflict(client, queued, "Adicionar auth JWT")
+
+    running_task = make_ctx()
+    running_task.task = SimpleNamespace(done=lambda: False)
+    _assert_edit_conflict(client, running_task, "Adicionar auth JWT")
+
+
+def test_editar_run_inexistente_responde_404(client):
+    assert client.put("/api/runs/nao-existe", json=EDIT).status_code == 404
+
+
+def test_editar_com_corpo_invalido_responde_422(client):
+    ctx = make_ctx()
+    run_id = ctx.run.task_id
+    without_description = {k: v for k, v in EDIT.items() if k != "description"}
+    invalid_bodies = (
+        {**EDIT, "title": ""},
+        {**EDIT, "settings": {**EDIT["settings"], "retry_max": 11}},
+        without_description,
+    )
+    for body in invalid_bodies:
+        assert client.put(f"/api/runs/{run_id}", json=body).status_code == 422
+        assert database.get_run(run_id)["title"] == "Adicionar auth JWT"
+        assert get_run(run_id).run.title == "Adicionar auth JWT"
