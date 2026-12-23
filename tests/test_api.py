@@ -11,6 +11,7 @@ from app.main import app
 from app.models import RunStatus
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS, get_run
+from app.processes import attachments
 from tests.conftest import make_ctx
 
 EDIT = {
@@ -151,3 +152,178 @@ def test_editar_com_corpo_invalido_responde_422(client):
         assert client.put(f"/api/runs/{run_id}", json=body).status_code == 422
         assert database.get_run(run_id)["title"] == "Adicionar auth JWT"
         assert get_run(run_id).run.title == "Adicionar auth JWT"
+
+
+# ── anexos ──
+def _upload(client, run_id, *files):
+    return client.post(
+        f"/api/runs/{run_id}/attachments",
+        files=[("files", (name, data, "application/octet-stream")) for name, data in files],
+    )
+
+
+def _attachments_dir(run_id):
+    return app_config.RUNS_DIR / run_id / "attachments"
+
+
+def test_enviar_anexos_grava_em_disco_no_banco_e_no_artefato(client):
+    run_id = make_ctx().run.task_id
+    response = client.post(f"/api/runs/{run_id}/attachments", files=[
+        ("files", ("notas.md", b"# oi", "text/markdown")),
+        ("files", ("tela.png", b"\x89PNG", "image/png")),
+    ])
+    assert response.status_code == 200
+    names = ["notas.md", "tela.png"]
+    assert response.json() == {"ok": True, "attachments": names}
+
+    folder = _attachments_dir(run_id)
+    assert (folder / "notas.md").read_bytes() == b"# oi"
+    assert (folder / "tela.png").read_bytes() == b"\x89PNG"
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert detail["outputs"]["task_input.json"]["attachments"] == names
+    assert database.get_run_full(run_id)["task_input"]["attachments"] == names
+    artifact = app_config.RUNS_DIR / run_id / "task_input.json"
+    assert json.loads(artifact.read_text(encoding="utf-8"))["attachments"] == names
+    assert get_run(run_id).task_input.attachments == names
+
+
+def test_nome_do_anexo_e_limpo_e_nao_sobrescreve(client):
+    run_id = make_ctx().run.task_id
+    response = _upload(client, run_id, ("../../etc/passwd", b"x"), ("notas.md", b"1"))
+    assert response.json()["attachments"] == ["passwd", "notas.md"]
+    response = _upload(client, run_id, ("notas.md", b"2"))
+    assert response.json()["attachments"] == ["passwd", "notas.md", "notas (2).md"]
+
+    folder = _attachments_dir(run_id)
+    assert (folder / "passwd").read_bytes() == b"x"
+    assert (folder / "notas.md").read_bytes() == b"1"
+    assert (folder / "notas (2).md").read_bytes() == b"2"
+    assert sorted(p.name for p in folder.iterdir()) == ["notas (2).md", "notas.md", "passwd"]
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("../../etc/passwd", "passwd"),
+    ("C:\\Users\\x\\nota.txt", "nota.txt"),
+    (".env", "env"),
+    ("  a\x00b\u202e.md  ", "ab.md"),
+])
+def test_sanitize_name(raw, expected):
+    assert attachments.sanitize_name(raw, []) == expected
+
+
+@pytest.mark.parametrize("raw", ["", ".", "..", "a/..", "/", "..."])
+def test_nome_invalido_e_recusado_com_400(raw):
+    with pytest.raises(attachments.AttachmentError) as err:
+        attachments.sanitize_name(raw, [])
+    assert err.value.status_code == 400
+
+
+def test_nome_longo_preserva_extensao_e_duplicatas_sao_numeradas():
+    name = attachments.sanitize_name("a" * 300 + ".md", [])
+    assert len(name) == 120 and name.endswith(".md")
+    assert attachments.sanitize_name("notas.md", ["notas.md", "notas (2).md"]) == "notas (3).md"
+
+
+def test_limites_de_anexos_respondem_400_e_413_sem_gravar(client, monkeypatch):
+    run_id = make_ctx().run.task_id
+
+    monkeypatch.setattr(app_config.settings, "attachments_max_files", 1)
+    response = _upload(client, run_id, ("a.md", b"1"), ("b.md", b"2"))
+    assert response.status_code == 400 and "1" in response.json()["detail"]
+    assert not _attachments_dir(run_id).exists()
+    assert get_run(run_id).task_input.attachments == []
+
+    monkeypatch.setattr(app_config.settings, "attachments_max_files", 10)
+    monkeypatch.setattr(app_config.settings, "attachments_max_file_bytes", 3)
+    response = _upload(client, run_id, ("notas.md", b"# oi"))
+    assert response.status_code == 413 and response.json()["detail"]
+    assert not _attachments_dir(run_id).exists()
+    assert get_run(run_id).task_input.attachments == []
+    assert database.get_run(run_id)["task_input"]["attachments"] == []
+
+
+def test_limite_total_considera_os_anexos_ja_gravados(client, monkeypatch):
+    run_id = make_ctx().run.task_id
+    monkeypatch.setattr(app_config.settings, "attachments_max_total_bytes", 5)
+    assert _upload(client, run_id, ("a.md", b"123")).status_code == 200
+    response = _upload(client, run_id, ("b.md", b"123"))
+    assert response.status_code == 413
+    assert not (_attachments_dir(run_id) / "b.md").exists()
+    assert get_run(run_id).task_input.attachments == ["a.md"]
+
+
+def test_anexos_de_run_inexistente_respondem_404(client):
+    assert _upload(client, "nao-existe", ("a.md", b"x")).status_code == 404
+    assert client.delete("/api/runs/nao-existe/attachments/a.md").status_code == 404
+
+
+def test_anexos_fora_de_hora_respondem_409(client):
+    running = make_ctx()
+    lifecycle.add_attachments(running, [("a.md", b"x")])
+    running.run.status = RunStatus.RUNNING
+    running.emit_run()
+
+    queued = make_ctx()
+    lifecycle.add_attachments(queued, [("a.md", b"x")])
+    queued.queued = True
+
+    for ctx in (running, queued):
+        run_id = ctx.run.task_id
+        response = _upload(client, run_id, ("b.md", b"y"))
+        assert response.status_code == 409 and response.json()["detail"]
+        response = client.delete(f"/api/runs/{run_id}/attachments/a.md")
+        assert response.status_code == 409 and response.json()["detail"]
+        assert ctx.task_input.attachments == ["a.md"]
+        assert (_attachments_dir(run_id) / "a.md").exists()
+        assert not (_attachments_dir(run_id) / "b.md").exists()
+
+
+def test_excluir_anexo_apaga_arquivo_e_nome(client):
+    run_id = make_ctx().run.task_id
+    _upload(client, run_id, ("a.md", b"1"), ("b.md", b"2"))
+
+    response = client.delete(f"/api/runs/{run_id}/attachments/a.md")
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "attachments": ["b.md"]}
+    assert not (_attachments_dir(run_id) / "a.md").exists()
+    assert (_attachments_dir(run_id) / "b.md").exists()
+    assert database.get_run(run_id)["task_input"]["attachments"] == ["b.md"]
+    artifact = app_config.RUNS_DIR / run_id / "task_input.json"
+    assert json.loads(artifact.read_text(encoding="utf-8"))["attachments"] == ["b.md"]
+
+    response = client.delete(f"/api/runs/{run_id}/attachments/a.md")
+    assert response.status_code == 404 and response.json()["detail"] == "anexo não encontrado"
+
+
+def test_editar_textos_mantem_os_anexos(client):
+    run_id = make_ctx().run.task_id
+    _upload(client, run_id, ("notas.md", b"# oi"))
+    assert client.put(f"/api/runs/{run_id}", json=EDIT).status_code == 200
+    assert get_run(run_id).task_input.attachments == ["notas.md"]
+    assert database.get_run(run_id)["task_input"]["attachments"] == ["notas.md"]
+    assert (_attachments_dir(run_id) / "notas.md").exists()
+
+
+def test_anexos_sobrevivem_ao_reinicio(client):
+    run_id = make_ctx().run.task_id
+    _upload(client, run_id, ("notas.md", b"# oi"), ("tela.png", b"\x89PNG"))
+
+    RUNS.clear()
+    lifecycle.restore_runs()
+
+    assert get_run(run_id).task_input.attachments == ["notas.md", "tela.png"]
+
+
+def test_excluir_run_apaga_os_anexos(client):
+    run_id = make_ctx().run.task_id
+    _upload(client, run_id, ("notas.md", b"# oi"))
+    assert _attachments_dir(run_id).exists()
+    assert client.delete(f"/api/runs/{run_id}").status_code == 200
+    assert not (app_config.RUNS_DIR / run_id).exists()
+
+
+def test_health_expoe_os_limites_de_anexos(client):
+    limits = client.get("/api/health").json()["attachments"]
+    assert limits["max_files"] == app_config.settings.attachments_max_files
+    assert limits["max_file_bytes"] == app_config.settings.attachments_max_file_bytes
+    assert limits["max_total_bytes"] == app_config.settings.attachments_max_total_bytes

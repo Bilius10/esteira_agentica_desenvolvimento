@@ -8,6 +8,10 @@ let _containerEl = null;
 let _editTaskId = null;
 let _onSaved = null;
 let _draft = null;
+let _pendingFiles = [];      // File[] escolhidos e ainda não enviados
+let _savedAttachments = [];  // nomes já gravados na run em edição
+let _draftFiles = null;      // _pendingFiles da Nova Tarefa enquanto o formulário edita uma run
+let _limits = null;          // limites de anexos do servidor (/api/health)
 
 export function initForm(containerEl) {
   _containerEl = containerEl;
@@ -79,6 +83,11 @@ export function initForm(containerEl) {
             </div>
           </div>
           <div class="field">
+            <label class="field-label" for="fFiles">Anexos (opcional)</label>
+            <input type="file" id="fFiles" multiple class="file-input">
+            <ul class="attach-list" id="fFileList"></ul>
+          </div>
+          <div class="field">
             <label class="field-label" for="fCogBase">Base Cognitiva (URL opcional)</label>
             <input type="url" id="fCogBase" placeholder="https://...">
           </div>
@@ -99,6 +108,18 @@ export function initForm(containerEl) {
   overlay.addEventListener('click', (e) => {
     if (e.target === overlay) closeForm();
   });
+
+  const fileInput = containerEl.querySelector('#fFiles');
+  fileInput.addEventListener('change', () => {
+    _addPendingFiles(fileInput.files);
+    fileInput.value = '';
+    _renderFiles();
+  });
+
+  // Limites para validar antes do envio; sem eles, o servidor continua validando.
+  api.fetchHealth()
+    .then((health) => { _limits = health?.attachments || null; })
+    .catch(() => {});
 }
 
 export function openForm() {
@@ -109,7 +130,10 @@ export function openForm() {
 
 /** Abre o formulário em modo edição, preenchido com o ``task_input`` de uma run não iniciada. */
 export function openEditForm(taskId, taskInput, onSaved) {
-  if (_editTaskId === null) _draft = _readValues();
+  if (_editTaskId === null) {
+    _draft = _readValues();
+    _draftFiles = _pendingFiles;
+  }
   _editTaskId = taskId;
   _onSaved = onSaved;
   _clearErrors();
@@ -126,6 +150,9 @@ export function openEditForm(taskId, taskInput, onSaved) {
     fLint: String(settings.lint_enabled ?? true),
     fCogBase: taskInput.cognitive_base_url || '',
   });
+  _pendingFiles = [];
+  _savedAttachments = [...(taskInput.attachments || [])];
+  _renderFiles();
   _setMode(true);
   _containerEl.querySelector('#newTaskModal').classList.add('open');
   _containerEl.querySelector('#fTitle').focus();
@@ -147,6 +174,10 @@ function _leaveEditMode() {
   _containerEl.querySelectorAll('option[data-extra]').forEach(o => o.remove());
   if (_draft) _writeValues(_draft);
   _draft = null;
+  _pendingFiles = _draftFiles || [];
+  _draftFiles = null;
+  _savedAttachments = [];
+  _renderFiles();
   _editTaskId = null;
   _onSaved = null;
   _setMode(false);
@@ -187,6 +218,93 @@ function _ensureOption(select, value) {
   select.appendChild(option);
 }
 
+// ── anexos ──
+function _addPendingFiles(fileList) {
+  for (const file of fileList) {
+    const repeated = _pendingFiles.some(f => f.name === file.name && f.size === file.size);
+    if (!repeated) _pendingFiles = [..._pendingFiles, file];
+  }
+}
+
+function _formatSize(bytes) {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+/** Item da lista de anexos. Nomes vêm do usuário: só ``textContent``, nunca HTML. */
+function _fileItem(name, detail, onRemove) {
+  const item = document.createElement('li');
+  item.className = 'attach-item';
+  const nameEl = document.createElement('span');
+  nameEl.className = 'attach-name';
+  nameEl.textContent = name;
+  nameEl.title = name;
+  const sizeEl = document.createElement('span');
+  sizeEl.className = 'attach-size';
+  sizeEl.textContent = detail;
+  const removeBtn = document.createElement('button');
+  removeBtn.type = 'button';
+  removeBtn.className = 'attach-remove';
+  removeBtn.textContent = '✕';
+  removeBtn.title = 'Remover anexo';
+  removeBtn.setAttribute('aria-label', `Remover ${name}`);
+  removeBtn.addEventListener('click', onRemove);
+  item.append(nameEl, sizeEl, removeBtn);
+  return item;
+}
+
+function _renderFiles() {
+  const list = _containerEl.querySelector('#fFileList');
+  list.replaceChildren();
+  for (const name of _savedAttachments) {
+    list.appendChild(_fileItem(name, 'enviado', () => _removeSaved(name)));
+  }
+  for (const file of _pendingFiles) {
+    list.appendChild(_fileItem(file.name, _formatSize(file.size), () => {
+      _pendingFiles = _pendingFiles.filter(f => f !== file);
+      _renderFiles();
+    }));
+  }
+}
+
+async function _removeSaved(name) {
+  const taskId = _editTaskId;
+  if (taskId === null) return;
+  try {
+    const result = await api.deleteAttachment(taskId, name);
+    if (_editTaskId !== taskId) return;
+    _savedAttachments = [...(result.attachments || [])];
+    _renderFiles();
+  } catch (e) {
+    _showFooterError(`Erro: ${e.message}`);
+  }
+}
+
+/** Confere os limites do servidor antes de enviar; marca o campo quando algum estoura. */
+function _validateFiles() {
+  if (!_limits) return true;
+  let msg = '';
+  const count = _savedAttachments.length + _pendingFiles.length;
+  const tooBig = _pendingFiles.find(f => f.size > _limits.max_file_bytes);
+  const total = _pendingFiles.reduce((sum, f) => sum + f.size, 0);
+  if (count > _limits.max_files) {
+    msg = `Máximo de ${_limits.max_files} anexo(s) por tarefa`;
+  } else if (tooBig) {
+    msg = `${tooBig.name} passa do limite de ${_formatSize(_limits.max_file_bytes)} por arquivo`;
+  } else if (total > _limits.max_total_bytes) {
+    msg = `Os anexos passam do limite total de ${_formatSize(_limits.max_total_bytes)}`;
+  }
+  if (!msg) return true;
+  const field = _containerEl.querySelector('#fFiles').closest('.field');
+  field.classList.add('error');
+  const errEl = document.createElement('div');
+  errEl.className = 'error-msg';
+  errEl.textContent = msg;
+  _containerEl.querySelector('#fFileList').after(errEl);
+  return false;
+}
+
 function resetForm() {
   _clearErrors();
   _containerEl.querySelector('#fTitle').value = '';
@@ -199,11 +317,25 @@ function resetForm() {
   _containerEl.querySelector('#fCheckpoint').value = 'true';
   _containerEl.querySelector('#fLint').value = 'true';
   _containerEl.querySelector('#fCogBase').value = '';
+  _pendingFiles = [];
+  _savedAttachments = [];
+  _renderFiles();
 }
 
 function _clearErrors() {
   _containerEl.querySelectorAll('.field.error').forEach(f => f.classList.remove('error'));
   _containerEl.querySelectorAll('.error-msg').forEach(m => m.remove());
+}
+
+function _showFooterError(text) {
+  const footer = _containerEl.querySelector('.ntd-footer');
+  let errEl = footer.querySelector('.error-msg');
+  if (!errEl) {
+    errEl = document.createElement('div');
+    errEl.className = 'error-msg';
+    footer.prepend(errEl);
+  }
+  errEl.textContent = text;
 }
 
 function validateForm() {
@@ -244,7 +376,9 @@ function collectFormData() {
 }
 
 async function submitForm() {
-  if (!validateForm()) return;
+  const fieldsOk = validateForm();
+  const filesOk = _validateFiles();
+  if (!fieldsOk || !filesOk) return;
   const editId = _editTaskId;
   const onSaved = _onSaved;
   const btn = _containerEl.querySelector('#formSubmit');
@@ -253,22 +387,35 @@ async function submitForm() {
   try {
     if (editId !== null) {
       await api.updateRun(editId, collectFormData());
+      const files = _pendingFiles;
+      if (files.length) {
+        const result = await api.uploadAttachments(editId, files);
+        if (_editTaskId === editId) {
+          _pendingFiles = [];
+          _savedAttachments = [...(result.attachments || [])];
+          _renderFiles();
+        }
+      }
       if (_editTaskId === editId) closeForm();   // o hide restaura o rascunho de Nova Tarefa
       onSaved?.();
     } else {
-      await api.createRun(collectFormData());
+      const { task_id } = await api.createRun(collectFormData());
+      const files = _pendingFiles;
+      if (files.length) {
+        try {
+          await api.uploadAttachments(task_id, files);
+        } catch (e) {
+          // A tarefa já existe: limpar o formulário evita que um novo clique a duplique.
+          resetForm();
+          _showFooterError(`Tarefa criada, mas os anexos não foram enviados: ${e.message}. Edite a tarefa para anexar de novo.`);
+          return;
+        }
+      }
       resetForm();
       closeForm();
     }
   } catch (e) {
-    const footer = _containerEl.querySelector('.ntd-footer');
-    let errEl = footer.querySelector('.error-msg');
-    if (!errEl) {
-      errEl = document.createElement('div');
-      errEl.className = 'error-msg';
-      footer.prepend(errEl);
-    }
-    errEl.textContent = `Erro: ${e.message}`;
+    _showFooterError(`Erro: ${e.message}`);
   } finally {
     btn.disabled = false;
     btn.textContent = _submitLabel();

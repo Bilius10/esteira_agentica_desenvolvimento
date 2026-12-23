@@ -63,6 +63,17 @@ class Settings:
     # Multi-run: caminho do banco SQLite das runs (':memory:' é aceito em testes).
     db_path: str = os.environ.get("ESTEIRA_DB_PATH", "").strip() or str(DATA_DIR / "esteira.db")
 
+    # Anexos: nº máximo de arquivos anexados a uma tarefa.
+    attachments_max_files: int = int(os.environ.get("ESTEIRA_ATTACHMENTS_MAX_FILES", "10") or "10")
+    # Anexos: tamanho máximo de cada arquivo, em bytes (o ambiente informa em MB).
+    attachments_max_file_bytes: int = int(
+        float(os.environ.get("ESTEIRA_ATTACHMENTS_MAX_FILE_MB", "10") or "10") * 1024 * 1024)
+    # Anexos: soma máxima dos arquivos de uma tarefa, em bytes (o ambiente informa em MB).
+    attachments_max_total_bytes: int = int(
+        float(os.environ.get("ESTEIRA_ATTACHMENTS_MAX_TOTAL_MB", "25") or "25") * 1024 * 1024)
+    # Anexos: total de caracteres dos anexos de texto colocados no prompt dos agentes.
+    attachments_prompt_chars: int = int(os.environ.get("ESTEIRA_ATTACHMENTS_PROMPT_CHARS", "20000") or "20000")
+
 
 settings = Settings()
 

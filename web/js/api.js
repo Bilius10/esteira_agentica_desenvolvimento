@@ -11,6 +11,10 @@ async function _fetch(path, opts = {}) {
   return res.json();
 }
 
+export async function fetchHealth() {
+  return _fetch('/health');
+}
+
 export async function fetchRuns(filters = {}) {
   const p = new URLSearchParams();
   if (filters.status) p.set('status', filters.status);
@@ -47,6 +51,17 @@ export async function updateRun(taskId, data) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   });
+}
+
+/** Envia anexos em multipart. O navegador define o Content-Type com o boundary. */
+export async function uploadAttachments(taskId, files) {
+  const fd = new FormData();
+  for (const file of files) fd.append('files', file, file.name);
+  return _fetch(`/runs/${taskId}/attachments`, { method: 'POST', body: fd });
+}
+
+export async function deleteAttachment(taskId, name) {
+  return _fetch(`/runs/${taskId}/attachments/${encodeURIComponent(name)}`, { method: 'DELETE' });
 }
 
 export async function startRun(taskId) {

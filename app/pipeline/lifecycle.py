@@ -11,7 +11,7 @@ from app import config, database
 from app.events import global_bus, now_ts
 from app.models import LogLevel, LogLine, RunStatus, StepStatus, TaskInput, TaskInputRequest
 from app.pipeline.engine import ORDER, RUNS, WAIT_MARKS, PipelineEngine, RunContext
-from app.processes import git_ops, storage
+from app.processes import attachments, git_ops, storage
 from app.processes.runner import offload
 
 logger = logging.getLogger("esteira")
@@ -45,6 +45,21 @@ def retry(ctx: RunContext) -> str:
     return failed.id
 
 
+# ──────────────────────────── editar (backlog) ────────────────────────────
+def _ensure_editable(ctx: RunContext) -> None:
+    """Só uma run parada no backlog (``idle``), fora de execução e da fila, pode mudar."""
+    if ctx.active or ctx.queued or ctx.run.status != RunStatus.IDLE:
+        raise RunConflict("esta tarefa já foi iniciada e não pode mais ser editada")
+
+
+def _save_input(ctx: RunContext, new_input: TaskInput) -> None:
+    """Grava os dados de entrada em memória, no banco e no artefato ``task_input.json``."""
+    ctx.task_input = new_input
+    database.save_run(ctx.run, new_input)  # sem phase: continua no backlog e mantém created_at
+    ctx.save_output("task_input.json", json.loads(new_input.model_dump_json()))
+    ctx.emit_run()
+
+
 def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
     """Edita os dados de entrada de uma run que nunca foi iniciada.
 
@@ -54,8 +69,7 @@ def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
     A edição vale em memória, no banco e no artefato ``task_input.json``, e por isso
     continua valendo depois de reiniciar o servidor.
     """
-    if ctx.active or ctx.queued or ctx.run.status != RunStatus.IDLE:
-        raise RunConflict("esta tarefa já foi iniciada e não pode mais ser editada")
+    _ensure_editable(ctx)
 
     data = req.model_dump()
     if not data["agent_prompts"]:
@@ -64,17 +78,40 @@ def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
         data["attachments"] = list(ctx.task_input.attachments)
     new_input = TaskInput(**data, task_id=ctx.run.task_id)
 
-    ctx.task_input = new_input
     run = ctx.run
     run.title = new_input.title
     run.model = new_input.model
     run.repo_url = new_input.repo_url
     run.base_branch = new_input.base_branch
 
-    database.save_run(run, new_input)  # sem phase: continua no backlog e mantém created_at
-    ctx.save_output("task_input.json", json.loads(new_input.model_dump_json()))
-    ctx.emit_run()
+    _save_input(ctx, new_input)
     return new_input
+
+
+def add_attachments(ctx: RunContext, files: list[tuple[str, bytes]]) -> list[str]:
+    """Grava anexos na run parada no backlog e devolve a lista completa de nomes.
+
+    Lança ``RunConflict`` fora do backlog e ``attachments.AttachmentError`` quando um
+    nome ou limite é recusado; nesse caso nada é gravado.
+    """
+    _ensure_editable(ctx)
+    current = list(ctx.task_input.attachments)
+    names = attachments.save(ctx.run.task_id, current, files)
+    all_names = current + names
+    _save_input(ctx, ctx.task_input.model_copy(update={"attachments": all_names}))
+    return all_names
+
+
+def remove_attachment(ctx: RunContext, name: str) -> bool:
+    """Remove um anexo da run parada no backlog. Retorna False se o nome não existe."""
+    _ensure_editable(ctx)
+    current = list(ctx.task_input.attachments)
+    if name not in current:
+        return False
+    attachments.remove(ctx.run.task_id, name)
+    remaining = [n for n in current if n != name]
+    _save_input(ctx, ctx.task_input.model_copy(update={"attachments": remaining}))
+    return True
 
 
 # ──────────────────────────── reinício do servidor ────────────────────────────

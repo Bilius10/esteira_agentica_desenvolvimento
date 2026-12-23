@@ -6,6 +6,7 @@ validação e buscamos a base cognitiva, se foi informada.
 """
 from __future__ import annotations
 
+import html
 from typing import Optional
 
 import httpx
@@ -60,7 +61,9 @@ async def receber_tarefa(ctx: RunContext) -> Optional[str]:
         f"lint={'on' if s.lint_enabled else 'off'} · retry_max={s.retry_max}",
     )
     if ti.attachments:
-        ctx.log("s1", LogLevel.INFO, f"{len(ti.attachments)} arquivo(s) de contexto anexado(s)")
+        # O nome vem do usuário e o log é exibido como HTML: por isso o escape.
+        names = ", ".join(f'<span class="file">{html.escape(n)}</span>' for n in ti.attachments)
+        ctx.log("s1", LogLevel.INFO, f"{len(ti.attachments)} arquivo(s) de contexto anexado(s): {names}")
 
     if ti.cognitive_base_url:
         ctx.log("s1", LogLevel.INFO, f'Carregando base cognitiva: <span class="file">{ti.cognitive_base_url}</span>')

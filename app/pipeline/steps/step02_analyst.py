@@ -12,7 +12,7 @@ from app.models import AnalystOutput, LogLevel, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.agents.base import cognitive_base_path, resolve_system_prompt
 from app.pipeline.agents.prompting import (
-    call_agent, cognitive_base_section, key_files_section, tree_section,
+    attachments_section, call_agent, cognitive_base_section, key_files_section, tree_section,
 )
 from app.pipeline.context import analyst_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
@@ -34,6 +34,7 @@ async def _analyze(ctx: RunContext) -> AnalystOutput:
     data = await call_agent(
         ctx, "s2", AGENT,
         "task_input.json:\n```json\n" + json.dumps(task, indent=2, ensure_ascii=False) + "\n```"
+        + await offload(attachments_section, ctx)
         + tree_section(ctx)
         + key_files_section(ctx)
         + cognitive_base_section(ctx)
