@@ -12,13 +12,21 @@
   /* Abaixo de 16px o iOS aplica zoom ao focar o campo */
   .field input, .field textarea, .field select, .plan-footer textarea { font-size: 16px; }
 
-  /* Topo */
-  .topbar { height: 60px; padding: 0 12px; gap: 8px; }
+  /* Topo: logo + [aviso] + Repositórios (ícone) + "+ Nova Tarefa".
+     Sem o aviso cabe numa linha em 360–375px; com o aviso visível os botões descem
+     juntos para uma segunda linha (flex-wrap), sem rolagem lateral. */
+  .topbar { height: auto; min-height: 60px; padding: 8px 12px; gap: 8px; flex-wrap: wrap; }
+  .logo { font-size: 15px; }
   .sep, .run-counter, .notif-text { display: none; }
-  .topbar-right { gap: 8px; }
-  .btn-repo { padding: 0 12px; }
+  .topbar-right { gap: 6px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+  .notif-badge { padding: 0 10px; }
+  .btn-new { padding: 0 12px; white-space: nowrap; }
+  /* Um só botão de repositórios, em ícone de 44px: o cadastro abre pelo painel da
+     lista ("+ Cadastrar repositório") e pelo atalho do formulário de tarefa. */
+  #btnNewRepo { display: none; }
+  .btn-repo { width: 44px; padding: 0; }
   .btn-repo .label-long { display: none; }
-  .btn-repo .label-short { display: inline; }
+  .btn-repo-icon { display: block; }
 
   /* Repositórios: painel e campo do formulário */
   .link-btn { padding: 0 8px; }
@@ -29,10 +37,11 @@
 
   /* Quadro: raias empilhadas, só as que têm tarefa */
   .board { flex-direction: column; gap: 16px; padding: 12px; min-height: calc(100vh - 60px); overflow-x: visible; }
-  .column { flex: none; width: 100%; min-width: 0; max-width: none; scroll-margin-top: 68px; }
+  /* O topo pode ter duas linhas (com o aviso visível): a raia não fica por baixo dele. */
+  .column { flex: none; width: 100%; min-width: 0; max-width: none; scroll-margin-top: 100px; }
   .column:not(:has(.card)) { display: none; }
   .board:not(:has(.card))::before {
-    content: 'Nenhuma tarefa por aqui. Cadastre um repositório e toque em "+ Nova Tarefa".';
+    content: 'Nenhuma tarefa por aqui. Cadastre um repositório em "Repositórios" e toque em "+ Nova Tarefa".';
     padding: 64px 24px;
     text-align: center;
     color: var(--muted);

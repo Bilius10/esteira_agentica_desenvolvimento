@@ -208,6 +208,10 @@
 
 /* ── Repositórios: botões do topo ── */
 .btn-repo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   padding: 8px 14px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -215,12 +219,14 @@
   color: var(--text);
   font-family: var(--font-body);
   font-size: 13px;
+  white-space: nowrap;
   cursor: pointer;
   transition: border-color 0.2s;
 }
 .btn-repo:hover { border-color: var(--line); }
 .btn-repo.dashed { border-style: dashed; }
-.btn-repo .label-short { display: none; }
+/* O ícone só aparece no celular, onde o botão fica sem texto (o nome vem do aria-label). */
+.btn-repo-icon { display: none; flex-shrink: 0; }
 
 /* ── Repositórios: painel ── */
 .repo-modal { z-index: 55; }   /* acima do formulário (50), abaixo da confirmação (65) */
