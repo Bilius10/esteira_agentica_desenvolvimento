@@ -87,3 +87,42 @@ export async function retryRun(taskId) {
 export async function deleteRun(taskId) {
   return _fetch(`/runs/${taskId}`, { method: 'DELETE' });
 }
+
+// ── repositórios cadastrados ──
+
+/** Lista os repositórios cadastrados: ``{ repos }``. */
+export async function fetchRepos() {
+  return _fetch('/repos');
+}
+
+/** Confere no GitHub, sem cadastrar, se o repositório existe e aceita escrita. */
+export async function verifyRepo(url) {
+  return _fetch('/repos/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+}
+
+export async function createRepo(data) {
+  return _fetch('/repos', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
+
+export async function updateRepo(repoId, data) {
+  return _fetch(`/repos/${repoId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
+
+export async function deleteRepo(repoId) {
+  return _fetch(`/repos/${repoId}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+  });
+}

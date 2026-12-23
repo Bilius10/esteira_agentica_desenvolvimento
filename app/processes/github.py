@@ -1,4 +1,4 @@
-"""Operações GitHub via gh CLI: abrir PR, ler CI, reviews e comentários."""
+"""Operações GitHub via gh CLI: consultar repositórios, abrir PR, ler CI, reviews e comentários."""
 from __future__ import annotations
 
 import asyncio
@@ -32,6 +32,16 @@ def _gh_path() -> str:
 
 def _gh(repo: Path, *args: str) -> tuple[int, str]:
     return run_cmd([_gh_path(), *args], cwd=repo)
+
+
+# ──────────────────────────── consultar repositório ────────────────────────────
+def repo_api(owner: str, name: str) -> tuple[int, str]:
+    """Consulta ``repos/<dono>/<repo>`` na API do GitHub. Retorna (código, saída).
+
+    Roda sem clone (``cwd=None``) e com dono e nome explícitos, sem os placeholders
+    ``{owner}/{repo}`` do gh, que dependem de um repositório local.
+    """
+    return run_cmd([_gh_path(), "api", f"repos/{owner}/{name}"], cwd=None, timeout=30)
 
 
 # ──────────────────────────── abrir e mesclar ────────────────────────────

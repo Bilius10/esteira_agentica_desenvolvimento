@@ -1,7 +1,8 @@
 """Modelos de dados da esteira.
 
-Inclui o contrato de entrada (``task_input.json``, produzido pela task-01) e os
-modelos de estado de execução/etapa usados pela UI de acompanhamento.
+Inclui o contrato de entrada (``task_input.json``, produzido pela task-01), os
+modelos dos repositórios cadastrados e os modelos de estado de execução/etapa
+usados pela UI de acompanhamento.
 
 Os contratos de handoff entre agentes (analyst_output, plan_output, ...) são
 adicionados nos módulos de cada etapa à medida que a esteira é construída.
@@ -54,6 +55,9 @@ class TaskInputRequest(BaseModel):
     description: str = Field(..., min_length=1)
     attachments: list[str] = Field(default_factory=list)
     repo_url: str = Field(..., min_length=1)
+    # Repositório cadastrado ao qual a tarefa pertence. Opcional: registros antigos e o
+    # fluxo só por ``repo_url`` continuam valendo.
+    repo_id: Optional[int] = None
     base_branch: str = "main"
     model: str = "default"
     effort: str = "medium"
@@ -66,6 +70,38 @@ class TaskInput(TaskInputRequest):
     """``task_input.json`` — contrato de saída da task-01."""
 
     task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+
+
+# ─── repositórios cadastrados ───
+class RepoDefaults(BaseModel):
+    """Padrões aplicados às tarefas novas de um repositório (cada tarefa guarda uma cópia)."""
+
+    base_branch: str = ""   # vazio = usar a branch padrão do GitHub no cadastro
+    model: str = "default"
+    effort: str = "medium"
+    checkpoint_enabled: bool = True
+    lint_enabled: bool = True
+    retry_max: int = Field(3, ge=1, le=10)
+    cognitive_base_url: str = ""
+
+
+class RepoVerifyRequest(BaseModel):
+    """Corpo de ``POST /api/repos/verify``."""
+
+    url: str = Field(..., min_length=1)
+
+
+class RepoCreateRequest(RepoDefaults):
+    """Corpo de ``POST /api/repos``."""
+
+    url: str = Field(..., min_length=1)
+
+
+class RepoUpdateRequest(RepoDefaults):
+    """Corpo de ``PUT /api/repos/{id}``.
+
+    Sem ``url``: ela fica só leitura depois do cadastro, para não desvincular tarefas.
+    """
 
 
 # ──────────────────── contratos de handoff (agentes) ────────────────────
@@ -227,6 +263,7 @@ class RunState(BaseModel):
     ended_at: Optional[float] = None
     model: str = "default"
     repo_url: str = ""
+    repo_id: Optional[int] = None        # repositório cadastrado vinculado
     base_branch: str = "main"
     phase: str = "backlog"
     outputs: dict[str, Any] = Field(default_factory=dict)  # artefatos JSON de handoff

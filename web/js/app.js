@@ -1,7 +1,8 @@
 import { initBoard, renderBoard, upsertCard, removeCard, updateNotifBadge } from './board.js';
 import { initDrawer, openDrawer, runDeleted } from './drawer.js';
-import { initForm, openForm } from './form.js';
+import { initForm, openForm, reloadRepos } from './form.js';
 import { initConfirmModal } from './confirm-modal.js';
+import { initRepoForm, openRepoCreate, openRepoList } from './repo-form.js';
 import { connectBoardSSE } from './sse.js';
 import { fetchRuns, fetchSummary } from './api.js';
 import { formatElapsed } from './utils.js';
@@ -14,6 +15,10 @@ function init() {
   initDrawer(document.getElementById('drawerContainer'));
   initForm(document.getElementById('formContainer'));
   initConfirmModal();
+  initRepoForm(document.getElementById('repoContainer'), {
+    // Recarrega o select do formulário; quem acabou de cadastrar já volta com o repo escolhido.
+    onChanged: (repo, action) => reloadRepos(action === 'created' ? repo.id : null),
+  });
   syncBoard();
 
   setInterval(() => {
@@ -24,6 +29,8 @@ function init() {
   }, 1000);
 
   document.getElementById('btnNewTask').addEventListener('click', () => openForm());
+  document.getElementById('btnNewRepo').addEventListener('click', () => openRepoCreate());
+  document.getElementById('btnRepoList').addEventListener('click', () => openRepoList());
   document.getElementById('notifBadge').addEventListener('click', () => {
     document.getElementById('col-aprovacao')?.scrollIntoView({ behavior: 'smooth', inline: 'start' });
   });

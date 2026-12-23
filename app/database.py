@@ -1,13 +1,16 @@
-"""Persistência SQLite das runs da esteira.
+"""Persistência SQLite dos repositórios cadastrados e das runs da esteira.
 
-Camada de dados do multi-run (fase 1): guarda runs, steps e logs em um banco
-SQLite usando apenas ``sqlite3`` da stdlib, sem ORM. Há uma única conexão
+Camada de dados do multi-run: guarda repositórios (``repos``), runs, steps e logs em
+um banco SQLite usando apenas ``sqlite3`` da stdlib, sem ORM. Há uma única conexão
 compartilhada (``check_same_thread=False``), protegida por um ``Lock`` para uso
 seguro pelas threads do engine. As escritas usam ``with conn:`` (commit/rollback).
 
 Enums são gravados como string (``.value``) e campos JSON são desserializados
 na leitura. Os upserts usam ``INSERT ... ON CONFLICT DO UPDATE`` — nunca
 ``INSERT OR REPLACE``, que apagaria steps e logs em cascata.
+
+A coluna ``runs.repo_id`` (vínculo da tarefa com o repositório) é criada por uma
+migração idempotente em ``init_db``: bancos antigos ganham a coluna sem recriar tabelas.
 """
 from __future__ import annotations
 
@@ -29,6 +32,18 @@ _lock = threading.Lock()
 _FINAL_STATUSES = (RunStatus.DONE.value, RunStatus.ERROR.value)
 
 _SECONDS_PER_DAY = 86400
+
+# Padrões das tarefas de um repositório (colunas editáveis de ``repos``).
+_REPO_DEFAULTS: dict[str, Any] = {
+    "base_branch": "main",
+    "model": "default",
+    "effort": "medium",
+    "checkpoint_enabled": True,
+    "lint_enabled": True,
+    "retry_max": 3,
+    "cognitive_base_url": "",
+}
+_REPO_BOOL_FIELDS = ("checkpoint_enabled", "lint_enabled")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -73,6 +88,23 @@ CREATE TABLE IF NOT EXISTS logs (
     created_at REAL DEFAULT (strftime('%s', 'now'))
 );
 
+-- slug = 'dono/repo' em minúsculas (chave única); url = forma canônica.
+CREATE TABLE IF NOT EXISTS repos (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug               TEXT NOT NULL UNIQUE,
+    full_name          TEXT NOT NULL,
+    url                TEXT NOT NULL,
+    base_branch        TEXT NOT NULL DEFAULT 'main',
+    model              TEXT NOT NULL DEFAULT 'default',
+    effort             TEXT NOT NULL DEFAULT 'medium',
+    checkpoint_enabled INTEGER NOT NULL DEFAULT 1,
+    lint_enabled       INTEGER NOT NULL DEFAULT 1,
+    retry_max          INTEGER NOT NULL DEFAULT 3,
+    cognitive_base_url TEXT NOT NULL DEFAULT '',
+    created_at         REAL NOT NULL,
+    updated_at         REAL
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
 CREATE INDEX IF NOT EXISTS idx_runs_phase ON runs(phase);
 CREATE INDEX IF NOT EXISTS idx_steps_run ON steps(run_id);
@@ -83,12 +115,20 @@ CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);
 
 
 # ──────────────────────────── infraestrutura ────────────────────────────
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    """Acrescenta a coluna à tabela só se ela ainda não existir (migração idempotente)."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def init_db(db_path: str | None = None) -> sqlite3.Connection:
     """Abre (ou reabre) a conexão única e garante o schema.
 
     ``db_path`` tem precedência sobre ``settings.db_path``; ``':memory:'`` é
     aceito (útil em testes). O diretório pai é criado quando necessário e uma
     conexão já aberta é fechada antes, permitindo reinicializar o banco.
+    Bancos antigos ganham a coluna ``runs.repo_id`` sem perder dados.
     """
     global _conn
     path = db_path or settings.db_path
@@ -102,6 +142,10 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(_SCHEMA)
+        with conn:
+            # O índice fica fora do _SCHEMA: num banco antigo a coluna ainda não existe lá.
+            _ensure_column(conn, "runs", "repo_id", "INTEGER REFERENCES repos(id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_repo ON runs(repo_id)")
         _conn = conn
     return conn
 
@@ -142,8 +186,9 @@ def save_run(
     """Insere ou atualiza uma run (upsert).
 
     Preserva ``created_at``, a ``phase`` (quando ``phase`` não é informada), o
-    ``task_input_json`` (quando ``task_input`` não é informado) e as linhas
-    filhas em ``steps`` e ``logs``. Na inserção, a phase padrão é ``'backlog'``.
+    ``task_input_json`` (quando ``task_input`` não é informado), o ``repo_id`` já
+    gravado (quando ``run.repo_id`` é ``None``) e as linhas filhas em ``steps`` e
+    ``logs``. Na inserção, a phase padrão é ``'backlog'``.
     """
     task_input_json = task_input.model_dump_json() if task_input is not None else None
     params = (
@@ -160,6 +205,7 @@ def save_run(
         run.started_at,
         run.ended_at,
         run.started_at or time.time(),
+        run.repo_id,
         phase,
     )
     conn = _get_conn()
@@ -168,14 +214,15 @@ def save_run(
             """
             INSERT INTO runs (id, title, status, phase, model, repo_url, base_branch,
                               tokens, task_input_json, outputs_json, started_at,
-                              ended_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              ended_at, created_at, repo_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 status = excluded.status,
                 phase = COALESCE(?, runs.phase),
                 model = excluded.model,
                 repo_url = excluded.repo_url,
+                repo_id = COALESCE(excluded.repo_id, runs.repo_id),
                 base_branch = excluded.base_branch,
                 tokens = excluded.tokens,
                 task_input_json = COALESCE(excluded.task_input_json, runs.task_input_json),
@@ -339,7 +386,7 @@ def list_runs(
         params.append(_val(phase))
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = _fetchall(
-        f"""SELECT id, title, status, phase, model, repo_url, base_branch, tokens,
+        f"""SELECT id, title, status, phase, model, repo_url, repo_id, base_branch, tokens,
                    created_at, started_at, ended_at,
                    COALESCE(json_extract(outputs_json, '$."pr_result.json".pr_url'), '') AS pr_url
             FROM runs{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?""",
@@ -383,3 +430,109 @@ def delete_run(run_id: str) -> None:
     conn = _get_conn()
     with _lock, conn:
         conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+
+
+# ──────────────────────────── repositórios ────────────────────────────
+_REPO_SELECT = (
+    "SELECT repos.*, "
+    "(SELECT COUNT(*) FROM runs WHERE runs.repo_id = repos.id) AS task_count "
+    "FROM repos"
+)
+
+
+def _repo_row_to_dict(row: sqlite3.Row) -> dict:
+    """Converte uma linha de ``repos`` em dict, com os interruptores como ``bool``."""
+    data = dict(row)
+    for key in _REPO_BOOL_FIELDS:
+        data[key] = bool(data[key])
+    return data
+
+
+def create_repo(data: dict) -> dict:
+    """Cadastra um repositório e devolve o registro gravado.
+
+    ``data`` traz ``slug``, ``full_name`` e ``url``; os padrões ausentes usam os valores
+    de fábrica. Um slug repetido levanta ``sqlite3.IntegrityError``.
+    """
+    values = {key: data.get(key, default) for key, default in _REPO_DEFAULTS.items()}
+    columns = ", ".join(values)
+    marks = ", ".join("?" for _ in values)
+    conn = _get_conn()
+    with _lock, conn:
+        cursor = conn.execute(
+            f"INSERT INTO repos (slug, full_name, url, {columns}, created_at) "
+            f"VALUES (?, ?, ?, {marks}, ?)",
+            (data["slug"], data["full_name"], data["url"], *values.values(), time.time()),
+        )
+        repo_id = cursor.lastrowid
+    return get_repo(repo_id)
+
+
+def get_repo(repo_id: int) -> dict | None:
+    """Repositório pelo id, ou ``None``."""
+    rows = _fetchall(f"{_REPO_SELECT} WHERE repos.id = ?", (repo_id,))
+    return _repo_row_to_dict(rows[0]) if rows else None
+
+
+def get_repo_by_slug(slug: str) -> dict | None:
+    """Repositório pela chave ``dono/repo`` em minúsculas, ou ``None``."""
+    rows = _fetchall(f"{_REPO_SELECT} WHERE repos.slug = ?", (slug.lower(),))
+    return _repo_row_to_dict(rows[0]) if rows else None
+
+
+def list_repos() -> list[dict]:
+    """Repositórios cadastrados em ordem alfabética, com ``task_count``."""
+    rows = _fetchall(f"{_REPO_SELECT} ORDER BY full_name COLLATE NOCASE, repos.id")
+    return [_repo_row_to_dict(r) for r in rows]
+
+
+def update_repo_defaults(repo_id: int, data: dict) -> dict | None:
+    """Atualiza só os padrões das tarefas; slug, url e full_name nunca mudam.
+
+    Devolve o registro atualizado, ou ``None`` se o id não existir.
+    """
+    fields = [key for key in _REPO_DEFAULTS if key in data]
+    sets = [f"{key} = ?" for key in fields] + ["updated_at = ?"]
+    params = [data[key] for key in fields] + [time.time(), repo_id]
+    conn = _get_conn()
+    with _lock, conn:
+        cursor = conn.execute(f"UPDATE repos SET {', '.join(sets)} WHERE id = ?", params)
+        changed = cursor.rowcount
+    return get_repo(repo_id) if changed else None
+
+
+def count_repo_runs(repo_id: int) -> int:
+    """Quantas runs estão vinculadas ao repositório."""
+    rows = _fetchall("SELECT COUNT(*) FROM runs WHERE repo_id = ?", (repo_id,))
+    return rows[0][0]
+
+
+def delete_repo(repo_id: int) -> None:
+    """Apaga o cadastro do repositório (nada é apagado no GitHub)."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute("DELETE FROM repos WHERE id = ?", (repo_id,))
+
+
+def runs_without_repo() -> list[dict]:
+    """Runs ainda sem vínculo, da mais recente para a mais antiga."""
+    rows = _fetchall(
+        "SELECT id, repo_url, task_input_json, created_at FROM runs "
+        "WHERE repo_id IS NULL ORDER BY created_at DESC, rowid DESC"
+    )
+    result = []
+    for row in rows:
+        data = dict(row)
+        data["task_input"] = _loads(data.pop("task_input_json"))
+        result.append(data)
+    return result
+
+
+def link_run_repo(run_id: str, repo_id: int) -> bool:
+    """Vincula a run ao repositório só se ela ainda não tiver vínculo."""
+    conn = _get_conn()
+    with _lock, conn:
+        cursor = conn.execute(
+            "UPDATE runs SET repo_id = ? WHERE id = ? AND repo_id IS NULL", (repo_id, run_id)
+        )
+        return cursor.rowcount == 1

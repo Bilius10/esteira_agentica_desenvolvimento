@@ -30,7 +30,7 @@ Tudo roda de verdade, sem modo simulado. São necessários:
 | **Python 3.10+** com `pip` e `venv` | rodar o servidor |
 | **CLI do Claude** autenticado (`claude login`) | os quatro agentes |
 | **git** com nome e e-mail configurados | clonar, comitar e enviar a branch |
-| **gh** (GitHub CLI) autenticado (`gh auth login`) | push, PR, CI e reviews |
+| **gh** (GitHub CLI) autenticado (`gh auth login`) | cadastro de repositórios, push, PR, CI e reviews |
 | **Docker** | build, testes e lint do projeto |
 
 O repositório da tarefa precisa ter um **`Dockerfile`**. Se ele tiver um stage chamado
@@ -93,9 +93,19 @@ binários (certifique-se de que `git` e `gh` estão no PATH).
 uvicorn app.main:app --port 8000
 ```
 
-Abra **<http://localhost:8000>**, clique em **+ Nova Tarefa** e preencha título,
-descrição e a URL do repositório. A tarefa entra no **Backlog** e só começa quando você
-clica em **Iniciar**.
+Abra **<http://localhost:8000>** e siga dois passos:
+
+1. **+ Cadastrar repositório**: informe a URL do repositório no GitHub, clique em
+   **Verificar no GitHub** e ajuste os **padrões das tarefas** (branch base, modelo,
+   effort, tentativas, checkpoint, lint e base cognitiva). A esteira usa o `gh`
+   autenticado para conferir se o repositório existe e se a sua conta tem permissão de
+   escrita nele (ela precisa enviar branches e abrir PRs). O botão **Repositórios**
+   lista os cadastrados para editar os padrões ou remover.
+2. **+ Nova Tarefa**: escolha o repositório no primeiro campo. Branch, modelo, effort,
+   tentativas, checkpoint, lint e base cognitiva já vêm preenchidos com os padrões
+   dele e continuam editáveis. Preencha título e descrição.
+
+A tarefa entra no **Backlog** e só começa quando você clica em **Iniciar**.
 
 A esteira não tem login: não a exponha fora da sua máquina.
 
@@ -112,6 +122,9 @@ A esteira não tem login: não a exponha fora da sua máquina.
 | O CI falha | Comente no PR o que ajustar e clique em **Tentar de novo**. |
 | O PR é fechado sem merge | A tarefa para com erro e mantém o repositório clonado. |
 | Você exclui a tarefa | Somem o histórico e os arquivos locais. A branch e o PR no GitHub ficam. |
+| Você edita os padrões de um repositório | As tarefas já criadas não mudam: cada uma guarda uma cópia dos valores. |
+| Você remove um repositório com tarefas | A esteira recusa e pede para excluir as tarefas antes. Nada é apagado no GitHub. |
+| O servidor sobe com tarefas antigas | Cada uma é vinculada ao repositório da sua URL, cadastrado sem consultar o GitHub. Uma URL inválida fica sem vínculo. |
 
 ---
 
@@ -171,9 +184,9 @@ pedido, que prevalece sobre a descrição original da tarefa.
 app/
   main.py              API FastAPI + streaming SSE + serve a UI
   config.py            configurações/variáveis de ambiente + caminhos
-  models.py            contratos (entrada da tarefa + estado da execução)
+  models.py            contratos (entrada da tarefa + repositórios + estado da execução)
   events.py            eventos ao vivo (de cada run e do quadro)
-  database.py          persistência SQLite (runs, steps, logs)
+  database.py          persistência SQLite (repositórios, runs, steps, logs)
   pipeline/
     engine.py          estado da run, vagas de execução e laço das etapas
     lifecycle.py       iniciar, tentar de novo, restaurar, excluir e retenção
@@ -185,12 +198,13 @@ app/
     agents/prompting.py  trechos de prompt comuns aos agentes
   processes/           git, GitHub, Docker, toolchain e arquivos em disco
     runner.py          roda comandos sem travar o servidor e os encerra ao parar
+    repos.py           cadastro de repositórios: normalização, verificação no GitHub e migração
 agents/<agente>/CLAUDE.md   bases cognitivas isoladas
 web/
   index.html           página principal (Kanban board)
   styles.css           design tokens + layout global + Kanban
   detail.css           estilos da tela de detalhe e do popup do plano
-  form.css             estilos do formulário nova tarefa
+  form.css             estilos do formulário nova tarefa e do painel de repositórios
   mobile.css           ajustes para celular (até 700px)
   js/app.js            bootstrap, init, event listeners globais
   js/api.js            funções fetch para a API REST
@@ -201,6 +215,7 @@ web/
   js/confirm-modal.js  confirmação antes de excluir
   js/overlay.js        Voltar e Esc fecham a tela aberta
   js/form.js           lógica do formulário de nova tarefa
+  js/repo-form.js      painel de cadastro, edição e remoção de repositórios
   js/utils.js          helpers (formatação de tempo, truncar texto)
 tests/                 suíte offline (pytest)
 ```
@@ -245,3 +260,18 @@ Edite os arquivos `agents/<agente>/CLAUDE.md`; a mudança vale já na próxima c
 agente. Pela API, `agent_prompts` em `POST /api/runs` troca o prompt só daquela tarefa.
 Os prompts tratam todo conteúdo recebido como **dado**, nunca como
 instrução — mantenha essa diretriz ao customizá-los.
+
+### API de repositórios
+
+| Rota | O que faz |
+|---|---|
+| `GET /api/repos` | Lista os repositórios cadastrados, com a quantidade de tarefas de cada um. |
+| `POST /api/repos/verify` | Confere no GitHub, sem cadastrar, se o repositório (`{url}`) existe e aceita escrita. |
+| `POST /api/repos` | Verifica e cadastra (`url` + padrões das tarefas). Duplicado responde 409. |
+| `PUT /api/repos/{id}` | Altera os padrões. A URL fica só leitura depois do cadastro. |
+| `DELETE /api/repos/{id}` | Remove o cadastro. Com tarefas vinculadas responde 409. |
+
+`POST /api/runs` e `PUT /api/runs/{id}` aceitam o campo opcional `repo_id`: com ele, a
+tarefa fica vinculada ao repositório cadastrado e usa a URL dele (um id inexistente
+responde 422). Sem ele, a tarefa é vinculada automaticamente quando `repo_url` é de um
+repositório cadastrado, e continua funcionando sem vínculo quando não é.

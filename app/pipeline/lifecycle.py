@@ -82,6 +82,7 @@ def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
     run.title = new_input.title
     run.model = new_input.model
     run.repo_url = new_input.repo_url
+    run.repo_id = new_input.repo_id
     run.base_branch = new_input.base_branch
 
     _save_input(ctx, new_input)
@@ -116,7 +117,11 @@ def remove_attachment(ctx: RunContext, name: str) -> bool:
 
 # ──────────────────────────── reinício do servidor ────────────────────────────
 def _restore(row: dict[str, Any]) -> RunContext:
-    ctx = RunContext(TaskInput(**row["task_input"]))
+    task_input = TaskInput(**row["task_input"])
+    if task_input.repo_id is None and row.get("repo_id"):
+        # Runs migradas têm o vínculo só na coluna: o task_input.json antigo não tem o campo.
+        task_input = task_input.model_copy(update={"repo_id": row["repo_id"]})
+    ctx = RunContext(task_input)
     run = ctx.run
     run.status = RunStatus(row["status"])
     run.phase = row["phase"]

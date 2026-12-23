@@ -1,0 +1,297 @@
+"""Repositórios cadastrados: normalização da URL, verificação no GitHub, cadastro,
+edição dos padrões, remoção, vínculo das tarefas e migração das runs antigas.
+
+A consulta ao GitHub passa por ``github.repo_api`` (chamado na hora da execução, para
+os testes poderem dublá-lo). ``verify``, ``verify_url`` e ``register`` são bloqueantes:
+a API os chama via ``offload``. A migração nunca fala com o GitHub.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from app import database
+from app.models import RepoCreateRequest, RepoDefaults, RepoUpdateRequest, TaskInputRequest
+from app.processes import github
+
+logger = logging.getLogger("esteira")
+
+_INVALID_URL = (
+    "URL inválida: informe um repositório do GitHub no formato "
+    "https://github.com/dono/repositorio."
+)
+_SSH_PREFIX = re.compile(r"^(?:ssh://git@github\.com/|git@github\.com:)", re.IGNORECASE)
+_SCHEME = re.compile(r"^https?://", re.IGNORECASE)
+_QUERY_OR_FRAGMENT = re.compile(r"[?#]")
+_OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
+
+_AUTH_MARKERS = ("auth login", "not logged", "authentication")
+_NETWORK_MARKERS = ("could not resolve", "connect", "timeout", "network")
+_WRITE_PERMISSIONS = ("push", "maintain", "admin")
+
+
+class RepoError(Exception):
+    """Falha de uma operação com repositório, com o status HTTP correspondente."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class RepoRef:
+    """Dono e nome de um repositório do GitHub, como informados."""
+
+    owner: str
+    name: str
+
+    @property
+    def slug(self) -> str:
+        return f"{self.owner}/{self.name}".lower()
+
+    @property
+    def full_name(self) -> str:
+        return f"{self.owner}/{self.name}"
+
+    @property
+    def url(self) -> str:
+        return "https://github.com/" + self.full_name
+
+
+# ──────────────────────────── normalização ────────────────────────────
+def _invalid() -> RepoError:
+    return RepoError(422, _INVALID_URL)
+
+
+def parse_repo_url(raw: str) -> RepoRef:
+    """Extrai dono e nome de uma URL do GitHub (https, http, sem esquema, SSH, ``.git``)."""
+    text = (raw or "").strip()
+    ssh = _SSH_PREFIX.match(text)
+    if ssh:
+        path = text[ssh.end():]
+    else:
+        rest = _SCHEME.sub("", text, count=1)
+        host, _, path = rest.partition("/")
+        host = host.lower()
+        if host.startswith("www."):
+            host = host[len("www."):]
+        if host != "github.com":
+            raise _invalid()
+    path = _QUERY_OR_FRAGMENT.split(path, maxsplit=1)[0].rstrip("/")
+    if path.lower().endswith(".git"):
+        path = path[: -len(".git")]
+    parts = path.split("/")
+    if len(parts) != 2:
+        raise _invalid()
+    owner, name = parts
+    if not _OWNER.fullmatch(owner) or not _NAME.fullmatch(name) or name in (".", ".."):
+        raise _invalid()
+    return RepoRef(owner=owner, name=name)
+
+
+# ──────────────────────────── verificação no GitHub ────────────────────────────
+def _classify_failure(ref: RepoRef, code: int, out: str) -> RepoError:
+    """Traduz uma resposta de erro do gh numa mensagem clara."""
+    low = out.lower()
+    if code == 127:
+        return RepoError(503, "GitHub CLI (gh) não encontrado. Instale o gh e rode gh auth login.")
+    if any(marker in low for marker in _AUTH_MARKERS) or "HTTP 401" in out:
+        return RepoError(
+            503, "O gh não está autenticado. Rode gh auth login (ou defina GITHUB_TOKEN) e tente de novo.")
+    if "HTTP 404" in out or "Not Found" in out:
+        return RepoError(
+            404,
+            f"Repositório {ref.full_name} não encontrado no GitHub, "
+            "ou sua conta do gh não tem acesso a ele.",
+        )
+    if code == 124 or any(marker in low for marker in _NETWORK_MARKERS):
+        return RepoError(
+            502, "Não foi possível falar com o GitHub (rede ou tempo esgotado). Tente de novo em instantes.")
+    lines = out.strip().splitlines()
+    first_line = lines[0][:200] if lines else f"código {code}"
+    return RepoError(502, f"O GitHub recusou a consulta: {first_line}")
+
+
+def verify(ref: RepoRef) -> dict:
+    """Confere no GitHub se o repositório existe e se a conta do gh pode escrever nele.
+
+    Bloqueante. Devolve ``full_name``, ``slug``, ``url`` e ``default_branch``, sempre com
+    o nome devolvido pelo GitHub. Lança ``RepoError`` com o motivo em cada falha.
+    """
+    code, out = github.repo_api(ref.owner, ref.name)
+    out = out or ""
+    if code != 0:
+        raise _classify_failure(ref, code, out)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not data.get("full_name"):
+        raise RepoError(502, f"Resposta inesperada do GitHub ao consultar {ref.full_name}.")
+    full_name = str(data["full_name"])
+    permissions = data.get("permissions")
+    if not isinstance(permissions, dict) or not any(permissions.get(k) for k in _WRITE_PERMISSIONS):
+        raise RepoError(
+            403,
+            f"Sua conta do GitHub não tem permissão de escrita em {full_name}. "
+            "A esteira precisa enviar branches e abrir PRs.",
+        )
+    return {
+        "full_name": full_name,
+        "slug": full_name.lower(),
+        "url": "https://github.com/" + full_name,
+        "default_branch": data.get("default_branch") or "main",
+    }
+
+
+def _ensure_new(slug: str) -> None:
+    """Recusa (409) um repositório que já está cadastrado."""
+    existing = database.get_repo_by_slug(slug)
+    if existing is not None:
+        raise RepoError(409, f"O repositório {existing['full_name']} já está cadastrado.")
+
+
+def verify_url(url: str) -> dict:
+    """Normaliza a URL, recusa duplicados e verifica no GitHub. Bloqueante."""
+    ref = parse_repo_url(url)
+    _ensure_new(ref.slug)
+    info = verify(ref)
+    _ensure_new(info["slug"])  # o GitHub pode devolver outro nome (repositório renomeado)
+    return info
+
+
+# ──────────────────────────── cadastro e edição ────────────────────────────
+def register(req: RepoCreateRequest) -> dict:
+    """Verifica e cadastra o repositório com os padrões informados. Bloqueante."""
+    info = verify_url(req.url)
+    data = {
+        "slug": info["slug"],
+        "full_name": info["full_name"],
+        "url": info["url"],
+        "base_branch": req.base_branch.strip() or info["default_branch"],
+        "model": req.model,
+        "effort": req.effort,
+        "checkpoint_enabled": req.checkpoint_enabled,
+        "lint_enabled": req.lint_enabled,
+        "retry_max": req.retry_max,
+        "cognitive_base_url": req.cognitive_base_url.strip(),
+    }
+    try:
+        return database.create_repo(data)
+    except sqlite3.IntegrityError:
+        raise RepoError(409, f"O repositório {info['full_name']} já está cadastrado.") from None
+
+
+def update_defaults(repo_id: int, req: RepoUpdateRequest) -> dict:
+    """Altera os padrões das tarefas novas do repositório (as já criadas não mudam)."""
+    if database.get_repo(repo_id) is None:
+        raise RepoError(404, "Repositório não encontrado.")
+    base_branch = req.base_branch.strip()
+    if not base_branch:
+        raise RepoError(422, "Informe a branch base.")
+    data = req.model_dump()
+    data["base_branch"] = base_branch
+    data["cognitive_base_url"] = req.cognitive_base_url.strip()
+    updated = database.update_repo_defaults(repo_id, data)
+    if updated is None:
+        raise RepoError(404, "Repositório não encontrado.")
+    return updated
+
+
+def remove(repo_id: int) -> None:
+    """Remove o cadastro; recusa (409) enquanto houver tarefas vinculadas."""
+    repo = database.get_repo(repo_id)
+    if repo is None:
+        raise RepoError(404, "Repositório não encontrado.")
+    count = database.count_repo_runs(repo_id)
+    if count > 0:
+        raise RepoError(
+            409,
+            f"O repositório {repo['full_name']} possui {count} tarefa(s) vinculada(s); "
+            "exclua-as antes de removê-lo.",
+        )
+    database.delete_repo(repo_id)
+
+
+# ──────────────────────────── vínculo das tarefas ────────────────────────────
+def bind_task(req: TaskInputRequest) -> TaskInputRequest:
+    """Liga a tarefa a um repositório cadastrado.
+
+    Com ``repo_id``, o repositório precisa existir e a URL passa a ser a canônica dele.
+    Sem ``repo_id``, vincula pela URL quando ela é de um repositório cadastrado; caso
+    contrário a tarefa segue sem vínculo (compatibilidade com o fluxo só por URL).
+    """
+    if req.repo_id is not None:
+        repo = database.get_repo(req.repo_id)
+        if repo is None:
+            raise RepoError(422, "Repositório não cadastrado: escolha um repositório da lista.")
+        return req.model_copy(update={"repo_url": repo["url"]})
+    try:
+        ref = parse_repo_url(req.repo_url)
+    except RepoError:
+        return req
+    repo = database.get_repo_by_slug(ref.slug)
+    return req.model_copy(update={"repo_id": repo["id"]}) if repo else req
+
+
+# ──────────────────────────── migração das runs antigas ────────────────────────────
+def _defaults_from_task_input(task_input: Optional[dict]) -> dict[str, Any]:
+    """Padrões de um repositório criado pela migração, tirados da tarefa mais recente."""
+    fallback = RepoDefaults()
+    if not isinstance(task_input, dict):
+        task_input = {}
+    task_settings = task_input.get("settings")
+    if not isinstance(task_settings, dict):
+        task_settings = {}
+    try:
+        retry_max = int(task_settings.get("retry_max", fallback.retry_max))
+    except (TypeError, ValueError):
+        retry_max = fallback.retry_max
+    return {
+        "base_branch": str(task_input.get("base_branch") or "").strip() or "main",
+        "model": task_input.get("model") or fallback.model,
+        "effort": task_input.get("effort") or fallback.effort,
+        "checkpoint_enabled": bool(task_settings.get("checkpoint_enabled", fallback.checkpoint_enabled)),
+        "lint_enabled": bool(task_settings.get("lint_enabled", fallback.lint_enabled)),
+        "retry_max": min(10, max(1, retry_max)),
+        "cognitive_base_url": task_input.get("cognitive_base_url") or fallback.cognitive_base_url,
+    }
+
+
+def migrate_runs() -> int:
+    """Vincula as runs sem repositório ao repositório da sua URL. Devolve quantas vinculou.
+
+    Não consulta o GitHub: um repositório ainda não cadastrado é criado com os padrões
+    da tarefa mais recente dele. URL inválida mantém a run sem vínculo. Só toca runs
+    sem ``repo_id``, então rodar de novo não repete nada.
+    """
+    linked = 0
+    for row in database.runs_without_repo():
+        run_id = row["id"]
+        try:
+            task_input = row.get("task_input")
+            raw_url = row.get("repo_url") or (task_input or {}).get("repo_url") or ""
+            try:
+                ref = parse_repo_url(raw_url)
+            except RepoError:
+                logger.warning("run %s sem URL de repositório válida (%r); fica sem vínculo",
+                               run_id, raw_url)
+                continue
+            repo = database.get_repo_by_slug(ref.slug)
+            if repo is None:
+                repo = database.create_repo({
+                    "slug": ref.slug,
+                    "full_name": ref.full_name,
+                    "url": ref.url,
+                    **_defaults_from_task_input(task_input),
+                })
+            if database.link_run_repo(run_id, repo["id"]):
+                linked += 1
+        except Exception:
+            logger.exception("não foi possível vincular a run %s a um repositório", run_id)
+    return linked

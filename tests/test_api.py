@@ -327,3 +327,106 @@ def test_health_expoe_os_limites_de_anexos(client):
     assert limits["max_files"] == app_config.settings.attachments_max_files
     assert limits["max_file_bytes"] == app_config.settings.attachments_max_file_bytes
     assert limits["max_total_bytes"] == app_config.settings.attachments_max_total_bytes
+
+
+# ── tarefa vinculada a um repositório cadastrado ──
+REPO = {"slug": "acme/api", "full_name": "Acme/Api", "url": "https://github.com/Acme/Api",
+        "base_branch": "develop", "model": "opus"}
+OTHER_REPO = {"slug": "acme/web", "full_name": "Acme/Web", "url": "https://github.com/Acme/Web"}
+NEW_RUN = {"title": "Busca", "description": "x", "repo_url": "github.com/a/b"}
+
+
+def test_criar_run_com_repo_id_vincula_e_usa_a_url_canonica(client):
+    repo = database.create_repo(REPO)
+    body = {**NEW_RUN, "repo_id": repo["id"], "repo_url": "https://github.com/qualquer/coisa",
+            "base_branch": "feature", "model": "sonnet", "effort": "high",
+            "settings": {"retry_max": 2, "checkpoint_enabled": False, "lint_enabled": True}}
+    response = client.post("/api/runs", json=body)
+    assert response.status_code == 200
+    run_id = response.json()["task_id"]
+
+    row = database.get_run(run_id)
+    assert row["repo_id"] == repo["id"]
+    assert row["repo_url"] == "https://github.com/Acme/Api"
+    saved = row["outputs"]["task_input.json"]
+    assert saved["repo_id"] == repo["id"]
+    assert saved["repo_url"] == "https://github.com/Acme/Api"
+    # Valem os valores enviados com a tarefa, não os padrões do repositório.
+    assert (saved["base_branch"], saved["model"], saved["effort"]) == ("feature", "sonnet", "high")
+    assert saved["settings"] == {"retry_max": 2, "checkpoint_enabled": False, "lint_enabled": True}
+
+    card = client.get("/api/runs").json()["runs"][0]
+    assert card["repo_id"] == repo["id"]
+    assert client.get(f"/api/runs/{run_id}").json()["repo_id"] == repo["id"]
+
+
+def test_criar_run_com_repo_id_inexistente_responde_422(client):
+    response = client.post("/api/runs", json={**NEW_RUN, "repo_id": 999})
+    assert response.status_code == 422
+    assert "Repositório não cadastrado" in response.json()["detail"]
+    assert client.get("/api/runs").json()["total"] == 0
+
+
+def test_criar_run_so_com_a_url_vincula_quando_o_repo_esta_cadastrado(client):
+    repo = database.create_repo(REPO)
+    linked = client.post("/api/runs", json={**NEW_RUN, "repo_url": "github.com/acme/api"}).json()["task_id"]
+    row = database.get_run(linked)
+    assert row["repo_id"] == repo["id"]
+    assert row["repo_url"] == "github.com/acme/api"      # a URL enviada é mantida
+    assert get_run(linked).run.repo_id == repo["id"]
+
+    loose = client.post("/api/runs", json=NEW_RUN).json()["task_id"]
+    assert database.get_run(loose)["repo_id"] is None
+    assert get_run(loose).task_input.repo_id is None
+    assert get_run(loose).run.repo_url == "github.com/a/b"
+
+
+def test_editar_run_troca_o_repositorio(client):
+    first = database.create_repo(REPO)
+    second = database.create_repo(OTHER_REPO)
+    run_id = client.post("/api/runs", json={**NEW_RUN, "repo_id": first["id"]}).json()["task_id"]
+
+    response = client.put(f"/api/runs/{run_id}", json={**EDIT, "repo_id": second["id"]})
+    assert response.status_code == 200
+    row = database.get_run(run_id)
+    assert row["repo_id"] == second["id"]
+    assert row["repo_url"] == "https://github.com/Acme/Web"
+    ctx = get_run(run_id)
+    assert ctx.run.repo_id == second["id"] and ctx.task_input.repo_id == second["id"]
+
+    response = client.put(f"/api/runs/{run_id}", json={**EDIT, "title": "Outro", "repo_id": 999})
+    assert response.status_code == 422 and response.json()["detail"]
+    assert database.get_run(run_id)["repo_id"] == second["id"]
+    assert get_run(run_id).run.title == "Busca v2"
+    assert get_run(run_id).run.repo_id == second["id"]
+
+
+def test_editar_padroes_do_repo_nao_muda_tarefas_ja_criadas(client):
+    repo = database.create_repo(REPO)
+    body = {**NEW_RUN, "repo_id": repo["id"], "base_branch": "develop", "model": "opus"}
+    run_id = client.post("/api/runs", json=body).json()["task_id"]
+
+    response = client.put(f"/api/repos/{repo['id']}", json={"base_branch": "release", "model": "haiku"})
+    assert response.status_code == 200
+    assert (response.json()["base_branch"], response.json()["model"]) == ("release", "haiku")
+
+    ctx = get_run(run_id)
+    assert (ctx.task_input.base_branch, ctx.task_input.model) == ("develop", "opus")
+    assert (ctx.run.base_branch, ctx.run.model) == ("develop", "opus")
+    row = database.get_run(run_id)
+    assert (row["base_branch"], row["model"]) == ("develop", "opus")
+    assert row["task_input"]["base_branch"] == "develop"
+    assert row["outputs"]["task_input.json"]["model"] == "opus"
+
+
+def test_vinculo_com_o_repositorio_sobrevive_ao_reinicio(client):
+    repo = database.create_repo(REPO)
+    run_id = client.post("/api/runs", json={**NEW_RUN, "repo_id": repo["id"]}).json()["task_id"]
+
+    RUNS.clear()
+    lifecycle.restore_runs()
+
+    ctx = get_run(run_id)
+    assert ctx.run.repo_id == repo["id"]
+    assert ctx.task_input.repo_id == repo["id"]
+    assert ctx.summary()["repo_id"] == repo["id"]
