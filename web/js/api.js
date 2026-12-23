@@ -19,6 +19,7 @@ export async function fetchRuns(filters = {}) {
   const p = new URLSearchParams();
   if (filters.status) p.set('status', filters.status);
   if (filters.phase) p.set('phase', filters.phase);
+  if (filters.repoId !== undefined && filters.repoId !== null) p.set('repo_id', String(filters.repoId));
   if (filters.limit) p.set('limit', String(filters.limit));
   if (filters.offset) p.set('offset', String(filters.offset));
   const qs = p.toString();

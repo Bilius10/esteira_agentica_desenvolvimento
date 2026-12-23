@@ -29,10 +29,15 @@
         <svg class="btn-repo-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
         <span class="label-long">Repositórios</span>
       </button>
-      <button class="btn-repo dashed" id="btnNewRepo" aria-label="Cadastrar repositório">+ Cadastrar repositório</button>
       <button class="btn-new" id="btnNewTask">+ Nova Tarefa</button>
     </div>
   </div>
+
+  <!-- Abas por repositório: criadas por JS antes do botão de cadastro -->
+  <nav class="repo-tabs" id="repoTabs" aria-label="Repositórios">
+    <button type="button" class="btn-repo dashed repo-tabs-new" id="btnNewRepo">+ Cadastrar repositório</button>
+  </nav>
+  <div class="repo-context" id="repoContext" aria-live="polite"></div>
 
   <!-- Kanban board -->
   <div class="board" id="board"></div>

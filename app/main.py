@@ -121,9 +121,16 @@ async def health() -> dict:
 
 @app.get("/api/runs")
 async def list_runs_endpoint(
-    status: str | None = None, phase: str | None = None, limit: int = 50, offset: int = 0,
+    status: str | None = None,
+    phase: str | None = None,
+    repo_id: int | None = None,
+    limit: int = 50,
+    offset: int = 0,
 ) -> JSONResponse:
-    rows = database.list_runs(status=status, phase=phase, limit=limit, offset=offset)
+    """Runs do quadro; com ``repo_id``, só as do repositório. ``total`` é sempre global."""
+    rows = database.list_runs(
+        status=status, phase=phase, repo_id=repo_id, limit=limit, offset=offset,
+    )
     for row in rows:
         ctx = get_run(row["id"])
         if ctx:

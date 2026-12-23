@@ -21,12 +21,18 @@
   .topbar-right { gap: 6px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
   .notif-badge { padding: 0 10px; }
   .btn-new { padding: 0 12px; white-space: nowrap; }
-  /* Um só botão de repositórios, em ícone de 44px: o cadastro abre pelo painel da
-     lista ("+ Cadastrar repositório") e pelo atalho do formulário de tarefa. */
-  #btnNewRepo { display: none; }
+  /* No topo fica só o botão de repositórios, em ícone de 44px. O cadastro
+     ("+ Cadastrar repositório") fica no fim da linha de abas, que rola na horizontal. */
   .btn-repo { width: 44px; padding: 0; }
   .btn-repo .label-long { display: none; }
   .btn-repo-icon { display: block; }
+
+  /* Abas por repositório: rolam na horizontal sem alargar a página */
+  .repo-tabs { padding: 8px 12px 0; min-width: 0; max-width: 100%; }
+  .repo-tab { min-height: 44px; font-size: 14px; }
+  /* Fora do topo os botões de repositório mostram o texto (sobrepõe o ícone de 44px). */
+  .repo-tabs .btn-repo, .repo-context .btn-repo { width: auto; padding: 0 14px; flex: none; }
+  .repo-context { padding: 8px 12px 0; }
 
   /* Repositórios: painel e campo do formulário */
   .link-btn { padding: 0 8px; }

@@ -133,12 +133,29 @@ export function initForm(containerEl) {
     .catch(() => {});
 }
 
-export function openForm() {
+/**
+ * Abre o formulário de Nova Tarefa.
+ *
+ * Com ``repoId`` (aba de repositório escolhida no quadro), o repositório já vem
+ * selecionado. Se o rascunho estava sem repositório ou com outro, vale o da aba e só
+ * os padrões do repositório são trocados (branch, modelo, effort, tentativas,
+ * checkpoint, lint e base cognitiva); título, descrição e anexos do rascunho ficam.
+ * Se o rascunho já está com esse repositório, nada muda, para não perder ajustes
+ * manuais nos padrões. O modo edição nunca é afetado.
+ */
+export function openForm(repoId = null) {
   _containerEl.querySelector('#newTaskModal').classList.add('open');
   _containerEl.querySelector('#fRepo').focus();
   overlayOpened(hideForm);
   _loadRepos().then((loaded) => {
     if (loaded && !_repos.length && _isOpen()) _containerEl.querySelector('#fRepoNew').focus();
+    if (!loaded || repoId === null || repoId === undefined) return;
+    if (_editTaskId !== null || !_isOpen() || !_repoById(repoId)) return;
+    const select = _containerEl.querySelector('#fRepo');
+    if (select.value !== String(repoId)) {
+      select.value = String(repoId);
+      _applyRepoDefaults();
+    }
   });
 }
 
