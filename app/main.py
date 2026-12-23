@@ -5,7 +5,7 @@ import asyncio
 import json
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -19,6 +19,7 @@ from app.models import TaskInput, TaskInputRequest
 from app.pipeline import lifecycle, steps  # noqa: F401  (steps registra os handlers)
 from app.pipeline.agents.base import claude_cli_path
 from app.pipeline.engine import RUNS, RunContext, create_run, get_run, init_semaphore
+from app.processes import attachments
 
 app = FastAPI(title="Esteira Agêntica Local", version="0.3.0")
 
@@ -51,6 +52,11 @@ async def _startup() -> None:
 @app.exception_handler(lifecycle.RunConflict)
 async def _on_conflict(_: Request, exc: lifecycle.RunConflict) -> JSONResponse:
     return JSONResponse({"detail": str(exc)}, status_code=409)
+
+
+@app.exception_handler(attachments.AttachmentError)
+async def _on_attachment_error(_: Request, exc: attachments.AttachmentError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
 
 
 def _live_run(task_id: str) -> RunContext:
@@ -87,6 +93,11 @@ async def health() -> dict:
         "claude_cli": claude_cli_path() is not None,
         "max_concurrent_runs": settings.max_concurrent_runs,
         "active_runs": sum(ctx.active for ctx in RUNS.values()),
+        "attachments": {
+            "max_files": settings.attachments_max_files,
+            "max_file_bytes": settings.attachments_max_file_bytes,
+            "max_total_bytes": settings.attachments_max_total_bytes,
+        },
     }
 
 
@@ -152,6 +163,30 @@ async def delete_run_endpoint(task_id: str) -> JSONResponse:
     if not await lifecycle.delete(task_id):
         raise HTTPException(status_code=404, detail="tarefa não encontrada")
     return JSONResponse({"ok": True})
+
+
+# ──────────────────────────── anexos ────────────────────────────
+@app.post("/api/runs/{task_id}/attachments")
+async def upload_attachments_endpoint(
+    task_id: str, files: list[UploadFile] = File(...),
+) -> JSONResponse:
+    """Anexa arquivos a uma run parada no backlog (multipart, campo ``files``)."""
+    ctx = _live_run(task_id)
+    items: list[tuple[str, bytes]] = []
+    for upload in files:
+        # Lê no máximo um byte além do limite: basta para recusar sem carregar o arquivo todo.
+        data = await upload.read(settings.attachments_max_file_bytes + 1)
+        items.append((upload.filename or "", data))
+    names = lifecycle.add_attachments(ctx, items)
+    return JSONResponse({"ok": True, "attachments": names})
+
+
+@app.delete("/api/runs/{task_id}/attachments/{name}")
+async def delete_attachment_endpoint(task_id: str, name: str) -> JSONResponse:
+    ctx = _live_run(task_id)
+    if not lifecycle.remove_attachment(ctx, name):
+        raise HTTPException(status_code=404, detail="anexo não encontrado")
+    return JSONResponse({"ok": True, "attachments": ctx.task_input.attachments})
 
 
 @app.post("/api/runs/{task_id}/start")

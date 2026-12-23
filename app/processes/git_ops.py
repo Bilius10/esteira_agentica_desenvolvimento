@@ -161,6 +161,7 @@ _TREE_EXCLUDE = {
     ".git", "node_modules", "__pycache__", ".mvn", "target", "build",
     "dist", ".gradle", ".idea", ".vscode", ".settings", "venv", ".venv",
     ".pytest_cache", ".mypy_cache", ".tox", "coverage", ".nyc_output",
+    ".esteira",  # pasta de serviço com os anexos do usuário: não é código do projeto
 }
 
 _KEY_FILES = [

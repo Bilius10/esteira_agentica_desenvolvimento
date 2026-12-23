@@ -9,7 +9,7 @@ from typing import Optional
 
 from app.models import LogLevel, StepStatus
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
-from app.processes import docker_ops
+from app.processes import attachments, docker_ops
 from app.processes.runner import offload
 
 IMAGE_HASH = "_image_hash"
@@ -25,6 +25,8 @@ async def ensure_image(ctx: RunContext, step_id: str) -> tuple[bool, str]:
     target = "build" if docker_ops.has_build_stage(ctx.workspace) else None
     command = "docker build" + (f" --target {target}" if target else "") + f" -t {tag} ."
     ctx.log(step_id, LogLevel.INFO, f"$ {command}")
+    # Os anexos não podem entrar no ``COPY . .`` da imagem; o próximo agente refaz a cópia.
+    await offload(attachments.remove_from_workspace, ctx.workspace)
     ok, out = await offload(docker_ops.build, ctx.workspace, tag, target=target)
     if ok:
         ctx.set_output(IMAGE_HASH, current)

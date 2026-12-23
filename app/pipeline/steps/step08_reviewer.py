@@ -15,7 +15,9 @@ from typing import Optional
 from app.models import DeltaTask, LogLevel, ReviewOutput, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.agents.base import cognitive_base_path
-from app.pipeline.agents.prompting import call_agent, cognitive_base_section, tree_section
+from app.pipeline.agents.prompting import (
+    attachments_section, call_agent, cognitive_base_section, tree_section,
+)
 from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
 from app.processes import git_ops
 from app.processes.runner import offload
@@ -55,6 +57,7 @@ def _prompt(ctx: RunContext) -> str:
         "## Tarefa original (fonte primária — valide contra isto)\n"
         f"**Título:** {ti.title}\n**Descrição:** {ti.description}\n"
         + pr_feedback.request_section(ctx)
+        + attachments_section(ctx)
         + "".join(artifact(name) for name in (
             "analyst_output.json", "plan_output.json", "coder_output.json", "test_result.json"))
         + _code_section(ctx)

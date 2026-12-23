@@ -14,10 +14,12 @@ from typing import Optional
 from app.models import CoderOutput, LogLevel, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.agents.base import cognitive_base_path
-from app.pipeline.agents.prompting import call_agent, cognitive_base_section, tree_section
+from app.pipeline.agents.prompting import (
+    attachments_section, call_agent, cognitive_base_section, tree_section,
+)
 from app.pipeline.context import coder_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
-from app.processes import git_ops, toolchain
+from app.processes import attachments, git_ops, toolchain
 from app.processes.runner import offload
 
 AGENT = "coder"
@@ -33,6 +35,11 @@ class CodeFile:
 def _is_test(path: str) -> bool:
     p = path.lower()
     return "test" in p or "spec" in p
+
+
+def _is_service_path(path: str) -> bool:
+    """Caminho dentro da pasta de serviço da esteira (anexos), que nunca vai para a entrega."""
+    return path == attachments.SERVICE_DIR or path.startswith(attachments.SERVICE_DIR + "/")
 
 
 # ──────────────────────────── prompt ────────────────────────────
@@ -76,6 +83,7 @@ async def _ask_coder(ctx: RunContext, plan: dict, detected: dict) -> dict:
         "## Contexto do Planner (origem: planner_context.md)\n\n"
         + ctx.read_context("planner_context.md")
         + _correction_section(ctx)
+        + await offload(attachments_section, ctx)
         + tree_section(ctx)
         + await offload(_files_section, ctx, plan)
         + cognitive_base_section(ctx)
@@ -93,13 +101,19 @@ async def _ask_coder(ctx: RunContext, plan: dict, detected: dict) -> dict:
 
 # ──────────────────────────── gravação ────────────────────────────
 def _parse_files(repo: Path, raw_files: list) -> list[CodeFile]:
-    """Valida todos os arquivos antes de gravar o primeiro."""
+    """Valida todos os arquivos antes de gravar o primeiro.
+
+    Caminhos na pasta de serviço (``.esteira/``) são descartados: não são gravados nem
+    entram em ``files_changed``.
+    """
     files = []
     for raw in raw_files:
         path, content = raw.get("path"), raw.get("content")
         if not isinstance(path, str) or not isinstance(content, str):
             raise ValueError(f"arquivo sem caminho ou conteúdo na resposta: {path!r}")
         path = git_ops.relative_path(repo, path)
+        if _is_service_path(path):
+            continue
         files.append(CodeFile(path, content, bool(raw.get("is_test", _is_test(path)))))
     if not files:
         raise ValueError("a resposta não trouxe arquivos")

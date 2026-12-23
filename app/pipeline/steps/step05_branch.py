@@ -14,7 +14,7 @@ from app.config import settings
 from app.models import LogLevel, StepStatus
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
 from app.pipeline.retry import retry_git
-from app.processes import git_ops
+from app.processes import attachments, git_ops
 from app.processes.runner import offload
 
 
@@ -53,6 +53,13 @@ async def criar_branch(ctx: RunContext) -> Optional[str]:
         ctx.log("s6", LogLevel.ERR, f"Erro do git: {out.strip()[:300]}")
         ctx.set_status("s6", StepStatus.ERROR)
         return STOP
+
+    # Cada clone novo já nasce com a pasta de serviço dos anexos fora do git.
+    await offload(attachments.exclude_service_dir, dest)
+    if ctx.task_input.attachments:
+        n = len(ctx.task_input.attachments)
+        ctx.log("s6", LogLevel.INFO,
+                f"{n} anexo(s) serão entregues aos agentes em .esteira/attachments/ (fora do commit)")
 
     ctx.workspace = dest
     ctx.set_output("_branch", branch)

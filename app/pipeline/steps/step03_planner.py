@@ -13,7 +13,7 @@ from app.models import LogLevel, PlanOutput, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.agents.base import cognitive_base_path
 from app.pipeline.agents.prompting import (
-    call_agent, cognitive_base_section, key_files_section, tree_section,
+    attachments_section, call_agent, cognitive_base_section, key_files_section, tree_section,
 )
 from app.pipeline.context import planner_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
@@ -52,6 +52,7 @@ async def _plan(ctx: RunContext) -> PlanOutput:
         ctx, "s4", AGENT,
         "## Contexto do Analyst (origem: analyst_context.md)\n\n"
         + ctx.read_context("analyst_context.md")
+        + await offload(attachments_section, ctx)
         + tree_section(ctx)
         + key_files_section(ctx)
         + cognitive_base_section(ctx)
