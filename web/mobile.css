@@ -2,7 +2,8 @@
 @media (max-width: 700px) {
   /* Alvos de toque confortáveis */
   .btn-new, .card-start-btn, .card-pr, .action-btn, .btn-cancel, .btn-start, .btn-plan,
-  .notif-badge, .detail-tab, .artifact-name, .logs-toolbar select {
+  .notif-badge, .detail-tab, .artifact-name, .logs-toolbar select,
+  .btn-repo, .link-btn, .repo-item .action-btn, #rVerify {
     min-height: 44px;
     font-size: 14px;
   }
@@ -15,13 +16,23 @@
   .topbar { height: 60px; padding: 0 12px; gap: 8px; }
   .sep, .run-counter, .notif-text { display: none; }
   .topbar-right { gap: 8px; }
+  .btn-repo { padding: 0 12px; }
+  .btn-repo .label-long { display: none; }
+  .btn-repo .label-short { display: inline; }
+
+  /* Repositórios: painel e campo do formulário */
+  .link-btn { padding: 0 8px; }
+  .repo-verify-row { flex-wrap: wrap; }
+  .repo-verify-row #rVerify { flex: 1 0 100%; }
+  .repo-item { flex-wrap: wrap; }
+  .ntd-footer #rRemove { flex: 1 0 100%; margin-right: 0; }
 
   /* Quadro: raias empilhadas, só as que têm tarefa */
   .board { flex-direction: column; gap: 16px; padding: 12px; min-height: calc(100vh - 60px); overflow-x: visible; }
   .column { flex: none; width: 100%; min-width: 0; max-width: none; scroll-margin-top: 68px; }
   .column:not(:has(.card)) { display: none; }
   .board:not(:has(.card))::before {
-    content: 'Nenhuma tarefa por aqui. Toque em "+ Nova Tarefa" para começar.';
+    content: 'Nenhuma tarefa por aqui. Cadastre um repositório e toque em "+ Nova Tarefa".';
     padding: 64px 24px;
     text-align: center;
     color: var(--muted);

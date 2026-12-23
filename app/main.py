@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any, Literal
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -15,11 +16,18 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app import database
 from app.config import WEB_DIR, ensure_dirs, settings
 from app.events import EventBus, global_bus
-from app.models import TaskInput, TaskInputRequest
+from app.models import (
+    RepoCreateRequest,
+    RepoUpdateRequest,
+    RepoVerifyRequest,
+    TaskInput,
+    TaskInputRequest,
+)
 from app.pipeline import lifecycle, steps  # noqa: F401  (steps registra os handlers)
 from app.pipeline.agents.base import claude_cli_path
 from app.pipeline.engine import RUNS, RunContext, create_run, get_run, init_semaphore
-from app.processes import attachments
+from app.processes import attachments, repos
+from app.processes.runner import offload
 
 app = FastAPI(title="Esteira Agêntica Local", version="0.3.0")
 
@@ -44,6 +52,11 @@ class CheckpointDecision(BaseModel):
 async def _startup() -> None:
     ensure_dirs()
     database.init_db()
+    try:
+        repos.migrate_runs()
+    except Exception:
+        # Uma migração com problema não pode impedir o servidor de subir.
+        logging.getLogger("esteira").exception("falha na migração de repositórios")
     init_semaphore()
     lifecycle.restore_runs()
     app.state.retention = asyncio.create_task(lifecycle.retention_loop())
@@ -56,6 +69,11 @@ async def _on_conflict(_: Request, exc: lifecycle.RunConflict) -> JSONResponse:
 
 @app.exception_handler(attachments.AttachmentError)
 async def _on_attachment_error(_: Request, exc: attachments.AttachmentError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
+
+
+@app.exception_handler(repos.RepoError)
+async def _on_repo_error(_: Request, exc: repos.RepoError) -> JSONResponse:
     return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
 
 
@@ -132,9 +150,38 @@ async def board_events(request: Request, last_id: int = 0) -> EventSourceRespons
     return _event_stream(global_bus, request, last_id)
 
 
+# ─── repositórios ───
+@app.get("/api/repos")
+async def list_repos_endpoint() -> JSONResponse:
+    return JSONResponse({"repos": database.list_repos()})
+
+
+@app.post("/api/repos/verify")
+async def verify_repo_endpoint(body: RepoVerifyRequest) -> JSONResponse:
+    """Confere no GitHub (sem cadastrar) se o repositório existe e aceita escrita."""
+    return JSONResponse(await offload(repos.verify_url, body.url))
+
+
+@app.post("/api/repos")
+async def create_repo_endpoint(body: RepoCreateRequest) -> JSONResponse:
+    return JSONResponse(await offload(repos.register, body), status_code=201)
+
+
+@app.put("/api/repos/{repo_id}")
+async def update_repo_endpoint(repo_id: int, body: RepoUpdateRequest) -> JSONResponse:
+    return JSONResponse(repos.update_defaults(repo_id, body))
+
+
+@app.delete("/api/repos/{repo_id}")
+async def delete_repo_endpoint(repo_id: int) -> JSONResponse:
+    repos.remove(repo_id)
+    return JSONResponse({"ok": True})
+
+
 # ──────────────────────────── runs ────────────────────────────
 @app.post("/api/runs")
 async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
+    req = repos.bind_task(req)
     task_input = TaskInput(**req.model_dump())
     create_run(task_input)
     return JSONResponse({"task_id": task_input.task_id})
@@ -154,7 +201,9 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
 
 @app.put("/api/runs/{task_id}")
 async def update_run_endpoint(task_id: str, req: TaskInputRequest) -> JSONResponse:
-    lifecycle.update(_live_run(task_id), req)
+    ctx = _live_run(task_id)  # antes do vínculo: run inexistente continua sendo 404
+    req = repos.bind_task(req)
+    lifecycle.update(ctx, req)
     return JSONResponse({"ok": True, "task_id": task_id})
 
 

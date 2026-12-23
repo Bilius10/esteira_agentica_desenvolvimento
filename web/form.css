@@ -205,3 +205,114 @@
 }
 .btn-start:hover { opacity: 0.9; }
 .btn-start:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* ── Repositórios: botões do topo ── */
+.btn-repo {
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.2s;
+}
+.btn-repo:hover { border-color: var(--line); }
+.btn-repo.dashed { border-style: dashed; }
+.btn-repo .label-short { display: none; }
+
+/* ── Repositórios: painel ── */
+.repo-modal { z-index: 55; }   /* acima do formulário (50), abaixo da confirmação (65) */
+.repo-modal [hidden],
+.field-repo [hidden] { display: none !important; }
+
+.repo-verify-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+.repo-verify-row input { flex: 1; min-width: 0; }
+.repo-verify-row .action-btn { flex-shrink: 0; }
+
+.repo-verify-result {
+  margin: 0 0 16px;
+  font-size: 13px;
+}
+.repo-verify-result.ok { color: var(--accent2); }
+.repo-verify-result.err { color: var(--warn); }
+
+.repo-section-title {
+  font-family: var(--font-display);
+  font-size: 14px;
+  margin: 8px 0 12px;
+}
+
+.field-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.field-label-row .field-label { margin-bottom: 0; }
+
+.link-btn {
+  padding: 4px 0;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--font-body);
+  font-size: 12px;
+  cursor: pointer;
+}
+.link-btn:hover { text-decoration: underline; }
+
+.field-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.repo-empty {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.repo-list {
+  list-style: none;
+  margin: 0 0 16px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.repo-list:empty { display: none; }
+
+.repo-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.repo-item-info { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.repo-item-name { font-size: 14px; font-weight: 600; }
+.repo-item-meta { font-size: 12px; color: var(--muted); }
+
+#rRemove { margin-right: auto; }
+
+.field input[readonly] { opacity: .7; cursor: default; }
+
+.btn-repo:focus-visible,
+.link-btn:focus-visible,
+.repo-item .action-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

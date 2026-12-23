@@ -112,6 +112,7 @@ class RunContext:
             title=task_input.title,
             model=task_input.model,
             repo_url=task_input.repo_url,
+            repo_id=task_input.repo_id,
             base_branch=task_input.base_branch,
             steps=[
                 StepState(
@@ -212,7 +213,8 @@ class RunContext:
         return {
             "task_id": r.task_id, "title": r.title, "status": r.status.value,
             "tokens": r.tokens, "started_at": r.started_at, "ended_at": r.ended_at,
-            "model": r.model, "repo_url": r.repo_url, "base_branch": r.base_branch,
+            "model": r.model, "repo_url": r.repo_url, "repo_id": r.repo_id,
+            "base_branch": r.base_branch,
             "phase": r.phase,
             "pr_url": (r.outputs.get("pr_result.json") or {}).get("pr_url", ""),
             "queued": self.queued,
