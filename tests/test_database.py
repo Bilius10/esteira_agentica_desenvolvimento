@@ -190,6 +190,47 @@ def test_save_run_grava_e_preserva_o_repo_id():
     assert database.list_runs()[0]["repo_id"] == repo["id"]
 
 
+def test_list_runs_filtra_por_repo_id():
+    api = database.create_repo(_repo_data())
+    web = database.create_repo(_repo_data(slug="acme/web", full_name="Acme/Web"))
+    for task_id, repo_id in (("api-1", api["id"]), ("api-2", api["id"]),
+                             ("web-1", web["id"]), ("sem-repo", None)):
+        run = _make_run(task_id=task_id)
+        run.repo_id = repo_id
+        database.save_run(run)
+
+    assert sorted(r["id"] for r in database.list_runs(repo_id=api["id"])) == ["api-1", "api-2"]
+    assert all(r["repo_id"] == api["id"] for r in database.list_runs(repo_id=api["id"]))
+    assert [r["id"] for r in database.list_runs(repo_id=web["id"])] == ["web-1"]
+    # Sem filtro (aba "Todos"): todas as runs, inclusive a sem vínculo.
+    assert sorted(r["id"] for r in database.list_runs()) == ["api-1", "api-2", "sem-repo", "web-1"]
+    assert database.list_runs(repo_id=999) == []
+
+
+def test_list_runs_repo_id_combina_com_status_e_limit():
+    api = database.create_repo(_repo_data())
+    web = database.create_repo(_repo_data(slug="acme/web", full_name="Acme/Web"))
+    specs = (
+        ("api-antiga", api["id"], RunStatus.RUNNING, 10.0),
+        ("api-nova", api["id"], RunStatus.RUNNING, 30.0),
+        ("api-feita", api["id"], RunStatus.DONE, 20.0),
+        ("web-rodando", web["id"], RunStatus.RUNNING, 40.0),
+    )
+    for task_id, repo_id, status, created in specs:
+        run = _make_run(task_id=task_id, status=status)
+        run.repo_id = repo_id
+        run.started_at = created          # save_run usa started_at como created_at
+        database.save_run(run)
+
+    rows = database.list_runs(status="running", repo_id=api["id"])
+    assert [r["id"] for r in rows] == ["api-nova", "api-antiga"]
+    rows = database.list_runs(status="running", repo_id=api["id"], limit=1)
+    assert [r["id"] for r in rows] == ["api-nova"]
+    rows = database.list_runs(status=RunStatus.DONE, repo_id=api["id"])
+    assert [r["id"] for r in rows] == ["api-feita"]
+    assert database.list_runs(status="done", repo_id=web["id"]) == []
+
+
 def test_list_repos_traz_a_contagem_de_tarefas():
     api = database.create_repo(_repo_data())
     database.create_repo(_repo_data(slug="acme/web", full_name="acme/Web"))

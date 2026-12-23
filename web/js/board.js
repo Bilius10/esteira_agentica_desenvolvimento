@@ -26,6 +26,27 @@ const PHASE_STEPS = {
 let _containers = {};
 let _onCardClick = null;
 
+// Todas as runs conhecidas (chave: task_id). O DOM só recebe as que passam no filtro.
+const _runs = new Map();
+let _filterRepoId = null;   // null = aba "Todos"
+
+function _key(run) {
+  return run.task_id || run.id;
+}
+
+function _matches(run) {
+  if (_filterRepoId === null) return true;
+  return run.repo_id != null && String(run.repo_id) === String(_filterRepoId);
+}
+
+/** Mais recentes primeiro; runs ainda sem ``created_at`` (recém-chegadas) vão no topo. */
+function _byNewest(a, b) {
+  const ta = a.created_at ?? Number.POSITIVE_INFINITY;
+  const tb = b.created_at ?? Number.POSITIVE_INFINITY;
+  if (ta === tb) return 0;
+  return tb > ta ? 1 : -1;
+}
+
 export function initBoard(containerEl, onCardClick) {
   _onCardClick = onCardClick;
   containerEl.innerHTML = '';
@@ -43,22 +64,44 @@ export function initBoard(containerEl, onCardClick) {
         <span class="col-count">0</span>
       </div>
       <div class="col-body"></div>
+      <p class="col-empty">Nenhuma tarefa</p>
     `;
     containerEl.appendChild(colEl);
     _containers[col.phase] = colEl.querySelector('.col-body');
   }
 }
 
+/** Substitui as runs conhecidas pelas recebidas e redesenha o quadro com o filtro atual. */
 export function renderBoard(runs) {
+  _runs.clear();
+  for (const run of runs) _runs.set(_key(run), run);
+  _renderAll();
+}
+
+/** Acrescenta ou atualiza runs (ex.: as de um repositório) sem descartar as demais. */
+export function mergeRuns(runs) {
+  for (const run of runs) {
+    const key = _key(run);
+    _runs.set(key, { ..._runs.get(key), ...run });
+  }
+  _renderAll();
+}
+
+/** Mostra só as runs do repositório (``null`` = todas, inclusive as sem vínculo). */
+export function setBoardFilter(repoId) {
+  _filterRepoId = repoId === null || repoId === undefined || repoId === '' ? null : Number(repoId);
+  _renderAll();
+}
+
+function _renderAll() {
   for (const phase in _containers) {
     _containers[phase].innerHTML = '';
   }
-  for (const run of runs) {
-    const phase = run.phase || 'backlog';
-    const container = _containers[phase];
+  const visible = [..._runs.values()].filter(_matches).sort(_byNewest);
+  for (const run of visible) {
+    const container = _containers[run.phase || 'backlog'];
     if (!container) continue;
-    const card = renderCard(run);
-    container.appendChild(card);
+    container.appendChild(renderCard(run));
   }
   updateColumnCounts();
 }
@@ -70,6 +113,7 @@ function renderCard(run) {
   const el = document.createElement('div');
   el.className = `card ${run.status}`;
   el.dataset.taskId = taskId;
+  el.dataset.repoId = run.repo_id ?? '';
   el.tabIndex = 0;
   el.setAttribute('role', 'group');
   el.setAttribute('aria-label', `Tarefa: ${run.title}`);
@@ -108,13 +152,42 @@ function findCard(taskId) {
   return document.querySelector(`.card[data-task-id="${taskId}"]`);
 }
 
-/** Redesenha o card e o coloca na raia da fase atual. */
+/** Primeira run conhecida (visível ou não) que atende o predicado, ou ``null``. */
+export function findRun(predicate) {
+  for (const run of _runs.values()) {
+    if (predicate(run)) return run;
+  }
+  return null;
+}
+
+/** Se o card da tarefa está no quadro (passou no filtro da aba atual). */
+export function isCardVisible(taskId) {
+  return Boolean(findCard(taskId));
+}
+
+/** Redesenha o card e o coloca na raia da fase atual; fora do filtro, o card sai do quadro. */
 export function upsertCard(run) {
-  const target = _containers[run.phase || 'backlog'];
+  const taskId = _key(run);
+  const previous = _runs.get(taskId);
+  const merged = {
+    ...previous,
+    ...run,
+    created_at: previous?.created_at ?? run.created_at ?? Date.now() / 1000,
+  };
+  _runs.set(taskId, merged);
+
+  const current = findCard(taskId);
+  if (!_matches(merged)) {
+    // Ex.: o repositório da tarefa mudou numa edição; ela deixa a aba atual.
+    if (current) current.remove();
+    updateColumnCounts();
+    return;
+  }
+
+  const target = _containers[merged.phase || 'backlog'];
   if (!target) return;
-  const current = findCard(run.task_id);
   const focused = current?.contains(document.activeElement);
-  const card = renderCard(run);
+  const card = renderCard(merged);
   if (current && current.parentElement === target) {
     current.replaceWith(card);
   } else {
@@ -127,6 +200,7 @@ export function upsertCard(run) {
 }
 
 export function removeCard(taskId) {
+  _runs.delete(taskId);
   findCard(taskId)?.remove();
   updateColumnCounts();
 }
@@ -137,8 +211,10 @@ export function updateColumnCounts() {
     if (!container) continue;
     const colEl = document.getElementById(col.id);
     if (!colEl) continue;
-    const count = container.children.length;
+    const count = container.querySelectorAll('.card').length;
     colEl.querySelector('.col-count').textContent = String(count);
+    const empty = colEl.querySelector('.col-empty');
+    if (empty) empty.hidden = count > 0;
   }
 }
 

@@ -373,9 +373,17 @@ def get_run_full(run_id: str) -> dict | None:
 
 
 def list_runs(
-    status: Any = None, phase: str | None = None, limit: int = 50, offset: int = 0
+    status: Any = None,
+    phase: str | None = None,
+    repo_id: int | None = None,
+    limit: int = 50,
+    offset: int = 0,
 ) -> list[dict]:
-    """Resumo das runs para o quadro (mais recentes primeiro), sem os artefatos."""
+    """Resumo das runs para o quadro (mais recentes primeiro), sem os artefatos.
+
+    Com ``repo_id``, só as runs vinculadas a esse repositório. Sem ``repo_id``, todas
+    as runs, inclusive as que ainda não têm vínculo com nenhum repositório.
+    """
     clauses: list[str] = []
     params: list[Any] = []
     if status is not None:
@@ -384,6 +392,9 @@ def list_runs(
     if phase is not None:
         clauses.append("phase = ?")
         params.append(_val(phase))
+    if repo_id is not None:
+        clauses.append("repo_id = ?")
+        params.append(repo_id)
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = _fetchall(
         f"""SELECT id, title, status, phase, model, repo_url, repo_id, base_branch, tokens,

@@ -360,6 +360,30 @@ def test_criar_run_com_repo_id_vincula_e_usa_a_url_canonica(client):
     assert client.get(f"/api/runs/{run_id}").json()["repo_id"] == repo["id"]
 
 
+def test_listar_runs_filtra_por_repo_id(client):
+    first = database.create_repo(REPO)
+    second = database.create_repo(OTHER_REPO)
+    first_run = client.post("/api/runs", json={**NEW_RUN, "repo_id": first["id"]}).json()["task_id"]
+    second_run = client.post("/api/runs", json={**NEW_RUN, "repo_id": second["id"]}).json()["task_id"]
+    loose_run = client.post("/api/runs", json=NEW_RUN).json()["task_id"]
+
+    response = client.get(f"/api/runs?repo_id={first['id']}")
+    assert response.status_code == 200
+    listing = response.json()
+    assert len(listing["runs"]) == 1
+    assert listing["runs"][0]["task_id"] == first_run
+    assert listing["runs"][0]["repo_id"] == first["id"]
+    assert listing["total"] == 3                      # o total continua global
+
+    every = client.get("/api/runs").json()
+    assert len(every["runs"]) == 3
+    assert {r["task_id"] for r in every["runs"]} == {first_run, second_run, loose_run}
+
+    nothing = client.get("/api/runs?repo_id=999").json()
+    assert nothing["runs"] == [] and nothing["total"] == 3
+    assert client.get("/api/runs?repo_id=abc").status_code == 422
+
+
 def test_criar_run_com_repo_id_inexistente_responde_422(client):
     response = client.post("/api/runs", json={**NEW_RUN, "repo_id": 999})
     assert response.status_code == 422
