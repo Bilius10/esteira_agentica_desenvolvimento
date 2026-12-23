@@ -1,7 +1,13 @@
 import * as api from './api.js';
 import { overlayOpened, dismissOverlay } from './overlay.js';
 
+const FIELD_IDS = ['fTitle', 'fDesc', 'fRepo', 'fBranch', 'fModel', 'fEffort', 'fRetries', 'fCheckpoint', 'fLint', 'fCogBase'];
+const EXTENSIBLE_SELECTS = new Set(['fModel', 'fEffort']);
+
 let _containerEl = null;
+let _editTaskId = null;
+let _onSaved = null;
+let _draft = null;
 
 export function initForm(containerEl) {
   _containerEl = containerEl;
@@ -9,7 +15,7 @@ export function initForm(containerEl) {
     <div class="modal-overlay" id="newTaskModal">
       <div class="new-task-drawer">
         <div class="ntd-header">
-          <div class="ntd-title">Nova Tarefa</div>
+          <div class="ntd-title" id="formTitle">Nova Tarefa</div>
           <button class="ntd-close" id="formClose" title="Fechar (Esc)">✕</button>
         </div>
         <div class="ntd-body">
@@ -101,13 +107,84 @@ export function openForm() {
   overlayOpened(hideForm);
 }
 
+/** Abre o formulário em modo edição, preenchido com o ``task_input`` de uma run não iniciada. */
+export function openEditForm(taskId, taskInput, onSaved) {
+  if (_editTaskId === null) _draft = _readValues();
+  _editTaskId = taskId;
+  _onSaved = onSaved;
+  _clearErrors();
+  const settings = taskInput.settings || {};
+  _writeValues({
+    fTitle: taskInput.title ?? '',
+    fDesc: taskInput.description ?? '',
+    fRepo: taskInput.repo_url ?? '',
+    fBranch: taskInput.base_branch || 'main',
+    fModel: taskInput.model ?? 'default',
+    fEffort: taskInput.effort ?? 'medium',
+    fRetries: String(settings.retry_max ?? 3),
+    fCheckpoint: String(settings.checkpoint_enabled ?? true),
+    fLint: String(settings.lint_enabled ?? true),
+    fCogBase: taskInput.cognitive_base_url || '',
+  });
+  _setMode(true);
+  _containerEl.querySelector('#newTaskModal').classList.add('open');
+  _containerEl.querySelector('#fTitle').focus();
+  overlayOpened(hideForm);
+}
+
 export function closeForm() {
   dismissOverlay(hideForm);
 }
 
-/** Só esconde: fechar sem querer não perde o que foi digitado. */
+/** Só esconde: fechar sem querer não perde o que foi digitado. Na edição, volta ao rascunho de Nova Tarefa. */
 function hideForm() {
   _containerEl.querySelector('#newTaskModal').classList.remove('open');
+  if (_editTaskId !== null) _leaveEditMode();
+}
+
+function _leaveEditMode() {
+  _clearErrors();
+  _containerEl.querySelectorAll('option[data-extra]').forEach(o => o.remove());
+  if (_draft) _writeValues(_draft);
+  _draft = null;
+  _editTaskId = null;
+  _onSaved = null;
+  _setMode(false);
+}
+
+function _setMode(edit) {
+  _containerEl.querySelector('#formTitle').textContent = edit ? 'Editar Tarefa' : 'Nova Tarefa';
+  _containerEl.querySelector('#formSubmit').textContent = edit ? 'Salvar alterações' : 'Criar Tarefa';
+}
+
+function _submitLabel() {
+  return _editTaskId !== null ? 'Salvar alterações' : 'Criar Tarefa';
+}
+
+/** Valores crus (sem trim) dos campos, para guardar e restaurar o rascunho. */
+function _readValues() {
+  const values = {};
+  for (const id of FIELD_IDS) values[id] = _containerEl.querySelector(`#${id}`).value;
+  return values;
+}
+
+/** Preenche os campos só por ``.value``: dados do usuário nunca viram HTML. */
+function _writeValues(values) {
+  for (const id of FIELD_IDS) {
+    const el = _containerEl.querySelector(`#${id}`);
+    const value = values[id] ?? '';
+    if (EXTENSIBLE_SELECTS.has(id)) _ensureOption(el, value);
+    el.value = value;
+  }
+}
+
+function _ensureOption(select, value) {
+  if (!value || [...select.options].some(o => o.value === value)) return;
+  const option = document.createElement('option');
+  option.value = value;
+  option.textContent = value;
+  option.dataset.extra = '1';
+  select.appendChild(option);
 }
 
 function resetForm() {
@@ -168,13 +245,21 @@ function collectFormData() {
 
 async function submitForm() {
   if (!validateForm()) return;
+  const editId = _editTaskId;
+  const onSaved = _onSaved;
   const btn = _containerEl.querySelector('#formSubmit');
   btn.disabled = true;
-  btn.textContent = 'Criando...';
+  btn.textContent = editId !== null ? 'Salvando...' : 'Criando...';
   try {
-    await api.createRun(collectFormData());
-    resetForm();
-    closeForm();
+    if (editId !== null) {
+      await api.updateRun(editId, collectFormData());
+      if (_editTaskId === editId) closeForm();   // o hide restaura o rascunho de Nova Tarefa
+      onSaved?.();
+    } else {
+      await api.createRun(collectFormData());
+      resetForm();
+      closeForm();
+    }
   } catch (e) {
     const footer = _containerEl.querySelector('.ntd-footer');
     let errEl = footer.querySelector('.error-msg');
@@ -186,6 +271,6 @@ async function submitForm() {
     errEl.textContent = `Erro: ${e.message}`;
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Criar Tarefa';
+    btn.textContent = _submitLabel();
   }
 }

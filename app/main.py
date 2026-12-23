@@ -141,6 +141,12 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
     return JSONResponse(row)
 
 
+@app.put("/api/runs/{task_id}")
+async def update_run_endpoint(task_id: str, req: TaskInputRequest) -> JSONResponse:
+    lifecycle.update(_live_run(task_id), req)
+    return JSONResponse({"ok": True, "task_id": task_id})
+
+
 @app.delete("/api/runs/{task_id}")
 async def delete_run_endpoint(task_id: str) -> JSONResponse:
     if not await lifecycle.delete(task_id):

@@ -1,14 +1,15 @@
-"""Ciclo de vida das runs: iniciar, tentar de novo, restaurar após reinício e excluir."""
+"""Ciclo de vida das runs: iniciar, tentar de novo, editar, restaurar após reinício e excluir."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from typing import Any, Optional
 
 from app import config, database
 from app.events import global_bus, now_ts
-from app.models import LogLevel, LogLine, RunStatus, StepStatus, TaskInput
+from app.models import LogLevel, LogLine, RunStatus, StepStatus, TaskInput, TaskInputRequest
 from app.pipeline.engine import ORDER, RUNS, WAIT_MARKS, PipelineEngine, RunContext
 from app.processes import git_ops, storage
 from app.processes.runner import offload
@@ -42,6 +43,38 @@ def retry(ctx: RunContext) -> str:
         raise RunConflict("esta tarefa não está parada em um erro")
     _launch(ctx, failed.id)
     return failed.id
+
+
+def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
+    """Edita os dados de entrada de uma run que nunca foi iniciada.
+
+    Só uma run parada no backlog (``idle``), que não esteja em execução nem na fila,
+    pode ser editada; nos outros casos lança ``RunConflict``. O ``task_id`` não muda e
+    ``agent_prompts``/``attachments`` mantêm o valor atual quando o corpo não os envia.
+    A edição vale em memória, no banco e no artefato ``task_input.json``, e por isso
+    continua valendo depois de reiniciar o servidor.
+    """
+    if ctx.active or ctx.queued or ctx.run.status != RunStatus.IDLE:
+        raise RunConflict("esta tarefa já foi iniciada e não pode mais ser editada")
+
+    data = req.model_dump()
+    if not data["agent_prompts"]:
+        data["agent_prompts"] = dict(ctx.task_input.agent_prompts)
+    if not data["attachments"]:
+        data["attachments"] = list(ctx.task_input.attachments)
+    new_input = TaskInput(**data, task_id=ctx.run.task_id)
+
+    ctx.task_input = new_input
+    run = ctx.run
+    run.title = new_input.title
+    run.model = new_input.model
+    run.repo_url = new_input.repo_url
+    run.base_branch = new_input.base_branch
+
+    database.save_run(run, new_input)  # sem phase: continua no backlog e mantém created_at
+    ctx.save_output("task_input.json", json.loads(new_input.model_dump_json()))
+    ctx.emit_run()
+    return new_input
 
 
 # ──────────────────────────── reinício do servidor ────────────────────────────
