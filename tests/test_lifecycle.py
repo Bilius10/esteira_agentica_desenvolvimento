@@ -1,5 +1,6 @@
 """Fila, parar, tentar de novo, reinício do servidor e exclusão."""
 import asyncio
+import contextlib
 import time
 
 import pytest
@@ -31,6 +32,19 @@ def restart():
     """Reinicia o servidor: a memória se perde e só o banco e o disco ficam."""
     RUNS.clear()
     lifecycle.restore_runs()
+
+
+async def abandon(task):
+    """Encerra a task da run antiga, como o fim do processo faria num reinício de verdade.
+
+    Sem isso ela continua viva no mesmo event loop. No caso do s7, se ela ainda estiver no
+    ``offload`` que vem antes da chamada ao agente quando o dublê travado é trocado de volta
+    pelo original, ela chama o agente normal e segue a pipeline em paralelo com a run
+    restaurada: mesmo workspace, mesma branch, e ao terminar apaga o workspace.
+    """
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 async def wait_checkpoint(ctx):
@@ -217,6 +231,7 @@ def test_run_interrompida_pelo_reinicio_continua_de_onde_parou(agents, github, s
         branch, tokens = ctx.branch_name, ctx.run.tokens
 
         restart()                                                  # a task antiga ficou para trás
+        await abandon(ctx.task)                                    # ...e morre com o processo antigo
         engine_mod_base().run_agent_async = original
         github.views = [pr_info("APPROVED")]
         new = RUNS[run_id]
