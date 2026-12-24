@@ -139,7 +139,9 @@ def test_leituras_repetidas_sao_agrupadas(agents):
     ctx = run(make_ctx())
     logs = ctx.run.step("s7").logs
     assert len(logs) < 80
-    assert sum(line.msg.startswith("Lendo ") for line in logs) == 8   # 40 arquivos, 5 por linha
+    # Só as linhas de leitura agrupada ('Lendo contexto: planner_context.md' é do próprio Coder).
+    grouped = [line for line in logs if line.msg.startswith('Lendo <span class="file">')]
+    assert len(grouped) == 8                                       # 40 arquivos, 5 por linha
     (summary,) = summary_of(logs)
     assert "300 leituras (260 repetidas)" in summary.msg
 
