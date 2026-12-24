@@ -4,8 +4,9 @@ e migração das runs antigas.
 
 A consulta ao GitHub passa por ``github.repo_api`` e ``github.list_open_issues``
 (chamados na hora da execução, para os testes poderem dublá-los). ``verify``,
-``verify_url`` e ``register`` são bloqueantes: a API os chama via ``offload``. A migração
-nunca fala com o GitHub.
+``verify_url``, ``register_records`` e ``register`` são bloqueantes: a API os chama via
+``offload``. ``publish_imported`` põe no ar as tarefas importadas e deve rodar no laço de
+eventos (emite os eventos do quadro). A migração nunca fala com o GitHub.
 """
 from __future__ import annotations
 
@@ -261,16 +262,17 @@ def _split_issues(
     return selected, ignored
 
 
-def register(req: RepoCreateRequest) -> dict:
-    """Verifica e cadastra o repositório com os padrões informados. Bloqueante.
+def register_records(req: RepoCreateRequest) -> tuple[dict, list[RunContext]]:
+    """Verifica e grava o cadastro com as issues importadas, sem publicar nada. Bloqueante.
 
-    As issues abertas marcadas em ``req.import_issues`` viram tarefas no backlog (sem
-    iniciar, marcadas como incompletas). Só as issues mostradas ao usuário
-    (``req.offered_issues``) e desmarcadas ficam registradas como ignoradas; uma issue
-    aberta depois da verificação não é registrada. Números que não estão abertos são
-    ignorados. Uma falha do GitHub lança ``RepoError`` antes de qualquer gravação, e a
-    gravação é uma transação só: nada fica pela metade. As runs só entram na memória e
-    no quadro depois do commit.
+    Devolve ``(repositório + imported_issues, contextos das runs importadas)``. As issues
+    marcadas em ``req.import_issues`` viram tarefas no backlog (sem iniciar, marcadas como
+    incompletas). Só as issues mostradas ao usuário (``req.offered_issues``) e desmarcadas
+    ficam registradas como ignoradas; uma issue aberta depois da verificação não é
+    registrada. Números que não estão abertos são ignorados. Uma falha do GitHub lança
+    ``RepoError`` antes de qualquer gravação, e a gravação é uma transação só: nada fica
+    pela metade. Os contextos devolvidos ainda não estão na memória nem no quadro: quem
+    chama os publica com ``publish_imported`` (no laço de eventos, por causa do SSE).
     """
     info = verify_url(req.url)
     issues = info.pop("issues")
@@ -299,14 +301,34 @@ def register(req: RepoCreateRequest) -> dict:
         repo = database.create_repo_with_issues(repo_data, build_runs, ignored)
     except sqlite3.IntegrityError:
         raise RepoError(409, f"O repositório {info['full_name']} já está cadastrado.") from None
+    return {**repo, "imported_issues": len(ctxs)}, list(ctxs)
 
+
+def publish_imported(ctxs: list[RunContext]) -> None:
+    """Põe no ar (memória, ``task_input.json`` e quadro) as runs já gravadas no banco.
+
+    Uma falha ao publicar uma run não desfaz o cadastro, que já foi commitado: ela fica
+    no log e a run volta na próxima subida do servidor (``restore_runs``).
+    """
     for ctx in ctxs:
         try:
             publish_run(ctx)
         except Exception:
             logger.exception("não foi possível publicar a tarefa %s trazida da issue",
                              ctx.run.task_id)
-    return {**repo, "imported_issues": len(ctxs)}
+
+
+def register(req: RepoCreateRequest) -> dict:
+    """Verifica e cadastra o repositório com os padrões informados. Bloqueante.
+
+    Igual a ``register_records`` seguido de ``publish_imported``: as runs importadas só
+    entram na memória e no quadro depois do commit. Devolve o repositório gravado mais
+    ``imported_issues``. A API usa as duas partes separadas, para publicar os eventos do
+    quadro no laço de eventos e não na thread do ``offload``.
+    """
+    repo, ctxs = register_records(req)
+    publish_imported(ctxs)
+    return repo
 
 
 def update_defaults(repo_id: int, req: RepoUpdateRequest) -> dict:

@@ -178,8 +178,13 @@ async def create_repo_endpoint(body: RepoCreateRequest) -> JSONResponse:
     """Cadastra o repositório. ``import_issues`` lista as issues abertas que viram tarefas.
 
     Devolve o repositório gravado mais ``imported_issues`` (quantas tarefas nasceram).
+    A consulta ao GitHub e a gravação rodam no ``offload``. As tarefas importadas são
+    publicadas aqui, no laço de eventos, depois do commit, porque os eventos do quadro
+    (SSE) não podem sair da thread do ``offload``.
     """
-    return JSONResponse(await offload(repos.register, body), status_code=201)
+    repo, ctxs = await offload(repos.register_records, body)
+    repos.publish_imported(ctxs)
+    return JSONResponse(repo, status_code=201)
 
 
 @app.put("/api/repos/{repo_id}")
