@@ -125,15 +125,20 @@ def _parse_test_counts(output: str) -> tuple[int, int]:
         return int(m.group(1)), int(m.group(2))
 
     # Cargo (Rust): "test result: ok. 10 passed; 2 failed; 0 ignored"
-    m = re.search(r"(\d+) passed;\s*(\d+) failed", output)
-    if m:
-        p, f = int(m.group(1)), int(m.group(2))
-        return p + f, f
+    # Uma linha por binário de teste (unidade, integração, doc): vale a soma.
+    found = re.findall(r"(\d+) passed;\s*(\d+) failed", output)
+    if found:
+        f = sum(int(failed) for _, failed in found)
+        return sum(int(passed) for passed, _ in found) + f, f
 
-    # PHPUnit: "Tests: 10, Assertions: 25, Failures: 2"
-    m = re.search(r"Tests:\s*(\d+),\s*Assertions:\s*\d+(?:,\s*Failures:\s*(\d+))?", output)
+    # PHPUnit: "OK (10 tests, 25 assertions)" ou "Tests: 10, Assertions: 25, Errors: 1, Failures: 2"
+    m = re.search(r"OK \((\d+) tests?, \d+ assertions?\)", output)
     if m:
-        return int(m.group(1)), int(m.group(2) or 0)
+        return int(m.group(1)), 0
+    m = re.search(r"Tests:\s*(\d+),\s*Assertions:\s*\d+(.*)", output)
+    if m:
+        return int(m.group(1)), sum(
+            int(n) for n in re.findall(r"(?:Errors|Failures):\s*(\d+)", m.group(2)))
 
     # dotnet: "Passed!  - Failed: 2, Passed: 8, Skipped: 0, Total: 10"
     m = re.search(r"Total:\s*(\d+)", output)

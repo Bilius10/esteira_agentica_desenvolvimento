@@ -68,6 +68,9 @@ def test_falha_ao_refazer_a_imagem_vai_para_o_reviewer(agents, monkeypatch):
     ("      Tests  3 passed (3)", (3, 0)),
     ("--- PASS: TestA (0.00s)\n--- FAIL: TestB (0.00s)\nFAIL", (2, 1)),
     ("test result: ok. 10 passed; 2 failed; 0 ignored", (12, 2)),
+    ("test result: ok. 10 passed; 0 failed\n\ntest result: FAILED. 3 passed; 2 failed", (15, 2)),
+    ("OK (10 tests, 25 assertions)", (10, 0)),
+    ("Tests: 10, Assertions: 25, Errors: 1, Failures: 2, Skipped: 1.", (10, 3)),
     ("nada reconhecido", (0, 0)),
 ])
 def test_contagem(output, expected):
@@ -128,3 +131,25 @@ def test_log_failure(fields, expected):
     ctx = _FakeCtx()
     s07._log_failure(ctx, _TestResult(task_id="t", status="fail", **fields))
     assert expected in ctx.logs[0] and fields["errors"][0] in ctx.logs[1]
+
+
+# ── detecção da toolchain ──
+@pytest.mark.parametrize("files, name, test", [
+    (["Cargo.toml", "web/package.json"], "cargo", ["cargo", "test"]),
+    (["web/package.json"], "node", ["npm", "test", "--prefix", "web"]),
+    (["build.gradle"], "gradle", ["gradle", "test"]),
+    (["build.gradle", "gradlew"], "gradle", ["sh", "./gradlew", "test"]),
+])
+def test_deteccao_da_toolchain(tmp_path, files, name, test):
+    repo = tmp_path / "projeto"
+    for file in files:
+        (repo / file).parent.mkdir(parents=True, exist_ok=True)
+        (repo / file).touch()
+    found = toolchain.detect(repo)
+    assert (found["name"], found["test"]) == (name, test)
+
+
+def test_comando_em_texto_respeita_aspas():
+    chosen = toolchain.choose(None, {"test": 'pytest -k "a or b"', "lint": "echo 'aberta"})
+    assert chosen["test"] == ["pytest", "-k", "a or b"]
+    assert chosen["lint"] == ["echo", "'aberta"]

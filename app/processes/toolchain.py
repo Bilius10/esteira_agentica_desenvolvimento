@@ -8,6 +8,7 @@ de testes (task-07) e lint (task-09) consomem essa decisão via ``resolve()``.
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 from typing import Optional
 
@@ -83,16 +84,14 @@ def detect(repo: Path) -> Optional[dict]:
         return {"name": "maven", "build": ["mvn", "-q", "compile"],
                 "test": ["mvn", "-q", "test"], "format": None, "lint": None}
     if has("build.gradle", "build.gradle.kts"):
-        return {"name": "gradle", "build": ["./gradlew", "build", "-x", "test"],
-                "test": ["./gradlew", "test"], "format": None, "lint": None}
-    # Procurar em subdiretórios comuns (api/, app/, backend/, server/, service/)
-    sub = _find_in_subdir(repo)
-    if sub:
-        return sub
+        gradle = ["sh", "./gradlew"] if has("gradlew") else ["gradle"]
+        return {"name": "gradle", "build": [*gradle, "build", "-x", "test"],
+                "test": [*gradle, "test"], "format": None, "lint": None}
     if has("Cargo.toml"):
         return {"name": "cargo", "build": ["cargo", "build"], "test": ["cargo", "test"],
                 "format": ["cargo", "fmt"], "lint": ["cargo", "clippy", "--fix", "--allow-dirty"]}
-    return None
+    # Só depois da raiz: um subprojeto não pode esconder a stack principal.
+    return _find_in_subdir(repo)
 
 
 def _as_argv(value) -> Optional[list[str]]:
@@ -100,7 +99,10 @@ def _as_argv(value) -> Optional[list[str]]:
     if value is None:
         return None
     if isinstance(value, str):
-        parts = value.split()
+        try:
+            parts = shlex.split(value)   # respeita aspas: pytest -k "a or b"
+        except ValueError:
+            parts = value.split()
         return parts or None
     if isinstance(value, list):
         parts = [str(x) for x in value if str(x).strip()]
