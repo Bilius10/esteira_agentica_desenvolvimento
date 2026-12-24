@@ -151,11 +151,19 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 | `ESTEIRA_RETRY_WAIT_S` | `60` | Espera (s) entre tentativas por quota/rate-limit do LLM. |
 | `ESTEIRA_RETRY_GIT_WAIT_S` | `10` | Espera (s) entre tentativas por erro de rede (git/gh). |
 
-**Acompanhamento do Coder:** na etapa **Implementação (Coder)**, o card mostra ao vivo o
-tempo em execução, o tempo desde a última atividade e o estado (`lendo o projeto`,
-`gerando o código` ou `sem atividade`). Os logs registram os arquivos lidos, as buscas, os
-arquivos já gerados e um resumo no fim. **Tentar de novo** (e o relançamento pelo Reviewer)
-mantém os logs das execuções anteriores, separados por uma linha `Nova execução do Coder`.
+**Acompanhamento dos agentes:** nas etapas do **Analyst**, do **Planner**, do **Coder** e
+do **Reviewer**, o card mostra ao vivo o tempo em execução, o tempo desde a última
+atividade e o estado (`lendo o projeto`, `gerando a resposta` — no Coder, `gerando o
+código` — ou `sem atividade`). Os logs de cada agente seguem a mesma ordem: início,
+atividade (leituras agrupadas, buscas e mensagens curtas do agente; a linha `Gerado:` com
+os arquivos já gerados aparece só no Coder), conclusões da etapa e um resumo final. O
+resumo traz duração, leituras, buscas, tokens e o resultado principal: complexidade e
+arquivos afetados no Analyst, número de passos no Planner, arquivos entregues no Coder e
+requisitos atendidos/pendentes no Reviewer. Linhas longas aparecem resumidas em uma linha
+e expandem com **mostrar tudo** (também pelo teclado e no celular). Falha, interrupção,
+**Tentar de novo** e as rodadas do Reviewer mantêm os logs das execuções anteriores,
+separados por uma linha `Nova execução do <agente>`. O aviso de inatividade
+(`ESTEIRA_AGENT_IDLE_WARN_S`) só informa: a execução continua.
 
 ---
 
@@ -202,7 +210,7 @@ app/
     retry.py           retry para erros transientes (LLM e git)
     steps/             um módulo por etapa (stepNN_*.py)
     agents/base.py     chamada ao CLI do Claude (sessão isolada, só leitura)
-    agents/prompting.py  trechos de prompt comuns aos agentes
+    agents/prompting.py  trechos de prompt comuns, acompanhamento ao vivo e formatação dos logs
   processes/           git, GitHub, Docker, toolchain e arquivos em disco
     runner.py          roda comandos sem travar o servidor e os encerra ao parar
     repos.py           cadastro de repositórios: normalização, verificação no GitHub e migração

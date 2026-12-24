@@ -1,5 +1,5 @@
-"""O que as quatro etapas de agente têm em comum: trechos do prompt, a chamada e o
-acompanhamento ao vivo do agente (``ActivityReporter``)."""
+"""O que as quatro etapas de agente têm em comum: trechos do prompt, a chamada, o
+acompanhamento ao vivo do agente (``ActivityReporter``) e a formatação dos logs."""
 from __future__ import annotations
 
 import asyncio
@@ -8,7 +8,7 @@ import math
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from app.config import settings
 from app.models import LogLevel
@@ -98,14 +98,74 @@ _READ_BATCH = 5
 _SEARCH_TERM_MAX = 80
 _SUMMARY_LEVEL = {"ok": LogLevel.OK, "interrompido": LogLevel.WARN, "erro": LogLevel.ERR}
 
+# Texto da fase "gerando" de cada perfil e resultado do resumo quando a etapa não informa um.
+GENERATING_CODE = "gerando o código"
+GENERATING_ANSWER = "gerando a resposta"
+NO_RESULT = "sem resultado"
 
-def _esc(text: str) -> str:
+
+# ──────────────────────────── formatação dos logs ────────────────────────────
+def esc(text: Any) -> str:
     """Escapa ``<``, ``>`` e ``&`` de tudo o que vem do agente antes de ir para o log."""
     return html.escape(str(text), quote=False)
 
 
-def _file_span(path: str) -> str:
-    return f'<span class="file">{_esc(path)}</span>'
+def file_span(path: Any) -> str:
+    """Caminho (ou termo) destacado no log, já escapado."""
+    return f'<span class="file">{esc(path)}</span>'
+
+
+# Nomes antigos, mantidos como aliases.
+_esc = esc
+_file_span = file_span
+
+
+def file_list(paths: Iterable[Any]) -> str:
+    """Caminhos destacados separados por vírgula; ``—`` quando não há nenhum."""
+    return ", ".join(file_span(p) for p in paths) or "—"
+
+
+def context_line(*names: str) -> str:
+    """Linha de início com os artefatos de contexto que o agente recebe."""
+    return "Lendo contexto: " + ", ".join(file_span(n) for n in names)
+
+
+def analyst_result(complexity: Any, n_files: int) -> str:
+    """Resultado principal do Analyst no resumo."""
+    return f"complexidade {esc(complexity)} · {n_files} arquivo(s) afetado(s)"
+
+
+def planner_result(n_steps: int) -> str:
+    """Resultado principal do Planner no resumo."""
+    return f"{n_steps} passo(s)"
+
+
+def reviewer_result(met: Optional[int], pending: int) -> str:
+    """Resultado principal do Reviewer no resumo.
+
+    Com gaps, o Reviewer não diz quantos requisitos foram atendidos: ``met=None`` mostra só
+    os pendentes, para o resumo trazer apenas dados reais.
+    """
+    if met is None:
+        return f"{pending} requisito(s) pendente(s)"
+    return f"{met} requisito(s) atendido(s) · {pending} pendente(s)"
+
+
+def mark_execution(ctx: RunContext, step_id: str, agent_label: str,
+                   attempt: Optional[int] = None) -> int:
+    """Conta as execuções da etapa nesta run e separa nos logs a nova das anteriores.
+
+    Devolve o número desta execução. A partir da segunda, registra a linha
+    ``──── Nova execução do <agente> (#N[, tentativa T]) ────``.
+    """
+    step = ctx.run.step(step_id)
+    executions = (step.extra.get("executions", 0) if step is not None else 0) + 1
+    ctx.set_extra(step_id, {"executions": executions})
+    if executions > 1:
+        detail = f", tentativa {attempt}" if attempt else ""
+        ctx.log(step_id, LogLevel.INFO,
+                f"──── Nova execução do {agent_label} (#{executions}{detail}) ────")
+    return executions
 
 
 def _format_duration(seconds: float) -> str:
@@ -123,24 +183,33 @@ def _quietly(action: Callable[[], Any]) -> None:
 class ActivityReporter:
     """Liga o stream do agente aos logs da etapa e ao estado ao vivo (``step.extra.agent_live``).
 
-    * registra leituras (agrupadas, com caminho relativo), buscas, mensagens curtas, a
-      passagem para "gerando o código" e os arquivos já gerados, tudo com escape HTML e
-      com um teto de linhas (``max_lines``); o que passar do teto só conta no resumo;
-    * grava fase, início, última atividade e o aviso de inatividade em
-      ``step.extra.agent_live`` no máximo a cada ``live_throttle_s`` (mudanças de fase na hora);
+    * registra leituras (agrupadas, com caminho relativo), buscas, mensagens curtas e a
+      passagem para a fase "gerando" (texto configurável em ``generating``: "gerando o
+      código" no Coder, "gerando a resposta" nos demais), tudo com escape HTML e com um
+      teto de linhas (``max_lines``); o que passar do teto só conta no resumo;
+    * com ``show_files`` (o padrão, usado pelo Coder), registra também os arquivos já
+      gerados (``Gerado:``); sem ele, os caminhos da resposta são ignorados;
+    * grava fase, rótulo da fase "gerando", início, última atividade e o aviso de
+      inatividade em ``step.extra.agent_live`` no máximo a cada ``live_throttle_s``
+      (mudanças de fase na hora);
     * avisa, sem interromper nada, quando passam ``idle_warn_s`` segundos sem nenhum evento;
     * fecha com um resumo (``finish``), também quando a execução falha ou é interrompida.
+      O resultado principal do resumo é o ``result`` informado pela etapa; sem ele, os
+      arquivos entregues (com ``show_files``) ou ``sem resultado``.
     """
 
     def __init__(self, ctx: RunContext, step_id: str, *, idle_warn_s: Optional[float] = None,
                  clock: Callable[[], float] = time.time, live_throttle_s: float = 3.0,
-                 max_lines: int = 80) -> None:
+                 max_lines: int = 80, generating: str = GENERATING_CODE,
+                 show_files: bool = True) -> None:
         self.ctx = ctx
         self.step_id = step_id
         self.idle_warn_s = float(settings.agent_idle_warn_s if idle_warn_s is None else idle_warn_s)
         self.clock = clock
         self.live_throttle_s = live_throttle_s
         self.max_lines = max_lines
+        self.generating = generating
+        self.show_files = show_files
         # contadores do resumo
         self.reads = 0
         self.repeated_reads = 0
@@ -176,7 +245,8 @@ class ActivityReporter:
             return
         self._watcher = loop.create_task(self._watch_idle())
 
-    def finish(self, outcome: str, files_delivered: Optional[int] = None) -> None:
+    def finish(self, outcome: str, files_delivered: Optional[int] = None, *,
+               result: Optional[str] = None) -> None:
         """Encerra o acompanhamento e registra o resumo. Idempotente e nunca lança."""
         if self._finished:
             return
@@ -187,7 +257,7 @@ class ActivityReporter:
         _quietly(self._flush_reads)
         _quietly(lambda: self.ctx.clear_extra(self.step_id, _LIVE_KEY))
         _quietly(lambda: self._log(_SUMMARY_LEVEL.get(outcome, LogLevel.INFO),
-                                   self._summary(files_delivered)))
+                                   self._summary(files_delivered, result)))
 
     # ---- eventos do stream ----
     def on_activity(self, act: Activity) -> None:
@@ -216,15 +286,16 @@ class ActivityReporter:
         elif kind == "text":
             self.texts += 1
             if self.phase == "reading" and act.value:
-                self._emit_line(LogLevel.INFO, f"Agente: {_esc(act.value)}")
+                self._emit_line(LogLevel.INFO, f"Agente: {esc(act.value)}")
         elif kind == "generating":
             if self.phase != "generating":
                 self.phase = "generating"
-                self._log(LogLevel.INFO, f"Leitura concluída — gerando o código "
+                self._log(LogLevel.INFO, f"Leitura concluída — {self.generating} "
                                          f"({self.reads} leituras, {self.searches} buscas)")
                 force = True
         elif kind == "file":
-            self._on_file(act.value)
+            if self.show_files:
+                self._on_file(act.value)
         self._push_live(force=force)
 
     def _on_read(self, raw: str) -> None:
@@ -241,9 +312,9 @@ class ActivityReporter:
     def _on_search(self, act: Activity) -> None:
         self.searches += 1
         term = act.value if len(act.value) <= _SEARCH_TERM_MAX else act.value[:_SEARCH_TERM_MAX] + "…"
-        msg = f"Buscando ({_esc(act.tool or 'busca')}) {_file_span(term)}"
+        msg = f"Buscando ({esc(act.tool or 'busca')}) {file_span(term)}"
         if act.path:
-            msg += f" em {_file_span(self._rel(act.path))}"
+            msg += f" em {file_span(self._rel(act.path))}"
         self._emit_line(LogLevel.INFO, msg)
 
     def _on_file(self, raw: str) -> None:
@@ -252,7 +323,7 @@ class ActivityReporter:
             return
         self.seen_files.add(path)
         self.files_streamed += 1
-        self._emit_line(LogLevel.INFO, f"Gerado: {_file_span(path)}")
+        self._emit_line(LogLevel.INFO, f"Gerado: {file_span(path)}")
 
     # ---- caminhos ----
     def _rel(self, raw: str) -> str:
@@ -294,9 +365,17 @@ class ActivityReporter:
         if not self.pending_reads:
             return
         paths, self.pending_reads = self.pending_reads, []
-        self._emit_line(LogLevel.INFO, "Lendo " + ", ".join(_file_span(p) for p in paths))
+        self._emit_line(LogLevel.INFO, "Lendo " + ", ".join(file_span(p) for p in paths))
 
-    def _summary(self, files_delivered: Optional[int]) -> str:
+    def _main_result(self, files_delivered: Optional[int], result: Optional[str]) -> str:
+        if result is not None:
+            return result
+        if self.show_files:
+            return ("nenhum arquivo entregue" if files_delivered is None
+                    else f"{files_delivered} arquivo(s) entregue(s)")
+        return NO_RESULT
+
+    def _summary(self, files_delivered: Optional[int], result: Optional[str] = None) -> str:
         now = self.clock()
         start = self.started_at if self.started_at is not None else now
         parts = [
@@ -304,8 +383,7 @@ class ActivityReporter:
             f"{self.reads} leituras ({self.repeated_reads} repetidas)",
             f"{self.searches} buscas",
             f"{self.tokens if self.tokens else '—'} tokens",
-            ("nenhum arquivo entregue" if files_delivered is None
-             else f"{files_delivered} arquivo(s) entregue(s)"),
+            self._main_result(files_delivered, result),
         ]
         if self.suppressed:
             parts.append(f"{self.suppressed} registros agrupados")
@@ -315,6 +393,7 @@ class ActivityReporter:
     def _live_state(self) -> dict[str, Any]:
         return {
             "phase": self.phase,
+            "generating_label": self.generating,
             "started_at": self.started_at,
             "last_activity_at": self.last_activity_at,
             "idle": self.idle,

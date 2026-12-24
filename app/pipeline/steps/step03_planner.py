@@ -3,6 +3,9 @@
 Sessão isolada: recebe o conteúdo do ``analyst_context.md`` (injetado no prompt,
 com o nome do arquivo de origem) + base cognitiva própria e produz o
 ``planner_context.md``.
+
+Enquanto o agente trabalha, ``ActivityReporter`` mostra ao vivo o que ele lê e busca; os
+logs seguem a ordem início, atividade, conclusões e resumo (também ao falhar ou parar).
 """
 from __future__ import annotations
 
@@ -13,7 +16,8 @@ from app.models import LogLevel, PlanOutput, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.agents.base import cognitive_base_path
 from app.pipeline.agents.prompting import (
-    attachments_section, call_agent, cognitive_base_section, key_files_section, tree_section,
+    GENERATING_ANSWER, ActivityReporter, attachments_section, call_agent, cognitive_base_section,
+    context_line, esc, file_span, key_files_section, mark_execution, planner_result, tree_section,
 )
 from app.pipeline.context import planner_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
@@ -46,7 +50,7 @@ def _rejected_plan_section(ctx: RunContext) -> str:
     )
 
 
-async def _plan(ctx: RunContext) -> PlanOutput:
+async def _plan(ctx: RunContext, activity: ActivityReporter) -> PlanOutput:
     ti = ctx.task_input
     data = await call_agent(
         ctx, "s4", AGENT,
@@ -59,6 +63,7 @@ async def _plan(ctx: RunContext) -> PlanOutput:
         + await offload(pr_feedback.rework_section, ctx, REWORK_INSTRUCTIONS)
         + _rejected_plan_section(ctx)
         + "\nProduza o plan_output.json conforme sua base cognitiva.",
+        activity=activity,
     )
     if not data.get("steps"):
         raise RuntimeError("a resposta não trouxe os passos do plano")
@@ -68,28 +73,44 @@ async def _plan(ctx: RunContext) -> PlanOutput:
                          "cognitive_base": cognitive_base_path(AGENT)})
 
 
+def _step_line(order: int, action: str, file: str) -> str:
+    line = f"{order}. {esc(action)}"
+    return f"{line} → {file_span(file)}" if file else line
+
+
 @register("s4")
 async def planejar(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s4", StepStatus.RUNNING)
-    ctx.log("s4", LogLevel.INFO, 'Lendo contexto: <span class="file">analyst_context.md</span>')
+    mark_execution(ctx, "s4", "Planner")
+
+    # Início: o que o agente recebe.
+    ctx.log("s4", LogLevel.INFO, context_line("analyst_context.md"))
     feedbacks = ctx.run.outputs.get(PLAN_FEEDBACK) or []
     if feedbacks:
-        ctx.log("s4", LogLevel.INFO, f"Replanejando com feedback do usuário: {feedbacks[-1]}")
+        ctx.log("s4", LogLevel.INFO, f"Replanejando com feedback do usuário: {esc(feedbacks[-1])}")
 
+    activity = ActivityReporter(ctx, "s4", generating=GENERATING_ANSWER, show_files=False)
     try:
-        plan = await _plan(ctx)
+        activity.start()
+        plan = await _plan(ctx, activity)
+
+        # Conclusões, antes do resumo.
+        for s in plan.steps:
+            ctx.log("s4", LogLevel.INFO, _step_line(s.order, s.action, s.file))
+        plan_data = json.loads(plan.model_dump_json())
+        ctx.save_output("plan_output.json", plan_data)
+        ctx.save_context("planner_context.md", planner_to_md(plan_data))
+        ctx.log("s4", LogLevel.OK, f"Plano finalizado — {len(plan.steps)} passos")
+        ctx.log("s4", LogLevel.OK, 'Contexto salvo: <span class="file">planner_context.md</span>')
+        activity.finish("ok", result=planner_result(len(plan.steps)))
     except Exception as exc:
+        activity.finish("erro")
         ctx.log("s4", LogLevel.ERR, f"Falha no Planner ({exc}) — planejamento não gerado")
         ctx.set_status("s4", StepStatus.ERROR)
         return STOP
+    finally:
+        # Interrupção (CancelledError) não passa pelo except: o resumo sai mesmo assim.
+        activity.finish("interrompido")
 
-    for s in plan.steps:
-        ctx.log("s4", LogLevel.INFO,
-                f'{s.order}. {s.action} → <span class="file">{s.file}</span>')
-    plan_data = json.loads(plan.model_dump_json())
-    ctx.save_output("plan_output.json", plan_data)
-    ctx.save_context("planner_context.md", planner_to_md(plan_data))
-    ctx.log("s4", LogLevel.OK, f"Plano finalizado — {len(plan.steps)} passos")
-    ctx.log("s4", LogLevel.OK, 'Contexto salvo: <span class="file">planner_context.md</span>')
     ctx.set_status("s4", StepStatus.DONE)
     return CONTINUE

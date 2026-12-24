@@ -252,6 +252,53 @@ def test_atividade_chega_antes_do_fim(monkeypatch, tmp_path):
     asyncio.run(main())
 
 
+def test_reporter_de_resposta_com_stream_real(monkeypatch, tmp_path):
+    read_path = str(tmp_path / "repo" / "app" / "main.py")
+    answer = '```json\n{"steps": [{"order": 1, "file": "app/a.py", "path": "app/a.py"}]}\n```'
+    repo = fake_cli(monkeypatch, tmp_path, [
+        out({"type": "system", "subtype": "init"}),
+        assistant(tool("Read", file_path=read_path), tool("Grep", pattern="<b>x</b>", path="app")),
+        {"wait_file": "go"},
+        assistant({"type": "text", "text": answer}),
+        result_event(answer),
+    ])
+    ctx = make_ctx()
+    ctx.workspace = repo
+    reporter = prompting.ActivityReporter(ctx, "s4", idle_warn_s=0, generating=prompting.GENERATING_ANSWER,
+                                          show_files=False)
+    step = ctx.run.step("s4")
+
+    async def main():
+        reporter.start()
+        task = asyncio.create_task(REAL_RUN_AGENT("default", "s", "u", workspace=repo,
+                                                  on_activity=reporter.on_activity))
+        for _ in range(1000):
+            if any(line.msg.startswith("Buscando (Grep)") for line in step.logs):
+                break
+            if task.done():
+                raise AssertionError(f"o agente terminou antes da busca: {task.exception()!r}")
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("a busca não apareceu nos logs")
+        assert not task.done()                                # atividade em tempo real
+        (repo / "go").touch()
+        result = await asyncio.wait_for(task, timeout=10)
+        assert result.text == answer
+        reporter.finish("ok", result=prompting.planner_result(1))
+    asyncio.run(main())
+
+    msgs = [line.msg for line in step.logs]
+    text = "\n".join(msgs)
+    assert 'Lendo <span class="file">app/main.py</span>' in msgs
+    assert "&lt;b&gt;" in text and "<b>" not in text
+    assert "Leitura concluída — gerando a resposta (1 leituras, 1 buscas)" in msgs
+    assert not any(m.startswith("Gerado:") for m in msgs)
+    summaries = [m for m in msgs if m.startswith("Resumo:")]
+    assert len(summaries) == 1 and "1 passo(s)" in summaries[0]
+    assert msgs[-1] == summaries[0]
+    assert "agent_live" not in step.extra
+
+
 def test_mensagens_parciais(monkeypatch, tmp_path):
     full = '{"files": [{"path": "app/x.py", "content": "print(1)"}]}'
     repo = fake_cli(monkeypatch, tmp_path, [

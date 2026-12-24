@@ -4,8 +4,9 @@ Sessão isolada: recebe o conteúdo do ``planner_context.md`` (injetado no promp
 com o nome do arquivo de origem) + base cognitiva própria e devolve os arquivos e
 testes, que esta etapa grava no workspace. Produz ``coder_context.md``.
 
-Enquanto o agente trabalha, ``ActivityReporter`` mostra ao vivo o que ele lê, busca e gera,
-e cada execução termina com um resumo (também ao falhar ou ser interrompida).
+Enquanto o agente trabalha, ``ActivityReporter`` mostra ao vivo o que ele lê, busca e gera.
+Os logs seguem a ordem comum aos agentes (início, atividade, conclusões e resumo), e cada
+execução termina com um resumo (também ao falhar ou ser interrompida).
 """
 from __future__ import annotations
 
@@ -18,7 +19,8 @@ from app.models import CoderOutput, LogLevel, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.agents.base import cognitive_base_path
 from app.pipeline.agents.prompting import (
-    ActivityReporter, attachments_section, call_agent, cognitive_base_section, tree_section,
+    ActivityReporter, attachments_section, call_agent, cognitive_base_section, context_line, esc,
+    file_span, mark_execution, tree_section,
 )
 from app.pipeline.context import coder_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
@@ -145,32 +147,23 @@ def _write(repo: Path, files: list[CodeFile]) -> tuple[list[str], str]:
     return refused, git_ops.staged_diff(repo)
 
 
-def _mark_execution(ctx: RunContext) -> None:
-    """Conta as execuções do Coder nesta run e separa nos logs a nova das anteriores."""
-    executions = ctx.run.step("s7").extra.get("executions", 0) + 1
-    ctx.set_extra("s7", {"executions": executions})
-    if executions > 1:
-        ctx.log("s7", LogLevel.INFO,
-                f"──── Nova execução do Coder (#{executions}, tentativa {ctx.attempt}) ────")
-
-
 @register("s7")
 async def codar(ctx: RunContext) -> Optional[str]:
     ctx.run.step("s7").attempt = ctx.attempt
     ctx.set_status("s7", StepStatus.RUNNING)
-    _mark_execution(ctx)
+    mark_execution(ctx, "s7", "Coder", ctx.attempt)
 
     if ctx.delta:
         ctx.log("s7", LogLevel.INFO, f"Tentativa {ctx.attempt} — recebendo delta_task.json (sessão nova)")
         for gap in ctx.delta.get("gaps", []):
-            ctx.log("s7", LogLevel.WARN, f"Gap a corrigir: {gap}")
+            ctx.log("s7", LogLevel.WARN, f"Gap a corrigir: {esc(gap)}")
         # Guarda a tentativa anterior em um commit: o diff mostra só o que esta mudou.
         if ctx.workspace:
             await offload(git_ops.commit_staged, ctx.workspace, "wip: tentativa anterior")
 
     plan = ctx.run.outputs.get("plan_output.json", {"steps": []})
     detected = toolchain.detect(ctx.workspace) if ctx.workspace else None
-    ctx.log("s7", LogLevel.INFO, 'Lendo contexto: <span class="file">planner_context.md</span>')
+    ctx.log("s7", LogLevel.INFO, context_line("planner_context.md"))
 
     activity = ActivityReporter(ctx, "s7")
     try:
@@ -180,11 +173,40 @@ async def codar(ctx: RunContext) -> Optional[str]:
         for file in files:
             shrunk = _shrunk(ctx.workspace, file)
             verb = "Escrevendo testes em" if file.is_test else "Gravando"
-            ctx.log("s7", LogLevel.INFO, f'{verb} <span class="file">{file.path}</span>...')
+            ctx.log("s7", LogLevel.INFO, f"{verb} {file_span(file.path)}...")
             if shrunk:
                 ctx.log("s7", LogLevel.WARN,
-                        f"{file.path} encolheu de {shrunk[0]} para {shrunk[1]} linhas — confira no diff")
+                        f"{esc(file.path)} encolheu de {shrunk[0]} para {shrunk[1]} linhas — confira no diff")
         refused, diff = await offload(_write, ctx.workspace, files)
+
+        # Conclusões: vêm antes do resumo, que é sempre a última linha do agente.
+        for path in refused:
+            ctx.log("s7", LogLevel.WARN, f"{esc(path)} está no .gitignore e não irá para o PR")
+        if not diff.strip():
+            ctx.log("s7", LogLevel.WARN, "O Coder devolveu os arquivos sem nenhuma alteração")
+        ctx.emit_diff(diff)
+
+        tc = toolchain.choose(detected, data.get("toolchain")) or {}
+        if tc:
+            ctx.log("s7", LogLevel.INFO,
+                    f"Toolchain decidida: {esc(tc.get('name', '—'))} — testes: "
+                    f"{file_span(' '.join(tc.get('test') or []) or '—')}")
+
+        out = CoderOutput(
+            task_id=ctx.run.task_id,
+            files_changed=[f.path for f in files if not f.is_test],
+            tests_written=[f.path for f in files if f.is_test],
+            pr_description=data.get("pr_description") or plan.get("pr_description", ""),
+            attempt=ctx.attempt,
+            toolchain=tc,
+            cognitive_base=cognitive_base_path(AGENT),
+            task_ref=ctx.run.task_id,
+        )
+        coder_data = json.loads(out.model_dump_json())
+        ctx.save_output("coder_output.json", coder_data)
+        ctx.save_context("coder_context.md", coder_to_md(coder_data))
+        ctx.log("s7", LogLevel.OK, f"{len(files)} arquivo(s) entregue(s)")
+        ctx.log("s7", LogLevel.OK, 'Contexto salvo: <span class="file">coder_context.md</span>')
         activity.finish("ok", len(files))
     except Exception as exc:
         activity.finish("erro")
@@ -196,32 +218,5 @@ async def codar(ctx: RunContext) -> Optional[str]:
         # Nos outros caminhos o resumo já foi registrado e esta chamada não faz nada.
         activity.finish("interrompido")
 
-    for path in refused:
-        ctx.log("s7", LogLevel.WARN, f"{path} está no .gitignore e não irá para o PR")
-    if not diff.strip():
-        ctx.log("s7", LogLevel.WARN, "O Coder devolveu os arquivos sem nenhuma alteração")
-    ctx.emit_diff(diff)
-
-    tc = toolchain.choose(detected, data.get("toolchain")) or {}
-    if tc:
-        ctx.log("s7", LogLevel.INFO,
-                f"Toolchain decidida: {tc.get('name', '—')} — testes: "
-                f"<span class=\"file\">{' '.join(tc.get('test') or []) or '—'}</span>")
-
-    out = CoderOutput(
-        task_id=ctx.run.task_id,
-        files_changed=[f.path for f in files if not f.is_test],
-        tests_written=[f.path for f in files if f.is_test],
-        pr_description=data.get("pr_description") or plan.get("pr_description", ""),
-        attempt=ctx.attempt,
-        toolchain=tc,
-        cognitive_base=cognitive_base_path(AGENT),
-        task_ref=ctx.run.task_id,
-    )
-    coder_data = json.loads(out.model_dump_json())
-    ctx.save_output("coder_output.json", coder_data)
-    ctx.save_context("coder_context.md", coder_to_md(coder_data))
-    ctx.log("s7", LogLevel.OK, f"{len(files)} arquivo(s) entregue(s)")
-    ctx.log("s7", LogLevel.OK, 'Contexto salvo: <span class="file">coder_context.md</span>')
     ctx.set_status("s7", StepStatus.DONE)
     return CONTINUE

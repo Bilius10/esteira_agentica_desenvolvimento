@@ -73,6 +73,10 @@ GOTO_PREFIX = "goto:"
 # estado ao vivo do agente): somem ao sair de RUNNING/WAITING e ao restaurar a run.
 WAIT_MARKS = ("checkpoint", "awaiting_review", "agent_live")
 
+# Etapas de agente (Analyst, Planner, Coder e Reviewer): guardam o histórico das execuções.
+# Ao tentar de novo, os logs anteriores ficam e a nova execução aparece depois deles.
+KEEP_LOGS_STEPS = frozenset({"s2", "s4", "s7", "s9"})
+
 StepHandler = Callable[["RunContext"], Awaitable[Optional[str]]]
 HANDLERS: dict[str, StepHandler] = {}
 
@@ -280,8 +284,10 @@ class RunContext:
     def reset_step(self, step_id: str, keep_logs: bool = False) -> None:
         """Volta uma etapa ao estado inicial, para ser refeita.
 
-        Com ``keep_logs``, os logs (em memória e no banco) e o contador ``executions`` de
-        ``step.extra`` são preservados: a nova execução aparece depois das anteriores.
+        Com ``keep_logs``, os logs (em memória e no banco) são preservados e, de
+        ``step.extra``, só sobrevive o contador ``executions``: a nova execução aparece
+        depois das anteriores. ``escalation``, ``retry_badge``, ``retry_banner``,
+        ``pr_round`` e ``agent_live`` da execução anterior são descartados.
         """
         step = self.run.step(step_id)
         if step is None:
@@ -344,6 +350,7 @@ class RunContext:
         """Marca a run como em execução e devolve o índice da primeira etapa a rodar."""
         first = ORDER.index(start_at) if start_at else 0
         if start_at:
+            # Lida antes do reset abaixo, que descarta a escalation do Reviewer.
             escalation = self.run.step("s9").extra.get("escalation")
             if escalation:
                 # O Reviewer esgotou as tentativas: tentar de novo é dar uma nova série ao Coder.
@@ -353,8 +360,8 @@ class RunContext:
                 })
                 first = ORDER.index("s7")
             for step_id in ORDER[first:]:
-                # O Coder mantém os logs das execuções anteriores; as outras etapas recomeçam.
-                self.reset_step(step_id, keep_logs=step_id == "s7")
+                # As etapas de agente mantêm os logs das execuções anteriores; as outras recomeçam.
+                self.reset_step(step_id, keep_logs=step_id in KEEP_LOGS_STEPS)
         self.run.status = RunStatus.RUNNING
         self.run.started_at = self.run.started_at or time.time()
         self.run.ended_at = None

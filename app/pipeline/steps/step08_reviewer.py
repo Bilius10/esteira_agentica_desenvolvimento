@@ -6,6 +6,9 @@ Sessão isolada: recebe a tarefa, o plano, o código entregue e o resultado dos 
 * **Última tentativa** → escala para o usuário (a run para; retomar dá nova série ao Coder).
 
 Se o Reviewer não responder, a etapa para com erro: uma entrega nunca é aprovada sem revisão.
+
+Enquanto o agente trabalha, ``ActivityReporter`` mostra ao vivo o que ele lê e busca. Os
+logs de cada rodada ficam, separados por "Nova execução do Reviewer".
 """
 from __future__ import annotations
 
@@ -16,7 +19,8 @@ from app.models import DeltaTask, LogLevel, ReviewOutput, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.agents.base import cognitive_base_path
 from app.pipeline.agents.prompting import (
-    attachments_section, call_agent, cognitive_base_section, tree_section,
+    GENERATING_ANSWER, ActivityReporter, attachments_section, call_agent, cognitive_base_section,
+    context_line, esc, mark_execution, reviewer_result, tree_section,
 )
 from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
 from app.processes import git_ops
@@ -71,9 +75,9 @@ def _prompt(ctx: RunContext) -> str:
     )
 
 
-async def _review(ctx: RunContext, test_result: dict) -> list[str]:
+async def _review(ctx: RunContext, test_result: dict, activity: ActivityReporter) -> list[str]:
     """Gaps da entrega; lista vazia = completa. Lança se não houve uma revisão de verdade."""
-    data = await call_agent(ctx, "s9", AGENT, await offload(_prompt, ctx))
+    data = await call_agent(ctx, "s9", AGENT, await offload(_prompt, ctx), activity=activity)
     if not isinstance(data.get("complete"), bool):
         raise RuntimeError("a resposta não disse se a entrega está completa")
     tests_pass = test_result.get("status") == "pass"
@@ -98,26 +102,50 @@ def _escalate(ctx: RunContext, gaps: list[str], reason: str) -> str:
 
 @register("s9")
 async def revisar(ctx: RunContext) -> Optional[str]:
-    ctx.reset_step("s9")  # avaliação fresca a cada rodada
+    # Avaliação fresca a cada rodada, mantendo os logs das anteriores: de extra só fica
+    # "executions" (escalation, retry_badge e retry_banner da rodada passada são descartados).
+    ctx.reset_step("s9", keep_logs=True)
     attempt = ctx.attempt
     retry_max = max(1, ctx.task_input.settings.retry_max)
     ctx.set_status("s9", StepStatus.RUNNING)
+    mark_execution(ctx, "s9", "Reviewer", attempt)
+
+    # Início: o que o agente recebe.
     ctx.log("s9", LogLevel.INFO, "Comparando requisitos da tarefa vs. entregue...")
+    ctx.log("s9", LogLevel.INFO, context_line(
+        "analyst_output.json", "plan_output.json", "coder_output.json", "test_result.json"))
 
     coder = ctx.run.outputs.get("coder_output.json", {})
     test_result = ctx.run.outputs.get("test_result.json", {})
+    activity = ActivityReporter(ctx, "s9", generating=GENERATING_ANSWER, show_files=False)
     try:
-        gaps = await _review(ctx, test_result)
+        activity.start()
+        gaps = await _review(ctx, test_result, activity)
+
+        # Conclusões, antes do resumo.
+        if not gaps:
+            analyst = ctx.run.outputs.get("analyst_output.json", {})
+            reqs = _requirements(analyst, ctx.task_input.description)
+            for r in reqs:
+                ctx.log("s9", LogLevel.INFO, f"✓ {esc(r)}")
+            ctx.log("s9", LogLevel.OK, "Completude: 100% — todos os requisitos entregues")
+            result = reviewer_result(len(reqs), 0)
+        else:
+            for g in gaps:
+                ctx.log("s9", LogLevel.WARN, f"Gap detectado: {esc(g)}")
+            result = reviewer_result(None, len(gaps))
+        activity.finish("ok", result=result)
     except Exception as exc:
+        activity.finish("erro")
         ctx.log("s9", LogLevel.ERR, f"Falha no Reviewer ({exc}) — entrega não revisada")
         ctx.set_status("s9", StepStatus.ERROR)
         return STOP
+    finally:
+        # Interrupção (CancelledError) não passa pelo except: o resumo sai mesmo assim.
+        activity.finish("interrompido")
 
+    # Decisões da esteira.
     if not gaps:
-        analyst = ctx.run.outputs.get("analyst_output.json", {})
-        for r in _requirements(analyst, ctx.task_input.description):
-            ctx.log("s9", LogLevel.INFO, f"✓ {r}")
-        ctx.log("s9", LogLevel.OK, "Completude: 100% — todos os requisitos entregues")
         review = ReviewOutput(
             task_id=ctx.run.task_id, complete=True, attempt=attempt, gaps=[],
             pr_description=coder.get("pr_description", ""),
@@ -128,8 +156,6 @@ async def revisar(ctx: RunContext) -> Optional[str]:
         ctx.set_status("s9", StepStatus.DONE)
         return CONTINUE
 
-    for g in gaps:
-        ctx.log("s9", LogLevel.WARN, f"Gap detectado: {g}")
     if attempt > 1 and test_result.get("env_error"):
         return _escalate(ctx, gaps, "O comando de teste não pôde ser executado em 2 tentativas")
     if attempt >= retry_max:
