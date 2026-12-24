@@ -26,7 +26,7 @@ from app.models import (
 from app.pipeline import lifecycle, steps  # noqa: F401  (steps registra os handlers)
 from app.pipeline.agents.base import claude_cli_path
 from app.pipeline.engine import RUNS, RunContext, create_run, get_run, init_semaphore
-from app.processes import attachments, repos
+from app.processes import attachments, issue_sync, repos
 from app.processes.runner import offload
 
 app = FastAPI(title="Esteira Agêntica Local", version="0.3.0")
@@ -60,6 +60,7 @@ async def _startup() -> None:
     init_semaphore()
     lifecycle.restore_runs()
     app.state.retention = asyncio.create_task(lifecycle.retention_loop())
+    app.state.issue_sync = asyncio.create_task(issue_sync.sync_loop())
 
 
 @app.exception_handler(lifecycle.RunConflict)
@@ -185,6 +186,17 @@ async def create_repo_endpoint(body: RepoCreateRequest) -> JSONResponse:
     repo, ctxs = await offload(repos.register_records, body)
     repos.publish_imported(ctxs)
     return JSONResponse(repo, status_code=201)
+
+
+@app.post("/api/repos/{repo_id}/sync")
+async def sync_repo_endpoint(repo_id: int) -> JSONResponse:
+    """Busca agora as issues novas do repositório. Devolve ``{imported, repo}``.
+
+    Um clique durante uma busca em andamento (manual ou automática) espera essa busca
+    terminar e não cria tarefas duplicadas. Nenhuma tarefa inicia sozinha.
+    """
+    result = await issue_sync.sync_repo(repo_id)
+    return JSONResponse({"imported": result["imported"], "repo": database.get_repo(repo_id)})
 
 
 @app.put("/api/repos/{repo_id}")

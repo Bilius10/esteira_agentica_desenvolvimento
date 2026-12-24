@@ -26,6 +26,8 @@ const PHASE_STEPS = {
 
 const GITHUB_URL = /^https:\/\/github\.com\//;
 const EXTERNAL_AUTHOR_WARNING = 'Aberta por alguém de fora do repositório. Leia antes de iniciar.';
+const ISSUE_CHANGED_WARNING = 'Issue alterada no GitHub. Revise a tarefa antes de iniciar.';
+const ISSUE_CLOSED_WARNING = 'Issue fechada no GitHub.';
 
 let _containers = {};
 let _onCardClick = null;
@@ -156,6 +158,8 @@ function renderCard(run) {
     <div class="card-substeps">${subStepDots(run)}</div>
     <div class="card-substep-label ${label.cls || ''}">${escapeHtml(label.text)}</div>
     ${run.issue && !run.issue.trusted ? `<div class="card-issue-warning">${EXTERNAL_AUTHOR_WARNING}</div>` : ''}
+    ${run.issue?.changed ? `<div class="card-issue-warning">${ISSUE_CHANGED_WARNING}</div>` : ''}
+    ${run.issue?.closed ? `<div class="card-issue-warning">${ISSUE_CLOSED_WARNING}</div>` : ''}
     ${_cardAction(run, incomplete)}
     ${prLink(run.pr_url, 'card-pr')}
     <div class="card-footer">

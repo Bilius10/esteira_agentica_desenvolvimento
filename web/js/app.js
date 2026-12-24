@@ -6,10 +6,12 @@ import { initDrawer, openDrawer, runDeleted } from './drawer.js';
 import { initForm, openForm, reloadRepos } from './form.js';
 import { initConfirmModal } from './confirm-modal.js';
 import { initRepoForm, openRepoCreate, openRepoEdit, openRepoList } from './repo-form.js';
-import { initRepoTabs, setRepos, selectRepoTab, getSelectedRepoId, hasRepo } from './repo-tabs.js';
+import {
+  initRepoTabs, setRepos, selectRepoTab, getSelectedRepoId, hasRepo, setRepoSyncing,
+} from './repo-tabs.js';
 import { connectBoardSSE } from './sse.js';
-import { fetchRepos, fetchRuns, fetchSummary } from './api.js';
-import { formatElapsed } from './utils.js';
+import { fetchRepos, fetchRuns, fetchSummary, syncRepo } from './api.js';
+import { formatElapsed, showToast } from './utils.js';
 
 const RECONNECT_MS = 3000;
 let _summaryTimer = null;
@@ -30,6 +32,7 @@ function init() {
   initRepoTabs(document.getElementById('repoTabs'), document.getElementById('repoContext'), {
     onSelect: onTabSelected,
     onEditRepo: (repo) => openRepoEdit(repo),
+    onSyncRepo: syncRepoNow,
   });
   syncBoard();
 
@@ -62,6 +65,23 @@ async function loadRepoRuns(repoId) {
   }
 }
 
+/** "Buscar issues agora": traz as issues novas do repositório e avisa quantas entraram. */
+async function syncRepoNow(repo) {
+  setRepoSyncing(repo.id, true);
+  try {
+    const { imported } = await syncRepo(repo.id);
+    showToast(imported > 0
+      ? `${imported} issue(s) nova(s) trazida(s) para o backlog`
+      : 'Nenhuma issue nova no GitHub');
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    setRepoSyncing(repo.id, false);
+    updateSummary();   // atualiza a hora e o erro da última busca na aba
+    if (getSelectedRepoId() === repo.id) loadRepoRuns(repo.id);
+  }
+}
+
 /** Carrega o quadro e segue os eventos a partir dali; refaz tudo se a conexão cair. */
 async function syncBoard() {
   try {
@@ -86,6 +106,9 @@ async function syncBoard() {
         runDeleted(taskId);
         scheduleSummary();
       },
+      // Depois de uma busca de issues (inclusive a automática): hora e erro da última busca.
+      // Os cards novos já chegam por run_updated.
+      repo_synced: () => scheduleSummary(),
     }, () => setTimeout(syncBoard, RECONNECT_MS));
   } catch (e) {
     console.error('Failed to load board:', e);

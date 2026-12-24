@@ -478,3 +478,183 @@ def test_list_runs_expoe_issue_e_needs_completion():
     assert imported["issue"]["url"] == "https://github.com/Acme/Api/issues/12"
     assert imported["issue"]["labels"] == ["bug"]
     assert "issue_json" not in imported
+
+
+# ── busca de issues novas ──
+def _import_item(task_id, number, repo_id, seen_hash="h1"):
+    """Item de ``import_repo_issues``: (run, task_input, seen_hash)."""
+    run = _make_run(task_id=task_id)
+    run.repo_id = repo_id
+    return run, _imported_input(task_id, number, repo_id), seen_hash
+
+
+def test_migracao_adiciona_colunas_de_busca_desligadas(tmp_path):
+    path = tmp_path / "antigo.db"
+    raw = sqlite3.connect(path)
+    raw.executescript("""
+        CREATE TABLE runs (
+            id              TEXT PRIMARY KEY,
+            title           TEXT NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'idle',
+            phase           TEXT NOT NULL DEFAULT 'backlog',
+            model           TEXT,
+            repo_url        TEXT,
+            base_branch     TEXT DEFAULT 'main',
+            tokens          INTEGER DEFAULT 0,
+            created_at      REAL NOT NULL,
+            started_at      REAL,
+            ended_at        REAL,
+            task_input_json TEXT,
+            outputs_json    TEXT,
+            repo_id         INTEGER REFERENCES repos(id)
+        );
+        CREATE TABLE repos (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            slug               TEXT NOT NULL UNIQUE,
+            full_name          TEXT NOT NULL,
+            url                TEXT NOT NULL,
+            base_branch        TEXT NOT NULL DEFAULT 'main',
+            model              TEXT NOT NULL DEFAULT 'default',
+            effort             TEXT NOT NULL DEFAULT 'medium',
+            checkpoint_enabled INTEGER NOT NULL DEFAULT 1,
+            lint_enabled       INTEGER NOT NULL DEFAULT 1,
+            retry_max          INTEGER NOT NULL DEFAULT 3,
+            cognitive_base_url TEXT NOT NULL DEFAULT '',
+            created_at         REAL NOT NULL,
+            updated_at         REAL
+        );
+        CREATE TABLE repo_issues (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo_id      INTEGER NOT NULL REFERENCES repos(id),
+            issue_number INTEGER NOT NULL,
+            title        TEXT NOT NULL DEFAULT '',
+            url          TEXT NOT NULL DEFAULT '',
+            state        TEXT NOT NULL CHECK (state IN ('imported', 'ignored', 'deleted')),
+            run_id       TEXT REFERENCES runs(id) ON DELETE SET NULL,
+            created_at   REAL NOT NULL,
+            updated_at   REAL,
+            UNIQUE (repo_id, issue_number)
+        );
+    """)
+    raw.execute(
+        "INSERT INTO repos (slug, full_name, url, created_at) VALUES (?, ?, ?, ?)",
+        ("acme/api", "Acme/Api", "https://github.com/Acme/Api", 1.0),
+    )
+    raw.execute(
+        "INSERT INTO repo_issues (repo_id, issue_number, title, url, state, run_id, created_at) "
+        "VALUES (1, 3, 'Antiga', '', 'ignored', NULL, 1.0)"
+    )
+    raw.commit()
+    raw.close()
+
+    database.init_db(str(path))
+    repo = database.get_repo(1)
+    assert repo["full_name"] == "Acme/Api"
+    assert repo["sync_issues"] is False
+    assert repo["last_sync_at"] is None and repo["last_sync_error"] == ""
+    [record] = database.list_repo_issues(1)
+    assert record["seen_hash"] is None and record["title"] == "Antiga"
+    assert database.list_sync_repos() == []
+
+    database.init_db(str(path))       # idempotente
+    columns = [r["name"] for r in database._fetchall("PRAGMA table_info(repos)")]
+    assert columns.count("sync_issues") == 1 and columns.count("last_sync_error") == 1
+    issue_columns = [r["name"] for r in database._fetchall("PRAGMA table_info(repo_issues)")]
+    assert issue_columns.count("seen_hash") == 1
+    assert database.get_repo(1)["sync_issues"] is False
+
+
+def test_issue_fingerprint_muda_com_titulo_ou_corpo():
+    base = database.issue_fingerprint("Título", "corpo")
+    assert base == database.issue_fingerprint("Título", "corpo")
+    assert len(base) == 64
+    assert base != database.issue_fingerprint("Título", "outro corpo")
+    assert base != database.issue_fingerprint("Outro título", "corpo")
+    assert database.issue_fingerprint("ab", "") != database.issue_fingerprint("a", "b")
+
+
+def test_create_repo_with_issues_grava_seen_hash():
+    repo = database.create_repo_with_issues(
+        _repo_data(), _builder(("run-3", 3)), [{"number": 5, "title": "x", "url": ""}])
+    records = {r["issue_number"]: r for r in database.list_repo_issues(repo["id"])}
+    assert records[3]["seen_hash"] == database.issue_fingerprint("Issue importada", "")
+    assert records[5]["seen_hash"] is None
+
+
+def test_import_repo_issues_nao_duplica():
+    repo = database.create_repo(_repo_data())
+    first = database.import_repo_issues(repo["id"], [_import_item("run-3", 3, repo["id"])])
+    assert first == ["run-3"]
+    again = database.import_repo_issues(repo["id"], [_import_item("run-3b", 3, repo["id"], "h2")])
+    assert again == []
+
+    assert [r["id"] for r in database.list_runs()] == ["run-3"]
+    assert database.get_run("run-3b") is None
+    [record] = database.list_repo_issues(repo["id"])
+    assert (record["issue_number"], record["state"], record["run_id"], record["seen_hash"]) == (
+        3, "imported", "run-3", "h1")
+    row = database.get_run("run-3")
+    assert (row["status"], row["phase"], row["repo_id"]) == ("idle", "backlog", repo["id"])
+
+
+def test_import_repo_issues_pula_ignored_e_deleted():
+    repo = database.create_repo_with_issues(
+        _repo_data(), _builder(("run-3", 3)), [{"number": 5, "title": "x", "url": ""}])
+    database.delete_run("run-3")
+    items = [_import_item("novo-3", 3, repo["id"]), _import_item("novo-5", 5, repo["id"]),
+             _import_item("novo-7", 7, repo["id"])]
+    assert database.import_repo_issues(repo["id"], items) == ["novo-7"]
+    states = {r["issue_number"]: r["state"] for r in database.list_repo_issues(repo["id"])}
+    assert states == {3: "deleted", 5: "ignored", 7: "imported"}
+    assert [r["id"] for r in database.list_runs()] == ["novo-7"]
+
+
+def test_import_repo_issues_desfaz_a_run_quando_o_registro_falha():
+    # Repositório inexistente: o registro da issue viola a chave estrangeira.
+    run, task_input, seen_hash = _import_item("orfa", 3, None)
+    assert database.import_repo_issues(999, [(run, task_input, seen_hash)]) == []
+    assert database.get_run("orfa") is None
+    assert database._fetchall("SELECT * FROM repo_issues") == []
+
+
+def test_import_repo_issues_exige_a_issue_de_origem():
+    repo = database.create_repo(_repo_data())
+    run = _make_run(task_id="manual")
+    with pytest.raises(ValueError):
+        database.import_repo_issues(repo["id"], [(run, _make_task_input("manual"), "h")])
+    assert database.list_runs() == []
+
+
+def test_update_repo_defaults_grava_sync_issues():
+    repo = database.create_repo(_repo_data())
+    assert repo["sync_issues"] is False
+    assert repo["last_sync_at"] is None and repo["last_sync_error"] == ""
+    assert database.list_sync_repos() == []
+
+    updated = database.update_repo_defaults(repo["id"], {"sync_issues": True})
+    assert updated["sync_issues"] is True
+    assert [r["id"] for r in database.list_sync_repos()] == [repo["id"]]
+
+    database.update_repo_defaults(repo["id"], {"sync_issues": False})
+    assert database.get_repo(repo["id"])["sync_issues"] is False
+    assert database.list_sync_repos() == []
+
+    other = database.create_repo(_repo_data(slug="acme/web", full_name="Acme/Web",
+                                            sync_issues=True))
+    assert other["sync_issues"] is True
+    assert [r["id"] for r in database.list_sync_repos()] == [other["id"]]
+
+
+def test_set_repo_sync_result_e_update_repo_issue_seen():
+    repo = database.create_repo_with_issues(_repo_data(), _builder(("run-3", 3)), [])
+    database.set_repo_sync_result(repo["id"], 123.0, "Falha ao falar com o GitHub")
+    got = database.get_repo(repo["id"])
+    assert (got["last_sync_at"], got["last_sync_error"]) == (123.0, "Falha ao falar com o GitHub")
+    database.set_repo_sync_result(repo["id"], 456.0, "")
+    got = database.get_repo(repo["id"])
+    assert (got["last_sync_at"], got["last_sync_error"]) == (456.0, "")
+
+    database.update_repo_issue_seen(repo["id"], 3, "Título novo", "abc")
+    [record] = database.list_repo_issues(repo["id"])
+    assert (record["title"], record["seen_hash"], record["state"]) == ("Título novo", "abc", "imported")
+    assert record["updated_at"]

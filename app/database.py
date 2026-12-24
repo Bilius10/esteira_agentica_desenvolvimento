@@ -1,8 +1,8 @@
 """Persistência SQLite dos repositórios cadastrados, das issues importadas e das runs.
 
 Camada de dados do multi-run: guarda repositórios (``repos``), as issues do GitHub
-vistas no cadastro (``repo_issues``), runs, steps e logs em um banco SQLite usando
-apenas ``sqlite3`` da stdlib, sem ORM. Há uma única conexão compartilhada
+vistas no cadastro e nas buscas (``repo_issues``), runs, steps e logs em um banco SQLite
+usando apenas ``sqlite3`` da stdlib, sem ORM. Há uma única conexão compartilhada
 (``check_same_thread=False``), protegida por um ``Lock`` para uso seguro pelas threads
 do engine. As escritas usam ``with conn:`` (commit/rollback).
 
@@ -16,9 +16,17 @@ A tabela ``repo_issues`` usa ``CREATE TABLE IF NOT EXISTS``: bancos antigos tamb
 ganham sem perder nada. Cada issue aparece uma vez por repositório
 (``UNIQUE(repo_id, issue_number)``) e fica ``imported`` (virou tarefa), ``ignored``
 (desmarcada no cadastro) ou ``deleted`` (a tarefa foi excluída).
+
+A busca de issues novas usa colunas criadas pela mesma migração aditiva
+(``_ensure_column``, sem recriar tabelas): ``repos.sync_issues`` (opção "Continuar
+trazendo issues novas", desligada por padrão: DEFAULT 0 nos repositórios já cadastrados),
+``repos.last_sync_at`` e ``repos.last_sync_error`` (hora e erro da última busca) e
+``repo_issues.seen_hash`` (hash do título e do corpo da issue na última vez que a
+esteira a viu; NULL nos registros antigos, que a primeira busca só preenche).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -52,8 +60,9 @@ _REPO_DEFAULTS: dict[str, Any] = {
     "lint_enabled": True,
     "retry_max": 3,
     "cognitive_base_url": "",
+    "sync_issues": False,
 }
-_REPO_BOOL_FIELDS = ("checkpoint_enabled", "lint_enabled")
+_REPO_BOOL_FIELDS = ("checkpoint_enabled", "lint_enabled", "sync_issues")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -154,8 +163,9 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     ``db_path`` tem precedência sobre ``settings.db_path``; ``':memory:'`` é
     aceito (útil em testes). O diretório pai é criado quando necessário e uma
     conexão já aberta é fechada antes, permitindo reinicializar o banco.
-    Bancos antigos ganham a coluna ``runs.repo_id`` e a tabela ``repo_issues`` sem
-    perder dados.
+    Bancos antigos ganham a coluna ``runs.repo_id``, a tabela ``repo_issues`` e as
+    colunas da busca de issues (``repos.sync_issues``, ``repos.last_sync_at``,
+    ``repos.last_sync_error`` e ``repo_issues.seen_hash``) sem perder dados.
     """
     global _conn
     path = db_path or settings.db_path
@@ -173,6 +183,11 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
             # O índice fica fora do _SCHEMA: num banco antigo a coluna ainda não existe lá.
             _ensure_column(conn, "runs", "repo_id", "INTEGER REFERENCES repos(id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_repo ON runs(repo_id)")
+            # Busca de issues novas: desligada nos repositórios já cadastrados.
+            _ensure_column(conn, "repos", "sync_issues", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_column(conn, "repos", "last_sync_at", "REAL")
+            _ensure_column(conn, "repos", "last_sync_error", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column(conn, "repo_issues", "seen_hash", "TEXT")
         _conn = conn
     return conn
 
@@ -540,9 +555,14 @@ def create_repo(data: dict) -> dict:
     return get_repo(repo_id)
 
 
+def issue_fingerprint(title: str, body: str) -> str:
+    """Hash (sha256 hex) do título e do corpo de uma issue, para detectar mudanças."""
+    return hashlib.sha256(f"{title}\0{body}".encode("utf-8")).hexdigest()
+
+
 _INSERT_REPO_ISSUE = (
-    "INSERT INTO repo_issues (repo_id, issue_number, title, url, state, run_id, created_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?)"
+    "INSERT INTO repo_issues (repo_id, issue_number, title, url, state, run_id, created_at, "
+    "seen_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
 
@@ -554,10 +574,11 @@ def create_repo_with_issues(
     """Cadastra o repositório, as runs das issues importadas e o registro de cada issue.
 
     Tudo numa única transação: ``build_runs(repo_id)`` monta as runs (cada uma com a
-    ``issue`` de origem), que são gravadas junto com o registro ``imported``; as issues
-    de ``ignored`` ficam registradas como ``ignored``. Qualquer exceção (inclusive slug
-    repetido ou a mesma issue duas vezes, ``sqlite3.IntegrityError``) desfaz tudo.
-    Devolve o repositório gravado, lido depois do commit.
+    ``issue`` de origem), que são gravadas junto com o registro ``imported`` (com o
+    ``seen_hash`` do título e da descrição); as issues de ``ignored`` ficam registradas
+    como ``ignored`` (sem hash). Qualquer exceção (inclusive slug repetido ou a mesma
+    issue duas vezes, ``sqlite3.IntegrityError``) desfaz tudo. Devolve o repositório
+    gravado, lido depois do commit.
     """
     conn = _get_conn()
     now = time.time()
@@ -570,15 +591,76 @@ def create_repo_with_issues(
             conn.execute(
                 _INSERT_REPO_ISSUE,
                 (repo_id, task_input.issue.number, task_input.title, task_input.issue.url,
-                 ISSUE_IMPORTED, run.task_id, now),
+                 ISSUE_IMPORTED, run.task_id, now,
+                 issue_fingerprint(task_input.title, task_input.description)),
             )
         for issue in ignored:
             conn.execute(
                 _INSERT_REPO_ISSUE,
                 (repo_id, int(issue["number"]), str(issue.get("title") or ""),
-                 str(issue.get("url") or ""), ISSUE_IGNORED, None, now),
+                 str(issue.get("url") or ""), ISSUE_IGNORED, None, now, None),
             )
     return get_repo(repo_id)
+
+
+def import_repo_issues(
+    repo_id: int, items: list[tuple[RunState, TaskInput, str]]
+) -> list[str]:
+    """Grava as runs das issues novas e o registro ``imported`` de cada uma. Devolve os ids.
+
+    Uma transação só, sob o lock global: cada issue que já tem registro em
+    ``repo_issues`` (``imported``, ``ignored`` ou ``deleted``) é pulada. A run e o
+    registro são gravados juntos; um ``sqlite3.IntegrityError`` no registro conta como
+    "já existe" e a run recém-gravada é apagada na mesma transação. Assim, duas buscas
+    simultâneas nunca criam a mesma tarefa duas vezes.
+    """
+    conn = _get_conn()
+    now = time.time()
+    saved: list[str] = []
+    with _lock, conn:
+        for run, task_input, seen_hash in items:
+            if task_input.issue is None:
+                raise ValueError("tarefa importada sem a issue de origem")
+            number = task_input.issue.number
+            exists = conn.execute(
+                "SELECT 1 FROM repo_issues WHERE repo_id = ? AND issue_number = ?",
+                (repo_id, number),
+            ).fetchone()
+            if exists:
+                continue
+            _write_run(conn, run, task_input)
+            try:
+                conn.execute(
+                    _INSERT_REPO_ISSUE,
+                    (repo_id, number, task_input.title, task_input.issue.url,
+                     ISSUE_IMPORTED, run.task_id, now, seen_hash),
+                )
+            except sqlite3.IntegrityError:
+                conn.execute("DELETE FROM runs WHERE id = ?", (run.task_id,))
+                continue
+            saved.append(run.task_id)
+    return saved
+
+
+def update_repo_issue_seen(repo_id: int, issue_number: int, title: str, seen_hash: str) -> None:
+    """Guarda o título e o hash da issue como vistos na última busca."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute(
+            "UPDATE repo_issues SET title = ?, seen_hash = ?, updated_at = ? "
+            "WHERE repo_id = ? AND issue_number = ?",
+            (title, seen_hash, time.time(), repo_id, issue_number),
+        )
+
+
+def set_repo_sync_result(repo_id: int, at: float, error: str) -> None:
+    """Grava a hora e o erro (vazio = sem erro) da última busca de issues do repositório."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute(
+            "UPDATE repos SET last_sync_at = ?, last_sync_error = ? WHERE id = ?",
+            (at, error, repo_id),
+        )
 
 
 def list_repo_issues(repo_id: int) -> list[dict]:
@@ -604,6 +686,14 @@ def get_repo_by_slug(slug: str) -> dict | None:
 def list_repos() -> list[dict]:
     """Repositórios cadastrados em ordem alfabética, com ``task_count``."""
     rows = _fetchall(f"{_REPO_SELECT} ORDER BY full_name COLLATE NOCASE, repos.id")
+    return [_repo_row_to_dict(r) for r in rows]
+
+
+def list_sync_repos() -> list[dict]:
+    """Repositórios com a busca automática de issues ligada (``sync_issues``)."""
+    rows = _fetchall(
+        f"{_REPO_SELECT} WHERE repos.sync_issues = 1 ORDER BY full_name COLLATE NOCASE, repos.id"
+    )
     return [_repo_row_to_dict(r) for r in rows]
 
 

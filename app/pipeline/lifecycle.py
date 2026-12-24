@@ -52,9 +52,14 @@ def retry(ctx: RunContext) -> str:
 
 
 # ──────────────────────────── editar (backlog) ────────────────────────────
+def _is_editable(ctx: RunContext) -> bool:
+    """Run parada no backlog (``idle``), fora de execução e da fila."""
+    return not (ctx.active or ctx.queued or ctx.run.status != RunStatus.IDLE)
+
+
 def _ensure_editable(ctx: RunContext) -> None:
     """Só uma run parada no backlog (``idle``), fora de execução e da fila, pode mudar."""
-    if ctx.active or ctx.queued or ctx.run.status != RunStatus.IDLE:
+    if not _is_editable(ctx):
         raise RunConflict("esta tarefa já foi iniciada e não pode mais ser editada")
 
 
@@ -78,6 +83,11 @@ def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
     Numa tarefa importada de uma issue, os metadados da issue são sempre preservados, o
     repositório não pode ser trocado (``RunConflict``) e a tarefa fica completa quando a
     descrição vem preenchida.
+
+    Salvar marca a tarefa como editada pelo usuário (``user_edited``): a busca de issues
+    nunca mais sobrescreve o texto dela. Salvar também apaga o aviso de "issue alterada
+    no GitHub" (``issue.changed``), porque o usuário revisou a tarefa com o aviso à
+    vista; o aviso de "issue fechada" (``issue.closed``) continua.
     """
     _ensure_editable(ctx)
     issue = ctx.task_input.issue
@@ -94,8 +104,9 @@ def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
     new_input = TaskInput(
         **data,
         task_id=ctx.run.task_id,
-        issue=issue,
+        issue=issue.model_copy(update={"changed": False}) if issue else None,
         needs_completion=issue is not None and not data["description"].strip(),
+        user_edited=True,
     )
 
     run = ctx.run
@@ -107,6 +118,57 @@ def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
 
     _save_input(ctx, new_input)
     return new_input
+
+
+def was_user_edited(task_input: TaskInput) -> bool:
+    """O usuário já salvou a tarefa? Regra defensiva: tarefa já completa também conta."""
+    return task_input.user_edited or not task_input.needs_completion
+
+
+def apply_issue_sync(
+    ctx: RunContext,
+    *,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
+    changed: Optional[bool] = None,
+    closed: Optional[bool] = None,
+) -> bool:
+    """Aplica numa tarefa do backlog o que a busca de issues viu no GitHub.
+
+    Muda só o que veio (título, descrição e as marcas ``changed``/``closed`` da issue) e
+    mantém ``user_edited`` e ``needs_completion``. Devolve False, sem levantar erro e sem
+    gravar nada, quando a run não está editável (já iniciada, executando ou na fila),
+    quando ela não veio de uma issue ou quando nada mudou. As alterações passam pelo
+    mesmo ``_save_input`` da edição manual (memória, banco, ``task_input.json`` e card).
+    Nunca inicia a tarefa.
+    """
+    if not _is_editable(ctx):
+        return False
+    current = ctx.task_input
+    issue = current.issue
+    if issue is None:
+        return False
+
+    issue_update: dict[str, Any] = {}
+    if changed is not None and changed != issue.changed:
+        issue_update["changed"] = changed
+    if closed is not None and closed != issue.closed:
+        issue_update["closed"] = closed
+    input_update: dict[str, Any] = {}
+    if title is not None and title != current.title:
+        input_update["title"] = title
+    if description is not None and description != current.description:
+        input_update["description"] = description
+    if issue_update:
+        input_update["issue"] = issue.model_copy(update=issue_update)
+    if not input_update:
+        return False
+
+    new_input = current.model_copy(update=input_update)
+    if "title" in input_update:
+        ctx.run.title = new_input.title
+    _save_input(ctx, new_input)
+    return True
 
 
 def add_attachments(ctx: RunContext, files: list[tuple[str, bytes]]) -> list[str]:
@@ -139,14 +201,19 @@ def remove_attachment(ctx: RunContext, name: str) -> bool:
 def _restore(row: dict[str, Any]) -> RunContext:
     """Recria o ``RunContext`` a partir do banco.
 
-    O ``task_input_json`` guarda ``issue`` e ``needs_completion``: a tarefa importada e
-    ainda incompleta volta com a descrição vazia (o validador de ``TaskInput`` aceita) e
-    continua sem poder iniciar.
+    O ``task_input_json`` guarda ``issue``, ``needs_completion`` e ``user_edited``: a
+    tarefa importada e ainda incompleta volta com a descrição vazia (o validador de
+    ``TaskInput`` aceita) e continua sem poder iniciar. Uma tarefa importada antiga e já
+    completa (gravada antes de existir ``user_edited``) volta marcada como editada: a
+    busca de issues nunca sobrescreve o texto dela.
     """
     task_input = TaskInput(**row["task_input"])
     if task_input.repo_id is None and row.get("repo_id"):
         # Runs migradas têm o vínculo só na coluna: o task_input.json antigo não tem o campo.
         task_input = task_input.model_copy(update={"repo_id": row["repo_id"]})
+    if (task_input.issue is not None and not task_input.needs_completion
+            and not task_input.user_edited):
+        task_input = task_input.model_copy(update={"user_edited": True})
     ctx = RunContext(task_input)
     run = ctx.run
     run.status = RunStatus(row["status"])

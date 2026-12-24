@@ -647,3 +647,60 @@ def test_restore_depois_da_migracao_traz_o_vinculo():
     assert ctx is not None
     assert ctx.run.repo_id == repo_id
     assert ctx.task_input.repo_id == repo_id
+
+
+# ── busca de issues novas: campos do repositório ──
+def test_cadastro_grava_a_opcao_de_buscar_issues(client, gh):
+    repo = _register(client, sync_issues=True)
+    assert repo["sync_issues"] is True
+    assert repo["last_sync_at"] is None and repo["last_sync_error"] == ""
+    [listed] = client.get("/api/repos").json()["repos"]
+    assert listed["sync_issues"] is True
+    assert listed["last_sync_at"] is None and listed["last_sync_error"] == ""
+
+    gh.responses["acme/web"] = (0, json.dumps({"full_name": "Acme/Web", "default_branch": "main",
+                                               "permissions": {"push": True}}))
+    other = _register(client, url="https://github.com/acme/web")
+    assert other["sync_issues"] is False
+    assert [r["id"] for r in database.list_sync_repos()] == [repo["id"]]
+
+
+def test_editar_liga_desliga_e_mantem_a_opcao_de_buscar_issues(client, gh):
+    repo = _register(client)
+    body = {"base_branch": "develop"}
+    on = client.put(f"/api/repos/{repo['id']}", json={**body, "sync_issues": True})
+    assert on.status_code == 200 and on.json()["sync_issues"] is True
+
+    kept = client.put(f"/api/repos/{repo['id']}", json=body)      # cliente sem o campo
+    assert kept.status_code == 200 and kept.json()["sync_issues"] is True
+    assert database.get_repo(repo["id"])["sync_issues"] is True
+
+    off = client.put(f"/api/repos/{repo['id']}", json={**body, "sync_issues": False})
+    assert off.status_code == 200 and off.json()["sync_issues"] is False
+    assert database.list_sync_repos() == []
+
+
+def test_registro_importado_no_cadastro_recebe_seen_hash(client, gh):
+    gh.issue_responses["acme/api"] = (0, "\n".join([
+        _issue_line(3, "Tela de perfil", body="Ao salvar"), _issue_line(5, "Outra")]))
+    repo = _register(client, import_issues=[3], offered_issues=[3, 5])
+    records = {r["issue_number"]: r for r in database.list_repo_issues(repo["id"])}
+    assert records[3]["seen_hash"] == database.issue_fingerprint("Tela de perfil", "Ao salvar")
+    assert records[5]["seen_hash"] is None
+
+
+def test_issue_task_input_usa_os_padroes_do_repositorio():
+    repo = database.create_repo({"slug": "acme/api", "full_name": "Acme/Api",
+                                 "url": "https://github.com/Acme/Api", "base_branch": "develop",
+                                 "model": "opus", "effort": "high", "checkpoint_enabled": False,
+                                 "retry_max": 5, "cognitive_base_url": "https://base"})
+    [issue] = github_mod.parse_issues(_issue_line(4, "Exportar CSV", body="Gerar", assoc="NONE"))
+    task_input = repos.issue_task_input(issue, repo, repo["id"])
+    assert (task_input.title, task_input.description) == ("Exportar CSV", "Gerar")
+    assert (task_input.repo_url, task_input.repo_id) == ("https://github.com/Acme/Api", repo["id"])
+    assert (task_input.base_branch, task_input.model, task_input.effort) == ("develop", "opus", "high")
+    assert task_input.cognitive_base_url == "https://base"
+    assert task_input.settings == TaskSettings(checkpoint_enabled=False, lint_enabled=True,
+                                               retry_max=5)
+    assert task_input.needs_completion is True and task_input.user_edited is False
+    assert task_input.issue.number == 4 and task_input.issue.trusted is False
