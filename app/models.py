@@ -128,8 +128,12 @@ class RepoCreateRequest(RepoDefaults):
     """Corpo de ``POST /api/repos``."""
 
     url: str = Field(..., min_length=1)
-    # Números das issues abertas que viram tarefas no backlog; as demais ficam ignoradas.
+    # Números das issues abertas que viram tarefas no backlog.
     import_issues: list[int] = Field(default_factory=list)
+    # Números das issues mostradas ao usuário na verificação. Só as mostradas e não
+    # marcadas ficam registradas como ignoradas; uma issue aberta depois da verificação
+    # (que o usuário não viu) não é registrada e continua aparecendo nas próximas buscas.
+    offered_issues: list[int] = Field(default_factory=list)
 
 
 class RepoUpdateRequest(RepoDefaults):

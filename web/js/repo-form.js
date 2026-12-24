@@ -265,6 +265,14 @@ function _checkedIssues() {
     .map(input => Number(input.value));
 }
 
+/**
+ * Números das issues mostradas na lista. O servidor só registra como ignoradas as
+ * mostradas e desmarcadas: uma issue aberta depois da verificação não fica escondida.
+ */
+function _offeredIssues() {
+  return _issues.map(issue => Number(issue.number));
+}
+
 // ── campos ──
 function _removeExtraOptions() {
   _containerEl.querySelectorAll('option[data-extra]').forEach(o => o.remove());
@@ -434,7 +442,10 @@ async function _submit() {
   try {
     if (mode === 'create') {
       const repo = await api.createRepo({
-        url: _el('rUrl').value.trim(), ...defaults, import_issues: _checkedIssues(),
+        url: _el('rUrl').value.trim(),
+        ...defaults,
+        import_issues: _checkedIssues(),
+        offered_issues: _offeredIssues(),
       });
       close();
       _onChanged?.(repo, 'created');

@@ -243,20 +243,38 @@ def _imported_task_input(
     )
 
 
+def _split_issues(
+    issues: list[dict], req: RepoCreateRequest
+) -> tuple[list[dict], list[dict]]:
+    """Separa as issues abertas em ``(importadas, ignoradas)``.
+
+    Importadas: as marcadas em ``req.import_issues`` que continuam abertas. Ignoradas:
+    só as que foram mostradas ao usuário (``req.offered_issues``) e ficaram desmarcadas.
+    Uma issue aberta depois da verificação, que o usuário nunca viu, não entra em
+    nenhuma das duas: fica fora de ``repo_issues`` e aparece de novo nas próximas buscas.
+    """
+    wanted = set(req.import_issues)
+    offered = set(req.offered_issues)
+    selected = [issue for issue in issues if issue["number"] in wanted]
+    ignored = [issue for issue in issues
+               if issue["number"] in offered and issue["number"] not in wanted]
+    return selected, ignored
+
+
 def register(req: RepoCreateRequest) -> dict:
     """Verifica e cadastra o repositório com os padrões informados. Bloqueante.
 
     As issues abertas marcadas em ``req.import_issues`` viram tarefas no backlog (sem
-    iniciar, marcadas como incompletas); as demais ficam registradas como ignoradas.
-    Números que não estão abertos são ignorados. Uma falha do GitHub lança
-    ``RepoError`` antes de qualquer gravação, e a gravação é uma transação só: nada
-    fica pela metade. As runs só entram na memória e no quadro depois do commit.
+    iniciar, marcadas como incompletas). Só as issues mostradas ao usuário
+    (``req.offered_issues``) e desmarcadas ficam registradas como ignoradas; uma issue
+    aberta depois da verificação não é registrada. Números que não estão abertos são
+    ignorados. Uma falha do GitHub lança ``RepoError`` antes de qualquer gravação, e a
+    gravação é uma transação só: nada fica pela metade. As runs só entram na memória e
+    no quadro depois do commit.
     """
     info = verify_url(req.url)
     issues = info.pop("issues")
-    wanted = set(req.import_issues)
-    selected = [issue for issue in issues if issue["number"] in wanted]
-    ignored = [issue for issue in issues if issue["number"] not in wanted]
+    selected, ignored = _split_issues(issues, req)
     repo_data = {
         "slug": info["slug"],
         "full_name": info["full_name"],

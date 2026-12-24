@@ -330,7 +330,7 @@ def test_cadastro_importa_as_marcadas_e_registra_as_desmarcadas(client, gh):
         _issue_line(5, "Adicionar busca por nome", body="Busca"),
         _issue_line(8, "Atualizar dependências", assoc="NONE", labels=("chore",)),
     ]))
-    repo = _register(client, import_issues=[3, 8])
+    repo = _register(client, import_issues=[3, 8], offered_issues=[3, 5, 8])
     assert repo["imported_issues"] == 2
     assert repo["task_count"] == 2
 
@@ -371,6 +371,42 @@ def test_cadastro_importa_as_marcadas_e_registra_as_desmarcadas(client, gh):
     assert last.issue.trusted is False and last.issue.author_association == "NONE"
 
 
+def test_issue_aberta_depois_da_verificacao_nao_vira_tarefa_nem_fica_ignorada(client, gh):
+    gh.issue_responses["acme/api"] = (0, "\n".join([
+        _issue_line(3, "Tela de perfil"),
+        _issue_line(5, "Adicionar busca por nome"),
+        _issue_line(6, "Fechada antes do cadastro"),
+    ]))
+    verify = client.post("/api/repos/verify", json={"url": "https://github.com/acme/api"})
+    assert verify.status_code == 200
+    offered = [issue["number"] for issue in verify.json()["issues"]]
+    assert offered == [3, 5, 6]
+
+    # Entre o "Verificar" e o "Cadastrar": a #7 é aberta e a #6 é fechada no GitHub.
+    gh.issue_responses["acme/api"] = (0, "\n".join([
+        _issue_line(3, "Tela de perfil"),
+        _issue_line(5, "Adicionar busca por nome"),
+        _issue_line(7, "Aberta enquanto o formulário estava aberto"),
+    ]))
+    repo = _register(client, import_issues=[3], offered_issues=offered)
+    assert repo["imported_issues"] == 1
+
+    records = database.list_repo_issues(repo["id"])
+    assert [(r["issue_number"], r["state"]) for r in records] == [
+        (3, "imported"), (5, "ignored")]
+    runs = database.list_runs(repo_id=repo["id"])
+    assert [run["issue"]["number"] for run in runs] == [3]
+    assert not any(ctx.task_input.issue and ctx.task_input.issue.number == 7
+                   for ctx in RUNS.values())
+
+
+def test_cadastro_sem_offered_issues_nao_registra_ignoradas(client, gh):
+    gh.issue_responses["acme/api"] = (0, "\n".join([_issue_line(3, "A"), _issue_line(5, "B")]))
+    repo = _register(client, import_issues=[3])
+    records = database.list_repo_issues(repo["id"])
+    assert [(r["issue_number"], r["state"]) for r in records] == [(3, "imported")]
+
+
 def test_cadastro_publica_run_updated_depois_do_commit(client, gh, monkeypatch):
     gh.issue_responses["acme/api"] = (0, _issue_line(3, "Tela de perfil"))
     published = []
@@ -389,7 +425,7 @@ def test_cadastro_publica_run_updated_depois_do_commit(client, gh, monkeypatch):
         original(event)
 
     monkeypatch.setattr(global_bus, "publish", spy)
-    repo = _register(client, import_issues=[3])
+    repo = _register(client, import_issues=[3], offered_issues=[3])
 
     assert len(published) == 1
     card, committed = published[0]
@@ -400,7 +436,7 @@ def test_cadastro_publica_run_updated_depois_do_commit(client, gh, monkeypatch):
 
 def test_numero_que_nao_esta_aberto_e_ignorado(client, gh):
     gh.issue_responses["acme/api"] = (0, _issue_line(3, "Tela de perfil"))
-    repo = _register(client, import_issues=[3, 3, 99])
+    repo = _register(client, import_issues=[3, 3, 99], offered_issues=[3, 99])
     assert repo["imported_issues"] == 1
     records = database.list_repo_issues(repo["id"])
     assert [(r["issue_number"], r["state"]) for r in records] == [(3, "imported")]
@@ -411,7 +447,7 @@ def test_falha_do_github_no_cadastro_nao_grava_nada(client, gh):
     gh.issue_responses["acme/api"] = (1, "gh: Server Error (HTTP 500)")
     before = dict(RUNS)
     response = client.post("/api/repos", json={"url": "https://github.com/acme/api", **DEFAULTS,
-                                               "import_issues": [3]})
+                                               "import_issues": [3], "offered_issues": [3]})
     assert response.status_code == 502
     assert database.list_repos() == []
     assert database.list_runs() == []
@@ -431,7 +467,8 @@ def test_falha_na_gravacao_desfaz_o_cadastro_inteiro(gh, monkeypatch):
         return original(conn, run, task_input, phase)
 
     monkeypatch.setattr(database, "_write_run", flaky)
-    req = RepoCreateRequest(url="https://github.com/acme/api", **DEFAULTS, import_issues=[3, 5])
+    req = RepoCreateRequest(url="https://github.com/acme/api", **DEFAULTS, import_issues=[3, 5],
+                            offered_issues=[3, 5])
     with pytest.raises(sqlite3.OperationalError):
         repos.register(req)
 
@@ -499,7 +536,7 @@ def test_remover_repositorio_com_tarefa_responde_409(client, gh):
 
 def test_remover_repo_limpa_os_registros_de_issue(client, gh):
     gh.issue_responses["acme/api"] = (0, "\n".join([_issue_line(3, "A"), _issue_line(5, "B")]))
-    repo = _register(client, import_issues=[])
+    repo = _register(client, import_issues=[], offered_issues=[3, 5])
     assert repo["imported_issues"] == 0
     assert [r["state"] for r in database.list_repo_issues(repo["id"])] == ["ignored", "ignored"]
 
