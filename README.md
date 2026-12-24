@@ -43,12 +43,12 @@ descartar o compilador e as ferramentas de teste.
 
 ```bash
 # 1. Clone o repositório
-git clone https://github.com/Bilius10/esteira_agentica_desenvolvimento.git
-cd esteira_agentica_desenvolvimento
+git clone <URL_DESTE_REPOSITORIO> esteira
+cd esteira
 
 # 2. Crie e ative um ambiente virtual
 python3 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 
 # 3. Instale as dependências
 pip install -r requirements.txt
@@ -71,17 +71,11 @@ pip install -r requirements.txt
 </details>
 
 <details>
-<summary>Windows (sem WSL)</summary>
+<summary>Windows</summary>
 
-```powershell
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-copy .env.example .env
-```
-
-A esteira roda nativamente no Windows. As operações de git/gh usam os mesmos
-binários (certifique-se de que `git` e `gh` estão no PATH).
+Rode a esteira dentro do **WSL** e siga os passos acima. Ela não roda direto no Windows:
+o controle dos comandos (parar uma tarefa, corrigir a posse dos arquivos do Docker) usa
+recursos do Linux e do macOS.
 </details>
 
 ---
@@ -175,6 +169,15 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 | `ESTEIRA_MAX_RETRIES` | `3` | Máximo de tentativas em erros transientes (LLM e git). |
 | `ESTEIRA_RETRY_WAIT_S` | `60` | Espera (s) entre tentativas por quota/rate-limit do LLM. |
 | `ESTEIRA_RETRY_GIT_WAIT_S` | `10` | Espera (s) entre tentativas por erro de rede (git/gh). |
+
+**Anexos de contexto:**
+
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `ESTEIRA_ATTACHMENTS_MAX_FILES` | `10` | Máximo de arquivos por tarefa. |
+| `ESTEIRA_ATTACHMENTS_MAX_FILE_MB` | `10` | Tamanho máximo de cada arquivo (MB). |
+| `ESTEIRA_ATTACHMENTS_MAX_TOTAL_MB` | `25` | Soma dos anexos da tarefa (MB). |
+| `ESTEIRA_ATTACHMENTS_PROMPT_CHARS` | `20000` | Caracteres dos anexos de texto colocados no prompt dos agentes. |
 
 **Acompanhamento dos agentes:** nas etapas do **Analyst**, do **Planner**, do **Coder** e
 do **Reviewer**, o card mostra ao vivo o tempo em execução, o tempo desde a última
@@ -272,7 +275,8 @@ esses `.md` em **Artefatos gerados**.
 ### Suporte a linguagens
 
 A detecção de toolchain reconhece **Node, Python, Go, Java (Maven/Gradle) e Rust**
-(inclusive em subdiretórios comuns como `api/`, `app/`, `backend/`). O Coder pode
+na raiz do repositório e, para Node e Java, também em um subdiretório de primeiro nível
+(ex.: `api/`, `backend/`). O Coder pode
 sobrescrever a decisão informando `build`/`test`/`format`/`lint` no próprio
 resultado — então adicionar uma nova stack é só estender
 `app/processes/toolchain.py`.
