@@ -20,12 +20,10 @@ _SCAN_OVERLAP = 512
 _TEXT_MAX = 160
 _ANSWER_MIN_CHARS = 400
 
-ACTIVITY_KINDS = ("event", "read", "search", "text", "generating", "file")
-
 
 @dataclass
 class Activity:
-    """Algo que o agente fez. ``kind`` é um de ``ACTIVITY_KINDS``.
+    """Algo que o agente fez. Valores de ``kind``:
 
     * ``event``: qualquer evento válido do CLI (batimento da última atividade);
     * ``read``: ``value`` = arquivo lido;

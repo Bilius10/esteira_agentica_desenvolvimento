@@ -10,7 +10,7 @@ from typing import Any, Optional
 from app import config, database
 from app.events import global_bus, now_ts
 from app.models import LogLevel, LogLine, RunStatus, StepStatus, TaskInput, TaskInputRequest
-from app.pipeline.engine import ORDER, RUNS, WAIT_MARKS, PipelineEngine, RunContext
+from app.pipeline.engine import RUNS, WAIT_MARKS, PipelineEngine, RunContext
 from app.processes import attachments, git_ops, storage
 from app.processes.runner import offload
 

@@ -4,8 +4,8 @@ Inclui o contrato de entrada (``task_input.json``, produzido pela task-01), os
 modelos dos repositórios cadastrados e os modelos de estado de execução/etapa
 usados pela UI de acompanhamento.
 
-Os contratos de handoff entre agentes (analyst_output, plan_output, ...) são
-adicionados nos módulos de cada etapa à medida que a esteira é construída.
+Os contratos de handoff entre as etapas (analyst_output, plan_output, ...) também
+ficam aqui.
 """
 from __future__ import annotations
 
@@ -293,7 +293,7 @@ class LogLine(BaseModel):
 
 
 class StepState(BaseModel):
-    id: str                      # s1..s13
+    id: str                      # um dos ids de STEP_DEFS (engine.py)
     phase: str = ""              # inicio | ambiente | agente | pull_request | validacao | concluida
     title: str
     desc: str

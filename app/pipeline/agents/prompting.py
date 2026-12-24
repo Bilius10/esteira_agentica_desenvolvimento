@@ -115,11 +115,6 @@ def file_span(path: Any) -> str:
     return f'<span class="file">{esc(path)}</span>'
 
 
-# Nomes antigos, mantidos como aliases.
-_esc = esc
-_file_span = file_span
-
-
 def file_list(paths: Iterable[Any]) -> str:
     """Caminhos destacados separados por vírgula; ``—`` quando não há nenhum."""
     return ", ".join(file_span(p) for p in paths) or "—"
@@ -214,8 +209,6 @@ class ActivityReporter:
         self.reads = 0
         self.repeated_reads = 0
         self.searches = 0
-        self.texts = 0
-        self.files_streamed = 0
         self.suppressed = 0
         self.tokens = 0
         # estado
@@ -284,7 +277,6 @@ class ActivityReporter:
         elif kind == "search":
             self._on_search(act)
         elif kind == "text":
-            self.texts += 1
             if self.phase == "reading" and act.value:
                 self._emit_line(LogLevel.INFO, f"Agente: {esc(act.value)}")
         elif kind == "generating":
@@ -322,7 +314,6 @@ class ActivityReporter:
         if not path or path in self.seen_files:
             return
         self.seen_files.add(path)
-        self.files_streamed += 1
         self._emit_line(LogLevel.INFO, f"Gerado: {file_span(path)}")
 
     # ---- caminhos ----
