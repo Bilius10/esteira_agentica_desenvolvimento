@@ -9,7 +9,7 @@ from pydantic import ValidationError
 import app.config as app_config
 from app import database
 from app.main import app
-from app.models import IssueInfo, RunStatus, TaskInput, TaskInputRequest
+from app.models import IssueInfo, RunState, RunStatus, TaskInput, TaskInputRequest
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS, RunContext, get_run, publish_run
 from app.processes import attachments
@@ -610,3 +610,30 @@ def test_post_nao_forja_user_edited(client):
     run_id = response.json()["task_id"]
     assert get_run(run_id).task_input.user_edited is False
     assert database.get_run(run_id)["task_input"]["user_edited"] is False
+
+
+# ── fechamento da issue de origem ──
+def test_detalhe_do_banco_traz_o_fechamento_da_issue(client):
+    run = RunState(task_id="db-done", title="Corrigir fuso horário", status=RunStatus.DONE,
+                   phase="concluida",
+                   outputs={"issue_close.json": {"closed": False, "error": "falhou"}})
+    database.save_run(run)
+    assert get_run("db-done") is None
+
+    detail = client.get("/api/runs/db-done").json()
+    assert detail["issue_closed"] is False and detail["issue_close_error"] == "falhou"
+    assert detail["issue"] is None
+
+    run.outputs = {"issue_close.json": {"closed": True}}
+    database.save_run(run)
+    detail = client.get("/api/runs/db-done").json()
+    assert detail["issue_closed"] is True and detail["issue_close_error"] == ""
+
+    [row] = [r for r in client.get("/api/runs").json()["runs"] if r["id"] == "db-done"]
+    assert row["issue_closed"] is True
+
+
+def test_detalhe_em_memoria_traz_o_indicador_desligado(client):
+    run_id = make_ctx().run.task_id
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert detail["issue_closed"] is False and detail["issue_close_error"] == ""

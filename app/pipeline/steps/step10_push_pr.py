@@ -2,10 +2,15 @@
 
 Comita os arquivos da entrega, envia a branch e abre o PR. Cada parte pode ser repetida:
 se o push ou o PR falhar, tentar de novo continua de onde parou. Produz ``pr_result.json``.
+
+Quando a tarefa veio de uma issue do GitHub, o corpo do PR ganha ``Closes #N`` (a base é a
+branch padrão do repositório) ou ``Refs #N`` (outra base, ou branch padrão desconhecida),
+só na criação do PR e só se o corpo ainda não citar a issue.
 """
 from __future__ import annotations
 
 import json
+import re
 from typing import Optional
 
 from app.config import settings
@@ -20,6 +25,50 @@ class DeliveryError(Exception):
     """A entrega não pôde ser enviada; a mensagem vai para o log da etapa."""
 
 
+# ──────────────────────────── referência à issue de origem ────────────────────────────
+def has_issue_reference(body: str, number: int) -> bool:
+    """O corpo já cita a issue com closes/fixes/resolves/refs? ``#1`` não casa com ``#12``."""
+    pattern = rf"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b[\s:]*#{number}\b"
+    return re.search(pattern, body or "", re.IGNORECASE) is not None
+
+
+def issue_reference_body(body: str, number: int, closes: bool) -> str:
+    """Corpo do PR com ``Closes #N`` ou ``Refs #N`` no fim, sem repetir uma referência."""
+    if has_issue_reference(body, number):
+        return body
+    keyword = "Closes" if closes else "Refs"
+    return f"{(body or '').rstrip()}\n\n{keyword} #{number}"
+
+
+async def _issue_reference(ctx: RunContext, body: str) -> str:
+    """Liga o PR à issue de origem. Tarefas manuais passam sem consultar o GitHub."""
+    issue = ctx.task_input.issue
+    if issue is None:
+        return body
+    number = issue.number
+    if has_issue_reference(body, number):
+        ctx.log("s11", LogLevel.INFO, f"O corpo do PR já cita a issue #{number}")
+        return body
+    base = ctx.task_input.base_branch
+    default = await offload(github.default_branch, ctx.workspace)
+    if default is None:
+        ctx.log("s11", LogLevel.WARN,
+                "Não foi possível consultar a branch padrão no GitHub: o PR vai citar "
+                f"'Refs #{number}' em vez de fechar a issue")
+        closes = False
+        ctx.log("s11", LogLevel.INFO, f"Corpo do PR: Refs #{number} (branch padrão desconhecida)")
+    else:
+        closes = default == base
+        if closes:
+            ctx.log("s11", LogLevel.INFO,
+                    f"Corpo do PR: Closes #{number} (a base {base} é a branch padrão)")
+        else:
+            ctx.log("s11", LogLevel.INFO,
+                    f"Corpo do PR: Refs #{number} (a base {base} não é a branch padrão {default})")
+    return issue_reference_body(body, number, closes)
+
+
+# ──────────────────────────── entrega ────────────────────────────
 async def _commit(ctx: RunContext, branch: str, title: str) -> None:
     repo, base = ctx.workspace, ctx.task_input.base_branch
     coder = ctx.run.outputs.get("coder_output.json", {})
@@ -66,6 +115,7 @@ async def _pull_request(ctx: RunContext, branch: str, title: str) -> str:
     outputs, base = ctx.run.outputs, ctx.task_input.base_branch
     body = (outputs.get("review_output.json", {}).get("pr_description")
             or outputs.get("coder_output.json", {}).get("pr_description") or title)
+    body = await _issue_reference(ctx, body)
     ctx.log("s11", LogLevel.INFO, f'$ gh pr create --title "{title}" --base {base}')
     ok, url = await github.create_pr_with_retry(
         ctx.workspace, title, body, base, branch,

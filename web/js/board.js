@@ -302,7 +302,7 @@ function subStepDots(run) {
 function cardLabel(run) {
   if (run.queued) return { text: 'Na fila, aguardando vaga' };
   if (run.status === 'idle' && run.needs_completion && !run.queued) return { text: 'Falta completar os dados', cls: 'attention' };
-  if (run.status === 'done') return { text: 'Concluída' };
+  if (run.status === 'done') return run.issue_closed ? { text: 'Concluída, issue fechada', cls: 'ok' } : { text: 'Concluída' };
   if (run.status === 'error') return { text: run.failed_step ? `Erro em: ${run.failed_step}` : 'Erro', cls: 'error' };
   if (run.status === 'waiting') return { text: 'Aguardando sua aprovação', cls: 'attention' };
   if (run.awaiting_review) return { text: 'Aguardando você no GitHub', cls: 'attention' };

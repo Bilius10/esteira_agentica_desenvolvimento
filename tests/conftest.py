@@ -18,7 +18,7 @@ import app.pipeline.engine as engine_mod
 import app.processes.docker_ops as docker_ops_mod
 import app.processes.git_ops as git_ops_mod
 import app.processes.github as github_mod
-from app.models import TaskInput, TaskSettings
+from app.models import IssueInfo, TaskInput, TaskSettings
 from app.pipeline import steps  # noqa: F401  (registra os handlers)
 from app.pipeline.agents.stream import Activity
 
@@ -36,11 +36,19 @@ def git(repo, *args):
     return done.stdout.strip()
 
 
-def make_ctx(title="Adicionar auth JWT", checkpoint=False, **settings):
-    """Run pronta para executar, com o checkpoint desligado por padrão."""
+def make_ctx(title="Adicionar auth JWT", checkpoint=False, issue=None, base_branch="main",
+             **settings):
+    """Run pronta para executar, com o checkpoint desligado por padrão.
+
+    ``issue`` (``IssueInfo`` ou dict) simula uma tarefa trazida de uma issue do GitHub.
+    """
+    if isinstance(issue, dict):
+        issue = IssueInfo(**issue)
     return engine_mod.create_run(TaskInput(
         title=title, description="Token RS256, expira em 24h. Criar testes.",
         repo_url="https://github.com/acme/api",
+        base_branch=base_branch,
+        issue=issue,
         settings=TaskSettings(checkpoint_enabled=checkpoint, **settings),
     ))
 
@@ -148,12 +156,26 @@ def pr_info(decision="", state="OPEN", reviews=(), comments=(), inline=()):
 
 
 class GitHub:
-    """Dublê do gh: CI verde e PR aprovado, a menos que o teste diga outra coisa."""
+    """Dublê do gh: CI verde e PR aprovado, a menos que o teste diga outra coisa.
+
+    Também dubla a branch padrão (``default_branch``; None simula falha na consulta), o
+    estado da issue (``issue_states``, um por chamada, o último se repete), o fechamento da
+    issue (``close_result``) e o merge do PR. ``bodies``, ``state_calls``, ``closed`` e
+    ``merges`` registram as chamadas para os testes conferirem.
+    """
 
     def __init__(self):
         self.checks = [{"name": "build", "bucket": "pass"}, {"name": "test", "bucket": "pass"}]
         self.views = [pr_info("APPROVED")]
         self.created = []
+        self.bodies = []
+        self.default_branch = "main"
+        self.default_branch_calls = 0
+        self.issue_states = ["OPEN"]
+        self.state_calls = []
+        self.close_result = (True, "")
+        self.closed = []
+        self.merges = []
 
     def view(self, repo, number):
         view = self.views.pop(0) if len(self.views) > 1 else self.views[0]
@@ -161,7 +183,24 @@ class GitHub:
 
     def create(self, repo, title, body, base, head):
         self.created.append(head)
+        self.bodies.append(body)
         return True, PR_URL
+
+    def branch(self, repo):
+        self.default_branch_calls += 1
+        return self.default_branch
+
+    def state(self, repo, number):
+        self.state_calls.append(number)
+        return self.issue_states.pop(0) if len(self.issue_states) > 1 else self.issue_states[0]
+
+    def close(self, repo, number, comment=""):
+        self.closed.append((number, comment))
+        return self.close_result
+
+    def merge(self, repo, number):
+        self.merges.append(number)
+        return True, "merged"
 
 
 # ── Fixtures ─────────────────────────────────────────────────────────
@@ -198,6 +237,10 @@ def external_world(monkeypatch, tmp_path, agents, github, origin):
     monkeypatch.setattr(github_mod, "create_pr", github.create)
     monkeypatch.setattr(github_mod, "checks_status", lambda repo, number: github.checks)
     monkeypatch.setattr(github_mod, "review_decision", github.view)
+    monkeypatch.setattr(github_mod, "default_branch", github.branch)
+    monkeypatch.setattr(github_mod, "issue_state", github.state)
+    monkeypatch.setattr(github_mod, "close_issue", github.close)
+    monkeypatch.setattr(github_mod, "merge_pr", github.merge)
 
     monkeypatch.setattr(docker_ops_mod, "docker_available", lambda: True)
     monkeypatch.setattr(docker_ops_mod, "image_exists", lambda tag: True)

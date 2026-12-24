@@ -109,6 +109,24 @@ A tarefa entra no **Backlog** e só começa quando você clica em **Iniciar**.
 
 A esteira não tem login: não a exponha fora da sua máquina.
 
+### Da issue ao merge
+
+Uma tarefa também pode nascer de uma issue do GitHub e terminar com a issue fechada:
+
+1. **Cadastre o repositório** (passo 1 acima).
+2. **Traga as issues**: marque as issues abertas no próprio cadastro ou, depois, use
+   **Buscar issues agora**. Cada issue vira uma tarefa no backlog, sem iniciar.
+3. **Completar dados**: revise o título e a descrição da tarefa trazida da issue.
+4. **Iniciar**: a tarefa passa pelas mesmas etapas de qualquer outra.
+5. **PR ligado à issue**: o corpo do PR ganha `Closes #N` quando a branch base é a
+   branch padrão do repositório no GitHub, ou `Refs #N` quando a base é outra (ou quando
+   a branch padrão não pôde ser consultada). Se o corpo já citar a issue (`Fixes #N`,
+   `Closes #N`, `Refs #N`...), nada é acrescentado.
+6. **Merge**: quando o PR é mesclado, por você no GitHub ou pelo `ESTEIRA_AUTO_MERGE`, a
+   esteira fecha a issue com um comentário citando o PR, e o card mostra
+   *Concluída, issue fechada*. O detalhe da tarefa indica a issue fechada ou o aviso de
+   falha.
+
 ### O que acontece quando...
 
 | Situação | O que a esteira faz |
@@ -120,12 +138,17 @@ A esteira não tem login: não a exponha fora da sua máquina.
 | O servidor é reiniciado | O que estava em andamento para com erro, e **Tentar de novo** continua. Nada recomeça sozinho. |
 | Alguém comita na branch do PR | Os commits entram na entrega. Em conflito, a esteira para sem sobrescrever ninguém. |
 | O CI falha | Comente no PR o que ajustar e clique em **Tentar de novo**. |
-| O PR é fechado sem merge | A tarefa para com erro e mantém o repositório clonado. |
+| O PR é fechado sem merge | A tarefa para com erro e mantém o repositório clonado. A issue de origem não é fechada. |
 | Você exclui a tarefa | Somem o histórico e os arquivos locais. A branch e o PR no GitHub ficam. |
 | Você edita os padrões de um repositório | As tarefas já criadas não mudam: cada uma guarda uma cópia dos valores. |
 | Você remove um repositório com tarefas | A esteira recusa e pede para excluir as tarefas antes. Nada é apagado no GitHub. |
 | O servidor sobe com tarefas antigas | Cada uma é vinculada ao repositório da sua URL, cadastrado sem consultar o GitHub. Uma URL inválida fica sem vínculo. |
 | Uma issue nova é aberta num repositório cadastrado | O botão **Buscar issues agora** (ou a busca automática, com **Continuar trazendo issues novas** ligado) a coloca no backlog, sem iniciar. |
+| O PR de uma tarefa vinda de issue é mesclado | A esteira fecha a issue de origem pelo `gh`, com um comentário citando o PR. O card mostra *Concluída, issue fechada*. |
+| O PR é só aprovado, sem merge | A tarefa conclui e a issue fica aberta. Com `ESTEIRA_AUTO_MERGE=1`, a esteira mescla o PR e então fecha a issue. |
+| A issue já estava fechada | Nada é comentado. A tarefa conclui e o card mostra *Concluída, issue fechada*. |
+| O gh falha ao fechar a issue | A tarefa conclui mesmo assim, com aviso no log da etapa e no detalhe da tarefa. |
+| Tarefa criada à mão | Nada muda: o PR não cita issue e nada é fechado. |
 
 ---
 
@@ -180,7 +203,7 @@ separados por uma linha `Nova execução do <agente>`. O aviso de inatividade
 | **Desenvolvimento** | Coder | 🤖 Agente |
 | **Validação** | Testes · Reviewer · lint | ⚙️ Processo / 🤖 Agente |
 | **Entrega** | Commit, push e PR · CI e review do PR | ⚙️ Processo / 🖥️ UI |
-| **Concluída** | Encerramento (merge opcional) | ⚙️ Processo |
+| **Concluída** | Encerramento (merge opcional e fechamento da issue de origem) | ⚙️ Processo |
 
 O **checkpoint** pausa a esteira para você aprovar ou ajustar o plano antes de
 qualquer código ser escrito. Em caso de gaps ou testes vermelhos, o Reviewer

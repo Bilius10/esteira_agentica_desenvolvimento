@@ -34,6 +34,10 @@ body.detail-open { overflow: hidden; }
   font-size: 13px;
   color: var(--muted);
 }
+/* Fechamento da issue de origem: confirmado (ok) ou aviso de falha (warn). */
+.issue-close-status { font-size: 12px; font-weight: 500; overflow-wrap: anywhere; }
+.issue-close-status.ok { color: var(--accent2); }
+.issue-close-status.warn { color: var(--yellow); }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .detail-close {
   width: 34px;

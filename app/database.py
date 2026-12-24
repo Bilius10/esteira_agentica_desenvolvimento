@@ -51,6 +51,9 @@ ISSUE_IMPORTED = "imported"
 ISSUE_IGNORED = "ignored"
 ISSUE_DELETED = "deleted"
 
+# Artefato com o resultado do fechamento da issue de origem depois do merge do PR.
+ISSUE_CLOSE_OUTPUT = "issue_close.json"
+
 # Padrões das tarefas de um repositório (colunas editáveis de ``repos``).
 _REPO_DEFAULTS: dict[str, Any] = {
     "base_branch": "main",
@@ -219,6 +222,23 @@ def _fetchall(sql: str, params: Any = ()) -> list[sqlite3.Row]:
     conn = _get_conn()
     with _lock:
         return conn.execute(sql, params).fetchall()
+
+
+# ──────────────────────── fechamento da issue de origem ────────────────────────
+def issue_close_fields(outputs: Optional[dict]) -> dict:
+    """Indicador do fechamento da issue de origem, lido dos artefatos da run.
+
+    ``issue_closed`` só é verdadeiro quando o fechamento foi confirmado (a esteira fechou
+    a issue ou ela já estava fechada). ``issue_close_error`` traz o motivo da falha, ou
+    texto vazio. Sem artefato (tarefa manual ou PR sem merge), os dois ficam desligados.
+    """
+    info = outputs.get(ISSUE_CLOSE_OUTPUT) if isinstance(outputs, dict) else None
+    if not isinstance(info, dict):
+        info = {}
+    return {
+        "issue_closed": bool(info.get("closed") or info.get("already_closed")),
+        "issue_close_error": str(info.get("error") or ""),
+    }
 
 
 # ──────────────────────────── escritas: runs ────────────────────────────
@@ -422,11 +442,12 @@ def get_run_full(run_id: str) -> dict | None:
 
 
 def _list_row_to_dict(row: sqlite3.Row) -> dict:
-    """Linha do quadro: ``issue`` desserializada e ``needs_completion`` como ``bool``."""
+    """Linha do quadro: ``issue`` desserializada, ``needs_completion`` e ``issue_closed`` como ``bool``."""
     data = dict(row)
     issue_json = data.pop("issue_json")
     data["issue"] = json.loads(issue_json) if issue_json else None
     data["needs_completion"] = bool(data["needs_completion"])
+    data["issue_closed"] = bool(data["issue_closed"])
     return data
 
 
@@ -441,7 +462,9 @@ def list_runs(
 
     Com ``repo_id``, só as runs vinculadas a esse repositório. Sem ``repo_id``, todas
     as runs, inclusive as que ainda não têm vínculo com nenhum repositório. Cada linha
-    traz também a ``issue`` de origem (ou ``None``) e a marca ``needs_completion``.
+    traz também a ``issue`` de origem (ou ``None``), a marca ``needs_completion`` e
+    ``issue_closed`` (verdadeiro só quando o artefato ``issue_close.json`` confirma que a
+    issue de origem foi fechada ou já estava fechada).
     """
     clauses: list[str] = []
     params: list[Any] = []
@@ -461,7 +484,10 @@ def list_runs(
                    COALESCE(json_extract(outputs_json, '$."pr_result.json".pr_url'), '') AS pr_url,
                    json_extract(task_input_json, '$.issue') AS issue_json,
                    COALESCE(json_extract(task_input_json, '$.needs_completion'), 0)
-                       AS needs_completion
+                       AS needs_completion,
+                   (COALESCE(json_extract(outputs_json, '$."issue_close.json".closed'), 0)
+                    OR COALESCE(json_extract(outputs_json, '$."issue_close.json".already_closed'), 0))
+                       AS issue_closed
             FROM runs{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?""",
         [*params, limit, offset],
     )
