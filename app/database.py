@@ -1,9 +1,10 @@
-"""Persistência SQLite dos repositórios cadastrados e das runs da esteira.
+"""Persistência SQLite dos repositórios cadastrados, das issues importadas e das runs.
 
-Camada de dados do multi-run: guarda repositórios (``repos``), runs, steps e logs em
-um banco SQLite usando apenas ``sqlite3`` da stdlib, sem ORM. Há uma única conexão
-compartilhada (``check_same_thread=False``), protegida por um ``Lock`` para uso
-seguro pelas threads do engine. As escritas usam ``with conn:`` (commit/rollback).
+Camada de dados do multi-run: guarda repositórios (``repos``), as issues do GitHub
+vistas no cadastro (``repo_issues``), runs, steps e logs em um banco SQLite usando
+apenas ``sqlite3`` da stdlib, sem ORM. Há uma única conexão compartilhada
+(``check_same_thread=False``), protegida por um ``Lock`` para uso seguro pelas threads
+do engine. As escritas usam ``with conn:`` (commit/rollback).
 
 Enums são gravados como string (``.value``) e campos JSON são desserializados
 na leitura. Os upserts usam ``INSERT ... ON CONFLICT DO UPDATE`` — nunca
@@ -11,6 +12,10 @@ na leitura. Os upserts usam ``INSERT ... ON CONFLICT DO UPDATE`` — nunca
 
 A coluna ``runs.repo_id`` (vínculo da tarefa com o repositório) é criada por uma
 migração idempotente em ``init_db``: bancos antigos ganham a coluna sem recriar tabelas.
+A tabela ``repo_issues`` usa ``CREATE TABLE IF NOT EXISTS``: bancos antigos também a
+ganham sem perder nada. Cada issue aparece uma vez por repositório
+(``UNIQUE(repo_id, issue_number)``) e fica ``imported`` (virou tarefa), ``ignored``
+(desmarcada no cadastro) ou ``deleted`` (a tarefa foi excluída).
 """
 from __future__ import annotations
 
@@ -20,7 +25,7 @@ import threading
 import time
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from app.config import settings
 from app.models import LogLine, RunState, RunStatus, StepState, TaskInput
@@ -32,6 +37,11 @@ _lock = threading.Lock()
 _FINAL_STATUSES = (RunStatus.DONE.value, RunStatus.ERROR.value)
 
 _SECONDS_PER_DAY = 86400
+
+# Situação de uma issue do GitHub vista no cadastro do repositório.
+ISSUE_IMPORTED = "imported"
+ISSUE_IGNORED = "ignored"
+ISSUE_DELETED = "deleted"
 
 # Padrões das tarefas de um repositório (colunas editáveis de ``repos``).
 _REPO_DEFAULTS: dict[str, Any] = {
@@ -105,12 +115,28 @@ CREATE TABLE IF NOT EXISTS repos (
     updated_at         REAL
 );
 
+-- Issues do GitHub vistas no cadastro do repositório: importadas (viraram tarefa),
+-- ignoradas (desmarcadas) ou excluídas (a tarefa foi apagada; o registro fica).
+CREATE TABLE IF NOT EXISTS repo_issues (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id      INTEGER NOT NULL REFERENCES repos(id),
+    issue_number INTEGER NOT NULL,
+    title        TEXT NOT NULL DEFAULT '',
+    url          TEXT NOT NULL DEFAULT '',
+    state        TEXT NOT NULL CHECK (state IN ('imported', 'ignored', 'deleted')),
+    run_id       TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    created_at   REAL NOT NULL,
+    updated_at   REAL,
+    UNIQUE (repo_id, issue_number)
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
 CREATE INDEX IF NOT EXISTS idx_runs_phase ON runs(phase);
 CREATE INDEX IF NOT EXISTS idx_steps_run ON steps(run_id);
 CREATE INDEX IF NOT EXISTS idx_logs_run_step ON logs(run_id, step_id);
 -- Índice extra: list_runs ordena por created_at DESC.
 CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);
+CREATE INDEX IF NOT EXISTS idx_repo_issues_run ON repo_issues(run_id);
 """
 
 
@@ -128,7 +154,8 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     ``db_path`` tem precedência sobre ``settings.db_path``; ``':memory:'`` é
     aceito (útil em testes). O diretório pai é criado quando necessário e uma
     conexão já aberta é fechada antes, permitindo reinicializar o banco.
-    Bancos antigos ganham a coluna ``runs.repo_id`` sem perder dados.
+    Bancos antigos ganham a coluna ``runs.repo_id`` e a tabela ``repo_issues`` sem
+    perder dados.
     """
     global _conn
     path = db_path or settings.db_path
@@ -180,16 +207,10 @@ def _fetchall(sql: str, params: Any = ()) -> list[sqlite3.Row]:
 
 
 # ──────────────────────────── escritas: runs ────────────────────────────
-def save_run(
-    run: RunState, task_input: TaskInput | None = None, phase: str | None = None
+def _write_run(
+    conn: sqlite3.Connection, run: RunState, task_input: TaskInput | None, phase: str | None = None
 ) -> None:
-    """Insere ou atualiza uma run (upsert).
-
-    Preserva ``created_at``, a ``phase`` (quando ``phase`` não é informada), o
-    ``task_input_json`` (quando ``task_input`` não é informado), o ``repo_id`` já
-    gravado (quando ``run.repo_id`` é ``None``) e as linhas filhas em ``steps`` e
-    ``logs``. Na inserção, a phase padrão é ``'backlog'``.
-    """
+    """Upsert da run na transação de quem chama (não abre nem fecha transação)."""
     task_input_json = task_input.model_dump_json() if task_input is not None else None
     params = (
         run.task_id,
@@ -208,30 +229,43 @@ def save_run(
         run.repo_id,
         phase,
     )
+    conn.execute(
+        """
+        INSERT INTO runs (id, title, status, phase, model, repo_url, base_branch,
+                          tokens, task_input_json, outputs_json, started_at,
+                          ended_at, created_at, repo_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            status = excluded.status,
+            phase = COALESCE(?, runs.phase),
+            model = excluded.model,
+            repo_url = excluded.repo_url,
+            repo_id = COALESCE(excluded.repo_id, runs.repo_id),
+            base_branch = excluded.base_branch,
+            tokens = excluded.tokens,
+            task_input_json = COALESCE(excluded.task_input_json, runs.task_input_json),
+            outputs_json = excluded.outputs_json,
+            started_at = excluded.started_at,
+            ended_at = excluded.ended_at
+        """,
+        params,
+    )
+
+
+def save_run(
+    run: RunState, task_input: TaskInput | None = None, phase: str | None = None
+) -> None:
+    """Insere ou atualiza uma run (upsert).
+
+    Preserva ``created_at``, a ``phase`` (quando ``phase`` não é informada), o
+    ``task_input_json`` (quando ``task_input`` não é informado), o ``repo_id`` já
+    gravado (quando ``run.repo_id`` é ``None``) e as linhas filhas em ``steps`` e
+    ``logs``. Na inserção, a phase padrão é ``'backlog'``.
+    """
     conn = _get_conn()
     with _lock, conn:
-        conn.execute(
-            """
-            INSERT INTO runs (id, title, status, phase, model, repo_url, base_branch,
-                              tokens, task_input_json, outputs_json, started_at,
-                              ended_at, created_at, repo_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                status = excluded.status,
-                phase = COALESCE(?, runs.phase),
-                model = excluded.model,
-                repo_url = excluded.repo_url,
-                repo_id = COALESCE(excluded.repo_id, runs.repo_id),
-                base_branch = excluded.base_branch,
-                tokens = excluded.tokens,
-                task_input_json = COALESCE(excluded.task_input_json, runs.task_input_json),
-                outputs_json = excluded.outputs_json,
-                started_at = excluded.started_at,
-                ended_at = excluded.ended_at
-            """,
-            params,
-        )
+        _write_run(conn, run, task_input, phase)
 
 
 def update_run_status(
@@ -372,6 +406,15 @@ def get_run_full(run_id: str) -> dict | None:
     return run
 
 
+def _list_row_to_dict(row: sqlite3.Row) -> dict:
+    """Linha do quadro: ``issue`` desserializada e ``needs_completion`` como ``bool``."""
+    data = dict(row)
+    issue_json = data.pop("issue_json")
+    data["issue"] = json.loads(issue_json) if issue_json else None
+    data["needs_completion"] = bool(data["needs_completion"])
+    return data
+
+
 def list_runs(
     status: Any = None,
     phase: str | None = None,
@@ -382,7 +425,8 @@ def list_runs(
     """Resumo das runs para o quadro (mais recentes primeiro), sem os artefatos.
 
     Com ``repo_id``, só as runs vinculadas a esse repositório. Sem ``repo_id``, todas
-    as runs, inclusive as que ainda não têm vínculo com nenhum repositório.
+    as runs, inclusive as que ainda não têm vínculo com nenhum repositório. Cada linha
+    traz também a ``issue`` de origem (ou ``None``) e a marca ``needs_completion``.
     """
     clauses: list[str] = []
     params: list[Any] = []
@@ -399,11 +443,14 @@ def list_runs(
     rows = _fetchall(
         f"""SELECT id, title, status, phase, model, repo_url, repo_id, base_branch, tokens,
                    created_at, started_at, ended_at,
-                   COALESCE(json_extract(outputs_json, '$."pr_result.json".pr_url'), '') AS pr_url
+                   COALESCE(json_extract(outputs_json, '$."pr_result.json".pr_url'), '') AS pr_url,
+                   json_extract(task_input_json, '$.issue') AS issue_json,
+                   COALESCE(json_extract(task_input_json, '$.needs_completion'), 0)
+                       AS needs_completion
             FROM runs{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?""",
         [*params, limit, offset],
     )
-    return [dict(r) for r in rows]
+    return [_list_row_to_dict(r) for r in rows]
 
 
 def unfinished_run_ids() -> list[str]:
@@ -437,9 +484,18 @@ def expired_run_ids(days: int) -> list[str]:
 
 
 def delete_run(run_id: str) -> None:
-    """Apaga a run; steps e logs saem em cascata."""
+    """Apaga a run; steps e logs saem em cascata.
+
+    Na mesma transação, a issue de origem (se houver) fica marcada como ``deleted`` e
+    sem ``run_id``: ela não volta sozinha para o backlog. Vale para a exclusão manual
+    e para a retenção.
+    """
     conn = _get_conn()
     with _lock, conn:
+        conn.execute(
+            "UPDATE repo_issues SET state = ?, run_id = NULL, updated_at = ? WHERE run_id = ?",
+            (ISSUE_DELETED, time.time(), run_id),
+        )
         conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
 
 
@@ -459,24 +515,78 @@ def _repo_row_to_dict(row: sqlite3.Row) -> dict:
     return data
 
 
+def _insert_repo(conn: sqlite3.Connection, data: dict) -> int:
+    """INSERT do repositório na transação de quem chama. Devolve o id gravado."""
+    values = {key: data.get(key, default) for key, default in _REPO_DEFAULTS.items()}
+    columns = ", ".join(values)
+    marks = ", ".join("?" for _ in values)
+    cursor = conn.execute(
+        f"INSERT INTO repos (slug, full_name, url, {columns}, created_at) "
+        f"VALUES (?, ?, ?, {marks}, ?)",
+        (data["slug"], data["full_name"], data["url"], *values.values(), time.time()),
+    )
+    return cursor.lastrowid
+
+
 def create_repo(data: dict) -> dict:
     """Cadastra um repositório e devolve o registro gravado.
 
     ``data`` traz ``slug``, ``full_name`` e ``url``; os padrões ausentes usam os valores
     de fábrica. Um slug repetido levanta ``sqlite3.IntegrityError``.
     """
-    values = {key: data.get(key, default) for key, default in _REPO_DEFAULTS.items()}
-    columns = ", ".join(values)
-    marks = ", ".join("?" for _ in values)
     conn = _get_conn()
     with _lock, conn:
-        cursor = conn.execute(
-            f"INSERT INTO repos (slug, full_name, url, {columns}, created_at) "
-            f"VALUES (?, ?, ?, {marks}, ?)",
-            (data["slug"], data["full_name"], data["url"], *values.values(), time.time()),
-        )
-        repo_id = cursor.lastrowid
+        repo_id = _insert_repo(conn, data)
     return get_repo(repo_id)
+
+
+_INSERT_REPO_ISSUE = (
+    "INSERT INTO repo_issues (repo_id, issue_number, title, url, state, run_id, created_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def create_repo_with_issues(
+    data: dict,
+    build_runs: Callable[[int], list[tuple[RunState, TaskInput]]],
+    ignored: list[dict],
+) -> dict:
+    """Cadastra o repositório, as runs das issues importadas e o registro de cada issue.
+
+    Tudo numa única transação: ``build_runs(repo_id)`` monta as runs (cada uma com a
+    ``issue`` de origem), que são gravadas junto com o registro ``imported``; as issues
+    de ``ignored`` ficam registradas como ``ignored``. Qualquer exceção (inclusive slug
+    repetido ou a mesma issue duas vezes, ``sqlite3.IntegrityError``) desfaz tudo.
+    Devolve o repositório gravado, lido depois do commit.
+    """
+    conn = _get_conn()
+    now = time.time()
+    with _lock, conn:
+        repo_id = _insert_repo(conn, data)
+        for run, task_input in build_runs(repo_id):
+            if task_input.issue is None:
+                raise ValueError("tarefa importada sem a issue de origem")
+            _write_run(conn, run, task_input)
+            conn.execute(
+                _INSERT_REPO_ISSUE,
+                (repo_id, task_input.issue.number, task_input.title, task_input.issue.url,
+                 ISSUE_IMPORTED, run.task_id, now),
+            )
+        for issue in ignored:
+            conn.execute(
+                _INSERT_REPO_ISSUE,
+                (repo_id, int(issue["number"]), str(issue.get("title") or ""),
+                 str(issue.get("url") or ""), ISSUE_IGNORED, None, now),
+            )
+    return get_repo(repo_id)
+
+
+def list_repo_issues(repo_id: int) -> list[dict]:
+    """Issues registradas no cadastro do repositório, por número."""
+    rows = _fetchall(
+        "SELECT * FROM repo_issues WHERE repo_id = ? ORDER BY issue_number", (repo_id,)
+    )
+    return [dict(r) for r in rows]
 
 
 def get_repo(repo_id: int) -> dict | None:
@@ -519,9 +629,10 @@ def count_repo_runs(repo_id: int) -> int:
 
 
 def delete_repo(repo_id: int) -> None:
-    """Apaga o cadastro do repositório (nada é apagado no GitHub)."""
+    """Apaga o cadastro do repositório e os registros das issues dele (nada muda no GitHub)."""
     conn = _get_conn()
     with _lock, conn:
+        conn.execute("DELETE FROM repo_issues WHERE repo_id = ?", (repo_id,))
         conn.execute("DELETE FROM repos WHERE id = ?", (repo_id,))
 
 

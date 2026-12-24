@@ -15,6 +15,8 @@ let _savedAttachments = [];  // nomes já gravados na run em edição
 let _draftFiles = null;      // _pendingFiles da Nova Tarefa enquanto o formulário edita uma run
 let _limits = null;          // limites de anexos do servidor (/api/health)
 let _repos = [];             // repositórios cadastrados (GET /api/repos)
+let _editIssue = null;       // issue de origem da tarefa em edição (o repositório fica bloqueado)
+let _completing = false;     // modo "Completar tarefa": importada de uma issue e ainda incompleta
 
 export function initForm(containerEl) {
   _containerEl = containerEl;
@@ -26,6 +28,7 @@ export function initForm(containerEl) {
           <button class="ntd-close" id="formClose" title="Fechar (Esc)">✕</button>
         </div>
         <div class="ntd-body">
+          <p class="field-hint form-issue-hint" id="fIssueHint" role="note" hidden></p>
           <div class="field field-repo">
             <div class="field-label-row">
               <label class="field-label" for="fRepo">Repositório</label>
@@ -159,7 +162,12 @@ export function openForm(repoId = null) {
   });
 }
 
-/** Abre o formulário em modo edição, preenchido com o ``task_input`` de uma run não iniciada. */
+/**
+ * Abre o formulário em modo edição, preenchido com o ``task_input`` de uma run não iniciada.
+ *
+ * Numa tarefa trazida de uma issue, mostra o aviso de que o GitHub não muda e bloqueia o
+ * repositório. Enquanto ela estiver incompleta, o formulário vira "Completar tarefa".
+ */
 export async function openEditForm(taskId, taskInput, onSaved) {
   if (_editTaskId === null) {
     _draft = _readValues();
@@ -167,6 +175,8 @@ export async function openEditForm(taskId, taskInput, onSaved) {
   }
   _editTaskId = taskId;
   _onSaved = onSaved;
+  _editIssue = taskInput.issue || null;
+  _completing = Boolean(taskInput.issue && taskInput.needs_completion);
   _clearErrors();
   const settings = taskInput.settings || {};
   _writeValues({
@@ -182,12 +192,13 @@ export async function openEditForm(taskId, taskInput, onSaved) {
     fCogBase: taskInput.cognitive_base_url || '',
   });
   _setRepoHint(false);
+  _applyIssueLock();
   _pendingFiles = [];
   _savedAttachments = [...(taskInput.attachments || [])];
   _renderFiles();
   _setMode(true);
   _containerEl.querySelector('#newTaskModal').classList.add('open');
-  _containerEl.querySelector('#fTitle').focus();
+  _containerEl.querySelector(_completing ? '#fDesc' : '#fTitle').focus();
   overlayOpened(hideForm);
 
   await _loadRepos();
@@ -198,7 +209,9 @@ export async function openEditForm(taskId, taskInput, onSaved) {
     const short = repoShortName(taskInput.repo_url).replace(/\/+$/, '').toLowerCase();
     repo = _repos.find(r => String(r.full_name).toLowerCase() === short) || null;
   }
-  _containerEl.querySelector('#fRepo').value = repo ? String(repo.id) : '';
+  const select = _containerEl.querySelector('#fRepo');
+  select.value = repo ? String(repo.id) : '';
+  if (_editIssue !== null) select.disabled = true;   // o reload das opções não desbloqueia
   _setRepoHint(Boolean(repo));
 }
 
@@ -235,16 +248,43 @@ function _leaveEditMode() {
   _renderFiles();
   _editTaskId = null;
   _onSaved = null;
+  _editIssue = null;
+  _completing = false;
+  _applyIssueLock();
   _setMode(false);
   _setRepoHint(Boolean(_repoById(_containerEl.querySelector('#fRepo').value)));
 }
 
+/**
+ * Aviso da issue e bloqueio do repositório. O texto da issue entra só por ``textContent``.
+ * Sem issue, esconde o aviso, mostra "+ Cadastrar repositório" e libera o select.
+ */
+function _applyIssueLock() {
+  const hint = _containerEl.querySelector('#fIssueHint');
+  const select = _containerEl.querySelector('#fRepo');
+  const newRepoBtn = _containerEl.querySelector('#fRepoNew');
+  if (_editIssue) {
+    hint.textContent = `Título e descrição vieram da issue #${Number(_editIssue.number)}. O que você mudar aqui não altera o GitHub.`;
+    hint.hidden = false;
+    select.disabled = true;
+    newRepoBtn.hidden = true;
+    return;
+  }
+  hint.textContent = '';
+  hint.hidden = true;
+  newRepoBtn.hidden = false;
+  select.disabled = _repos.length === 0;
+}
+
 function _setMode(edit) {
-  _containerEl.querySelector('#formTitle').textContent = edit ? 'Editar Tarefa' : 'Nova Tarefa';
-  _containerEl.querySelector('#formSubmit').textContent = edit ? 'Salvar alterações' : 'Criar Tarefa';
+  let title = edit ? 'Editar Tarefa' : 'Nova Tarefa';
+  if (_completing) title = 'Completar tarefa';
+  _containerEl.querySelector('#formTitle').textContent = title;
+  _containerEl.querySelector('#formSubmit').textContent = _submitLabel();
 }
 
 function _submitLabel() {
+  if (_completing) return 'Salvar no backlog';
   return _editTaskId !== null ? 'Salvar alterações' : 'Criar Tarefa';
 }
 
@@ -308,7 +348,7 @@ async function _loadRepos() {
   select.replaceChildren(placeholder, ...options);
   select.value = _repoById(current) ? current : '';
   const empty = _repos.length === 0;
-  select.disabled = empty;
+  select.disabled = empty || _editIssue !== null;
   _containerEl.querySelector('#fRepoEmpty').hidden = !empty;
   if (!select.value) _setRepoHint(false);
   return true;
@@ -477,6 +517,7 @@ function validateForm() {
 }
 
 function collectFormData() {
+  // ``.value`` vale mesmo com o select desabilitado (tarefa trazida de uma issue).
   const repoValue = _containerEl.querySelector('#fRepo').value;
   return {
     title: _containerEl.querySelector('#fTitle').value.trim(),

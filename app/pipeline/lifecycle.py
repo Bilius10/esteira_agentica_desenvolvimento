@@ -31,8 +31,14 @@ def _launch(ctx: RunContext, start_at: Optional[str] = None) -> None:
 
 
 def start(ctx: RunContext) -> None:
+    """Inicia uma run do backlog. A tarefa importada de uma issue precisa estar completa."""
     if ctx.active or ctx.run.status != RunStatus.IDLE:
         raise RunConflict("esta tarefa já foi iniciada")
+    if ctx.task_input.needs_completion:
+        raise RunConflict(
+            "Complete os dados desta tarefa antes de iniciar: ela veio de uma issue "
+            "e a descrição ainda não foi revisada."
+        )
     _launch(ctx)
 
 
@@ -68,15 +74,29 @@ def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
     ``agent_prompts``/``attachments`` mantêm o valor atual quando o corpo não os envia.
     A edição vale em memória, no banco e no artefato ``task_input.json``, e por isso
     continua valendo depois de reiniciar o servidor.
+
+    Numa tarefa importada de uma issue, os metadados da issue são sempre preservados, o
+    repositório não pode ser trocado (``RunConflict``) e a tarefa fica completa quando a
+    descrição vem preenchida.
     """
     _ensure_editable(ctx)
+    issue = ctx.task_input.issue
+    if issue is not None and req.repo_id != ctx.run.repo_id:
+        raise RunConflict(
+            "Esta tarefa veio de uma issue do GitHub: o repositório dela não pode ser trocado."
+        )
 
     data = req.model_dump()
     if not data["agent_prompts"]:
         data["agent_prompts"] = dict(ctx.task_input.agent_prompts)
     if not data["attachments"]:
         data["attachments"] = list(ctx.task_input.attachments)
-    new_input = TaskInput(**data, task_id=ctx.run.task_id)
+    new_input = TaskInput(
+        **data,
+        task_id=ctx.run.task_id,
+        issue=issue,
+        needs_completion=issue is not None and not data["description"].strip(),
+    )
 
     run = ctx.run
     run.title = new_input.title
@@ -117,6 +137,12 @@ def remove_attachment(ctx: RunContext, name: str) -> bool:
 
 # ──────────────────────────── reinício do servidor ────────────────────────────
 def _restore(row: dict[str, Any]) -> RunContext:
+    """Recria o ``RunContext`` a partir do banco.
+
+    O ``task_input_json`` guarda ``issue`` e ``needs_completion``: a tarefa importada e
+    ainda incompleta volta com a descrição vazia (o validador de ``TaskInput`` aceita) e
+    continua sem poder iniciar.
+    """
     task_input = TaskInput(**row["task_input"])
     if task_input.repo_id is None and row.get("repo_id"):
         # Runs migradas têm o vínculo só na coluna: o task_input.json antigo não tem o campo.
@@ -182,7 +208,11 @@ def restore_runs() -> None:
 
 # ──────────────────────────── excluir ────────────────────────────
 async def delete(run_id: str) -> bool:
-    """Exclui a run e tudo o que ela deixou em disco. Retorna False se ela não existe."""
+    """Exclui a run e tudo o que ela deixou em disco. Retorna False se ela não existe.
+
+    ``database.delete_run`` marca a issue de origem (se houver) como excluída na mesma
+    transação, antes de apagar a run: a issue não volta sozinha para o backlog.
+    """
     ctx = RUNS.get(run_id)
     if ctx and ctx.active:
         raise RunConflict("pare a tarefa antes de excluir")

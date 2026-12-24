@@ -1,4 +1,4 @@
-"""Operações GitHub via gh CLI: consultar repositórios, abrir PR, ler CI, reviews e comentários."""
+"""Operações GitHub via gh CLI: consultar repositórios e issues, abrir PR, ler CI, reviews e comentários."""
 from __future__ import annotations
 
 import asyncio
@@ -42,6 +42,83 @@ def repo_api(owner: str, name: str) -> tuple[int, str]:
     ``{owner}/{repo}`` do gh, que dependem de um repositório local.
     """
     return run_cmd([_gh_path(), "api", f"repos/{owner}/{name}"], cwd=None, timeout=30)
+
+
+# ──────────────────────────── issues abertas ────────────────────────────
+# Uma issue por linha. O endpoint de issues também devolve PRs: ``pull_request`` marca
+# quais são, para descartá-los.
+_ISSUES_JQ = (
+    '.[] | {number, title, body, html_url, author_association, login: .user.login,'
+    ' labels: [.labels[]? | if type == "object" then .name else . end],'
+    ' pull_request: has("pull_request")} | tojson'
+)
+_GITHUB_URL_PREFIX = "https://github.com/"
+
+
+def list_open_issues(owner: str, name: str) -> tuple[int, str]:
+    """Lista as issues abertas de ``<dono>/<repo>``, todas as páginas. Retorna (código, saída).
+
+    Como ``repo_api``: sem clone e com dono e nome explícitos. A saída tem uma issue
+    (ou PR) por linha, em JSON; quem interpreta é ``parse_issues``.
+    """
+    return run_cmd(
+        [_gh_path(), "api", "--paginate",
+         f"repos/{owner}/{name}/issues?state=open&per_page=100", "--jq", _ISSUES_JQ],
+        cwd=None, timeout=60,
+    )
+
+
+def is_trusted_association(value: str) -> bool:
+    """O autor é dono, membro ou colaborador do repositório (mesma regra dos comentários de PR)."""
+    return value in _TRUSTED_ASSOCIATIONS
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _parse_issue_line(line: str) -> dict:
+    """Uma linha da saída do jq. Lança ``ValueError`` se ela não for uma issue válida."""
+    try:
+        raw = json.loads(line)
+    except json.JSONDecodeError:
+        raise ValueError("linha que não é JSON na lista de issues") from None
+    number = raw.get("number") if isinstance(raw, dict) else None
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise ValueError("issue sem número válido na lista de issues")
+    return raw
+
+
+def parse_issues(out: str) -> list[dict]:
+    """Interpreta a saída de ``list_open_issues``: descarta PRs, ordena e remove repetidas.
+
+    Cada issue traz ``number``, ``title``, ``body``, ``url`` (só se for um link
+    ``https://github.com/``), ``labels``, ``author``, ``author_association`` e
+    ``trusted``. JSON inválido ou item sem número inteiro lança ``ValueError``.
+    """
+    issues: dict[int, dict] = {}
+    for line in (out or "").splitlines():
+        if not line.strip():
+            continue
+        raw = _parse_issue_line(line)
+        number = raw["number"]
+        if raw.get("pull_request") or number in issues:
+            continue
+        url = _text(raw.get("html_url"))
+        labels = raw.get("labels")
+        association = _text(raw.get("author_association"))
+        issues[number] = {
+            "number": number,
+            "title": _text(raw.get("title")).strip() or f"Issue #{number}",
+            "body": _text(raw.get("body")),
+            "url": url if url.startswith(_GITHUB_URL_PREFIX) else "",
+            "labels": [label for label in labels if isinstance(label, str)]
+            if isinstance(labels, list) else [],
+            "author": _text(raw.get("login")),
+            "author_association": association,
+            "trusted": is_trusted_association(association),
+        }
+    return [issues[number] for number in sorted(issues)]
 
 
 # ──────────────────────────── abrir e mesclar ────────────────────────────

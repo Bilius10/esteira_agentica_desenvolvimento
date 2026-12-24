@@ -1,11 +1,13 @@
 /**
- * Painel lateral de repositórios: lista, cadastro (com verificação no GitHub), edição
- * dos padrões das tarefas e remoção. Todo texto vindo do usuário ou do GitHub entra
- * só por ``textContent`` ou ``.value``, nunca como HTML.
+ * Painel lateral de repositórios: lista, cadastro (com verificação no GitHub e escolha
+ * das issues abertas que viram tarefas), edição dos padrões das tarefas e remoção. Todo
+ * texto vindo do usuário ou do GitHub entra só por ``textContent`` ou ``.value``, nunca
+ * como HTML.
  */
 import * as api from './api.js';
 import { overlayOpened, dismissOverlay } from './overlay.js';
 import { confirmAction } from './confirm-modal.js';
+import { showToast } from './utils.js';
 
 const TITLES = {
   list: 'Repositórios cadastrados',
@@ -21,6 +23,7 @@ let _repo = null;       // repositório em edição
 let _verified = null;   // resposta da última verificação ok para a URL atual
 let _open = false;
 let _autoBranch = '';   // última branch preenchida automaticamente pela verificação
+let _issues = [];       // issues abertas devolvidas pela última verificação ok
 
 function _el(id) {
   return _containerEl.querySelector(`#${id}`);
@@ -51,6 +54,7 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
               </div>
             </div>
             <p class="repo-verify-result" id="rResult" role="status" aria-live="polite" hidden></p>
+            <fieldset class="repo-issues" id="rIssues" hidden><legend id="rIssuesLegend"></legend><div id="rIssuesList"></div></fieldset>
             <h3 class="repo-section-title">Padrões das tarefas deste repositório</h3>
             <div class="field-row">
               <div class="field">
@@ -130,6 +134,7 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
     if (_mode !== 'create') return;
     _verified = null;
     _setResult('', null);
+    _clearIssues();
     _el('rSubmit').disabled = true;
   });
   urlInput.addEventListener('keydown', (e) => {
@@ -174,7 +179,13 @@ function _show(mode) {
 }
 
 function _submitLabel() {
-  return _mode === 'edit' ? 'Salvar alterações' : 'Cadastrar';
+  if (_mode === 'edit') return 'Salvar alterações';
+  const n = _checkedIssues().length;
+  return n > 0 ? 'Cadastrar e trazer ' + n + (n === 1 ? ' issue' : ' issues') : 'Cadastrar';
+}
+
+function _updateSubmitLabel() {
+  _el('rSubmit').textContent = _submitLabel();
 }
 
 // ── mensagens ──
@@ -210,6 +221,56 @@ function _fieldError(id, text) {
   errEl.className = 'error-msg';
   errEl.textContent = text;
   el.after(errEl);
+}
+
+// ── issues abertas ──
+/** Item da lista: checkbox marcado, título e número. Texto do GitHub só por ``textContent``. */
+function _issueItem(issue) {
+  const number = Number(issue.number);
+  const label = document.createElement('label');
+  label.className = 'repo-issue-item';
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.checked = true;
+  input.value = String(number);
+  input.addEventListener('change', _updateSubmitLabel);
+  const title = document.createElement('span');
+  title.className = 'repo-issue-title';
+  title.textContent = issue.title || `Issue #${number}`;
+  const numberEl = document.createElement('span');
+  numberEl.className = 'repo-issue-number';
+  numberEl.textContent = `#${number}`;
+  label.append(input, title, numberEl);
+  return label;
+}
+
+function _renderIssues(issues) {
+  const n = issues.length;
+  _el('rIssuesList').replaceChildren(...issues.map(_issueItem));
+  _el('rIssuesLegend').textContent = n === 1
+    ? '1 issue aberta para trazer ao backlog'
+    : `${n} issues abertas para trazer ao backlog`;
+  _el('rIssues').hidden = n === 0;
+  _updateSubmitLabel();
+}
+
+function _clearIssues() {
+  _issues = [];
+  _renderIssues([]);
+}
+
+/** Números das issues marcadas para virar tarefa. */
+function _checkedIssues() {
+  return [..._el('rIssuesList').querySelectorAll('input[type="checkbox"]:checked')]
+    .map(input => Number(input.value));
+}
+
+/**
+ * Números das issues mostradas na lista. O servidor só registra como ignoradas as
+ * mostradas e desmarcadas: uma issue aberta depois da verificação não fica escondida.
+ */
+function _offeredIssues() {
+  return _issues.map(issue => Number(issue.number));
 }
 
 // ── campos ──
@@ -320,6 +381,7 @@ export function openRepoCreate() {
     checkpoint_enabled: true, lint_enabled: true, cognitive_base_url: '',
   });
   _setResult('', null);
+  _clearIssues();
   _el('rSubmit').disabled = true;
   _show('create');
   _el('rUrl').focus();
@@ -332,6 +394,7 @@ async function _verify() {
   if (!url) {
     _verified = null;
     _setResult('Informe a URL do repositório.', 'err');
+    _clearIssues();
     _el('rSubmit').disabled = true;
     return;
   }
@@ -348,11 +411,14 @@ async function _verify() {
       branch.value = info.default_branch || '';
       _autoBranch = branch.value;
     }
+    _issues = Array.isArray(info.issues) ? info.issues : [];
+    _renderIssues(_issues);
     _el('rSubmit').disabled = false;
   } catch (e) {
     if (_mode !== 'create' || _el('rUrl').value.trim() !== url) return;
     _verified = null;
     _setResult(e.message, 'err');
+    _clearIssues();
     _el('rSubmit').disabled = true;
   } finally {
     btn.disabled = false;
@@ -375,9 +441,17 @@ async function _submit() {
   btn.textContent = mode === 'edit' ? 'Salvando...' : 'Cadastrando...';
   try {
     if (mode === 'create') {
-      const repo = await api.createRepo({ url: _el('rUrl').value.trim(), ...defaults });
+      const repo = await api.createRepo({
+        url: _el('rUrl').value.trim(),
+        ...defaults,
+        import_issues: _checkedIssues(),
+        offered_issues: _offeredIssues(),
+      });
       close();
       _onChanged?.(repo, 'created');
+      if (repo.imported_issues > 0) {
+        showToast(`${repo.imported_issues} tarefa(s) trazida(s) para o backlog`);
+      }
     } else if (editing) {
       const repo = await api.updateRepo(editing.id, defaults);
       close();
@@ -398,6 +472,7 @@ export function openRepoEdit(repo) {
   _el('rUrl').value = repo.url || '';
   _writeDefaults(repo);
   _setResult('', null);
+  _clearIssues();   // na edição a lista de issues nunca aparece
   _el('rSubmit').disabled = false;
   _show('edit');
   _el('rBranch').focus();

@@ -211,6 +211,7 @@ class RunContext:
     def summary(self) -> dict[str, Any]:
         r = self.run
         failed = self.failed_step() if r.status == RunStatus.ERROR else None
+        issue = self.task_input.issue
         return {
             "task_id": r.task_id, "title": r.title, "status": r.status.value,
             "tokens": r.tokens, "started_at": r.started_at, "ended_at": r.ended_at,
@@ -221,6 +222,8 @@ class RunContext:
             "queued": self.queued,
             "awaiting_review": any(s.extra.get("awaiting_review") for s in r.steps),
             "failed_step": failed.title if failed else "",
+            "issue": issue.model_dump() if issue else None,
+            "needs_completion": self.task_input.needs_completion,
         }
 
     def failed_step(self) -> Optional[StepState]:
@@ -406,12 +409,21 @@ class PipelineEngine:
 RUNS: dict[str, RunContext] = {}
 
 
+def publish_run(ctx: RunContext) -> None:
+    """Põe no ar uma run já gravada no banco: memória (``RUNS``), ``task_input.json`` e quadro.
+
+    Separado da gravação para o cadastro de um repositório com issues publicar as runs
+    importadas só depois do commit do lote inteiro.
+    """
+    RUNS[ctx.run.task_id] = ctx
+    ctx.save_output("task_input.json", json.loads(ctx.task_input.model_dump_json()))
+    ctx.emit_card()
+
+
 def create_run(task_input: TaskInput) -> RunContext:
     ctx = RunContext(task_input)
-    RUNS[task_input.task_id] = ctx
     database.save_run(ctx.run, task_input)
-    ctx.save_output("task_input.json", json.loads(task_input.model_dump_json()))
-    ctx.emit_card()
+    publish_run(ctx)
     return ctx
 
 

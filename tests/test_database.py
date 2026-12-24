@@ -1,9 +1,19 @@
 """Testes de integração da camada de persistência SQLite (banco :memory:)."""
+import json
 import sqlite3
 
 import pytest
 from app import database
-from app.models import LogLine, LogLevel, RunState, RunStatus, StepState, StepStatus, TaskInput
+from app.models import (
+    IssueInfo,
+    LogLevel,
+    LogLine,
+    RunState,
+    RunStatus,
+    StepState,
+    StepStatus,
+    TaskInput,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -44,14 +54,49 @@ def _run_columns():
     return [r["name"] for r in database._fetchall("PRAGMA table_info(runs)")]
 
 
-def test_init_db():
+def _table_names():
     rows = database._fetchall("SELECT name FROM sqlite_master WHERE type='table'")
-    names = {r["name"] for r in rows}
+    return {r["name"] for r in rows}
+
+
+def _imported_input(task_id, number, repo_id, title="Issue importada"):
+    return TaskInput(
+        task_id=task_id, title=title, description="",
+        repo_url="https://github.com/Acme/Api", repo_id=repo_id,
+        issue=IssueInfo(number=number, url=f"https://github.com/Acme/Api/issues/{number}",
+                        labels=["bug"]),
+        needs_completion=True,
+    )
+
+
+def _builder(*specs):
+    """``build_runs`` que cria uma run para cada (task_id, número da issue)."""
+    def build(repo_id):
+        result = []
+        for task_id, number in specs:
+            run = _make_run(task_id=task_id)
+            run.repo_id = repo_id
+            result.append((run, _imported_input(task_id, number, repo_id)))
+        return result
+    return build
+
+
+def test_init_db():
+    names = _table_names()
     assert "runs" in names
     assert "steps" in names
     assert "logs" in names
     assert "repos" in names
     assert "repo_id" in _run_columns()
+
+
+def test_init_db_cria_repo_issues():
+    assert "repo_issues" in _table_names()
+    columns = {r["name"] for r in database._fetchall("PRAGMA table_info(repo_issues)")}
+    assert {"repo_id", "issue_number", "title", "url", "state", "run_id",
+            "created_at", "updated_at"} <= columns
+    indexes = {r["name"] for r in database._fetchall("PRAGMA index_list(repo_issues)")}
+    assert "idx_repo_issues_run" in indexes
 
 
 def test_init_db_duas_vezes_no_mesmo_arquivo(tmp_path):
@@ -61,6 +106,64 @@ def test_init_db_duas_vezes_no_mesmo_arquivo(tmp_path):
     database.init_db(path)
     assert _run_columns().count("repo_id") == 1
     assert database.get_run("run-1")["title"] == "Test Run"
+
+
+def test_init_db_em_banco_antigo_acrescenta_repo_issues_sem_perder_dados(tmp_path):
+    path = tmp_path / "antigo.db"
+    raw = sqlite3.connect(path)
+    raw.executescript("""
+        CREATE TABLE runs (
+            id              TEXT PRIMARY KEY,
+            title           TEXT NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'idle',
+            phase           TEXT NOT NULL DEFAULT 'backlog',
+            model           TEXT,
+            repo_url        TEXT,
+            base_branch     TEXT DEFAULT 'main',
+            tokens          INTEGER DEFAULT 0,
+            created_at      REAL NOT NULL,
+            started_at      REAL,
+            ended_at        REAL,
+            task_input_json TEXT,
+            outputs_json    TEXT,
+            repo_id         INTEGER REFERENCES repos(id)
+        );
+        CREATE TABLE repos (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            slug               TEXT NOT NULL UNIQUE,
+            full_name          TEXT NOT NULL,
+            url                TEXT NOT NULL,
+            base_branch        TEXT NOT NULL DEFAULT 'main',
+            model              TEXT NOT NULL DEFAULT 'default',
+            effort             TEXT NOT NULL DEFAULT 'medium',
+            checkpoint_enabled INTEGER NOT NULL DEFAULT 1,
+            lint_enabled       INTEGER NOT NULL DEFAULT 1,
+            retry_max          INTEGER NOT NULL DEFAULT 3,
+            cognitive_base_url TEXT NOT NULL DEFAULT '',
+            created_at         REAL NOT NULL,
+            updated_at         REAL
+        );
+    """)
+    old_input = json.loads(_make_task_input("old-1").model_dump_json())
+    old_input.pop("issue")            # registros antigos não tinham os campos
+    old_input.pop("needs_completion")
+    raw.execute(
+        "INSERT INTO runs (id, title, created_at, task_input_json, outputs_json) "
+        "VALUES (?, ?, ?, ?, ?)",
+        ("old-1", "Antiga", 1.0, json.dumps(old_input), "{}"),
+    )
+    raw.commit()
+    raw.close()
+
+    database.init_db(str(path))
+    database.init_db(str(path))       # idempotente
+
+    assert "repo_issues" in _table_names()
+    assert _run_columns().count("repo_id") == 1
+    row = database.get_run("old-1")
+    assert row["title"] == "Antiga"
+    [listed] = database.list_runs()
+    assert listed["issue"] is None and listed["needs_completion"] is False
 
 
 def test_save_and_get_run():
@@ -290,3 +393,88 @@ def test_delete_repo():
     database.delete_repo(repo["id"])
     assert database.get_repo(repo["id"]) is None
     assert database.list_repos() == []
+
+
+# ── issues importadas ──
+def test_create_repo_with_issues_grava_tudo_numa_transacao():
+    ignored = [{"number": 5, "title": "Adicionar busca", "url": "https://github.com/Acme/Api/issues/5"}]
+    repo = database.create_repo_with_issues(
+        _repo_data(), _builder(("run-3", 3), ("run-8", 8)), ignored)
+    assert repo["slug"] == "acme/api" and repo["task_count"] == 2
+
+    records = database.list_repo_issues(repo["id"])
+    assert [(r["issue_number"], r["state"], r["run_id"]) for r in records] == [
+        (3, "imported", "run-3"), (5, "ignored", None), (8, "imported", "run-8")]
+    assert records[0]["title"] == "Issue importada"
+    assert records[0]["url"] == "https://github.com/Acme/Api/issues/3"
+    assert records[1]["title"] == "Adicionar busca"
+    assert all(r["created_at"] for r in records)
+
+    row = database.get_run("run-3")
+    assert (row["repo_id"], row["phase"], row["status"]) == (repo["id"], "backlog", "idle")
+    assert row["task_input"]["needs_completion"] is True
+    assert row["task_input"]["issue"]["number"] == 3
+
+
+def test_issue_repetida_no_mesmo_repo_desfaz_tudo():
+    with pytest.raises(sqlite3.IntegrityError):
+        database.create_repo_with_issues(
+            _repo_data(), _builder(("run-a", 3), ("run-b", 3)), [])
+    assert database.list_repos() == []
+    assert database.list_runs() == []
+    assert database._fetchall("SELECT * FROM repo_issues") == []
+
+
+def test_create_repo_with_issues_exige_a_issue_de_origem():
+    def build(repo_id):
+        run = _make_run(task_id="manual")
+        run.repo_id = repo_id
+        return [(run, _make_task_input("manual"))]
+
+    with pytest.raises(ValueError):
+        database.create_repo_with_issues(_repo_data(), build, [])
+    assert database.list_repos() == [] and database.list_runs() == []
+
+
+def test_slug_repetido_desfaz_o_lote():
+    database.create_repo(_repo_data())
+    with pytest.raises(sqlite3.IntegrityError):
+        database.create_repo_with_issues(
+            _repo_data(full_name="ACME/API"), _builder(("run-3", 3)), [{"number": 5}])
+    assert len(database.list_repos()) == 1
+    assert database.list_runs() == []
+    assert database._fetchall("SELECT * FROM repo_issues") == []
+
+
+def test_delete_run_marca_a_issue_como_excluida():
+    repo = database.create_repo_with_issues(_repo_data(), _builder(("run-3", 3)), [])
+    database.delete_run("run-3")
+    assert database.get_run("run-3") is None
+    [record] = database.list_repo_issues(repo["id"])
+    assert (record["issue_number"], record["state"], record["run_id"]) == (3, "deleted", None)
+    assert record["updated_at"]
+
+
+def test_delete_repo_apaga_os_registros_de_issue():
+    repo = database.create_repo_with_issues(
+        _repo_data(), _builder(), [{"number": 5, "title": "x", "url": ""}])
+    assert len(database.list_repo_issues(repo["id"])) == 1
+    database.delete_repo(repo["id"])
+    assert database.get_repo(repo["id"]) is None
+    assert database.list_repo_issues(repo["id"]) == []
+
+
+def test_list_runs_expoe_issue_e_needs_completion():
+    database.save_run(_make_run(task_id="manual"), _make_task_input("manual"))
+    database.save_run(_make_run(task_id="sem-input"))
+    database.create_repo_with_issues(_repo_data(), _builder(("importada", 12)), [])
+
+    rows = {r["id"]: r for r in database.list_runs()}
+    assert rows["manual"]["issue"] is None and rows["manual"]["needs_completion"] is False
+    assert rows["sem-input"]["issue"] is None and rows["sem-input"]["needs_completion"] is False
+    imported = rows["importada"]
+    assert imported["needs_completion"] is True
+    assert imported["issue"]["number"] == 12
+    assert imported["issue"]["url"] == "https://github.com/Acme/Api/issues/12"
+    assert imported["issue"]["labels"] == ["bug"]
+    assert "issue_json" not in imported

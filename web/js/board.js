@@ -1,5 +1,6 @@
 import { clickOnKeys, escapeHtml, formatElapsed, prLink, repoShortName, showToast, truncate } from './utils.js';
-import { startRun } from './api.js';
+import { fetchRunDetail, startRun } from './api.js';
+import { openEditForm } from './form.js';
 
 const COLUMNS = [
   { id: 'col-backlog', title: 'Backlog', phase: 'backlog', color: 'var(--line)' },
@@ -23,6 +24,9 @@ const PHASE_STEPS = {
   concluida: ['s13'],
 };
 
+const GITHUB_URL = /^https:\/\/github\.com\//;
+const EXTERNAL_AUTHOR_WARNING = 'Aberta por alguém de fora do repositório. Leia antes de iniciar.';
+
 let _containers = {};
 let _onCardClick = null;
 
@@ -45,6 +49,26 @@ function _byNewest(a, b) {
   const tb = b.created_at ?? Number.POSITIVE_INFINITY;
   if (ta === tb) return 0;
   return tb > ta ? 1 : -1;
+}
+
+/** Link da issue só quando aponta para o GitHub (https); qualquer outra coisa vira ''. */
+export function safeIssueUrl(url) {
+  return typeof url === 'string' && GITHUB_URL.test(url) ? url : '';
+}
+
+/** Badge "Issue #N" (com link seguro) e as labels. Todo texto do GitHub passa por escapeHtml. */
+export function issueBadgesHtml(issue) {
+  if (!issue) return '';
+  const number = Number(issue.number);
+  const text = `Issue #${Number.isFinite(number) ? number : ''}`;
+  const url = safeIssueUrl(issue.url);
+  const badge = url
+    ? `<a class="card-issue-badge" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(text)}</a>`
+    : `<span class="card-issue-badge">${escapeHtml(text)}</span>`;
+  const labels = (Array.isArray(issue.labels) ? issue.labels : [])
+    .map(label => `<span class="card-label">${escapeHtml(String(label))}</span>`)
+    .join('');
+  return `<div class="card-issue">${badge}${labels}</div>`;
 }
 
 export function initBoard(containerEl, onCardClick) {
@@ -106,23 +130,33 @@ function _renderAll() {
   updateColumnCounts();
 }
 
+function _cardAction(run, incomplete) {
+  if (run.status !== 'idle' || run.queued) return '';
+  return incomplete
+    ? '<button class="card-start-btn card-complete-btn">Completar dados</button>'
+    : '<button class="card-start-btn">Iniciar</button>';
+}
+
 function renderCard(run) {
   const taskId = run.task_id || run.id;
   const finished = run.status === 'done' || run.status === 'error';
+  const incomplete = run.status === 'idle' && Boolean(run.needs_completion);
   const label = cardLabel(run);
   const el = document.createElement('div');
-  el.className = `card ${run.status}`;
+  el.className = `card ${run.status}${incomplete ? ' incomplete' : ''}`;
   el.dataset.taskId = taskId;
   el.dataset.repoId = run.repo_id ?? '';
   el.tabIndex = 0;
   el.setAttribute('role', 'group');
   el.setAttribute('aria-label', `Tarefa: ${run.title}`);
   el.innerHTML = `
+    ${issueBadgesHtml(run.issue)}
     <div class="card-title">${escapeHtml(truncate(run.title, 60))}</div>
     <div class="card-repo">${escapeHtml(repoShortName(run.repo_url))}</div>
     <div class="card-substeps">${subStepDots(run)}</div>
     <div class="card-substep-label ${label.cls || ''}">${escapeHtml(label.text)}</div>
-    ${run.status === 'idle' && !run.queued ? '<button class="card-start-btn">Iniciar</button>' : ''}
+    ${run.issue && !run.issue.trusted ? `<div class="card-issue-warning">${EXTERNAL_AUTHOR_WARNING}</div>` : ''}
+    ${_cardAction(run, incomplete)}
     ${prLink(run.pr_url, 'card-pr')}
     <div class="card-footer">
       <span class="card-time" data-started="${run.started_at || ''}">${run.started_at ? formatElapsed(run.started_at, finished ? run.ended_at : null) : ''}</span>
@@ -130,7 +164,7 @@ function renderCard(run) {
     </div>
   `;
 
-  const startBtn = el.querySelector('.card-start-btn');
+  const startBtn = el.querySelector('.card-start-btn:not(.card-complete-btn)');
   startBtn?.addEventListener('click', async (e) => {
     e.stopPropagation();
     startBtn.disabled = true;
@@ -143,9 +177,33 @@ function renderCard(run) {
       startBtn.textContent = 'Iniciar';
     }
   });
+  const completeBtn = el.querySelector('.card-complete-btn');
+  completeBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    _openCompletion(taskId, completeBtn);
+  });
   el.querySelector('.card-pr')?.addEventListener('click', (e) => e.stopPropagation());
+  el.querySelector('a.card-issue-badge')?.addEventListener('click', (e) => e.stopPropagation());
   el.addEventListener('click', () => _onCardClick(taskId));
   return el;
+}
+
+/** Abre o formulário em modo "Completar tarefa" com os dados atuais da run. */
+async function _openCompletion(taskId, button) {
+  button.disabled = true;
+  try {
+    const detail = await fetchRunDetail(taskId);
+    const input = detail.outputs?.['task_input.json'] || detail.task_input;
+    if (!input) {
+      showToast('Não foi possível carregar os dados desta tarefa');
+      return;
+    }
+    openEditForm(taskId, input, () => showToast('Dados salvos. A tarefa já pode ser iniciada.'));
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function findCard(taskId) {
@@ -239,6 +297,7 @@ function subStepDots(run) {
 /** O que está acontecendo com a tarefa; ``cls`` destaca o que depende do usuário. */
 function cardLabel(run) {
   if (run.queued) return { text: 'Na fila, aguardando vaga' };
+  if (run.status === 'idle' && run.needs_completion && !run.queued) return { text: 'Falta completar os dados', cls: 'attention' };
   if (run.status === 'done') return { text: 'Concluída' };
   if (run.status === 'error') return { text: run.failed_step ? `Erro em: ${run.failed_step}` : 'Erro', cls: 'error' };
   if (run.status === 'waiting') return { text: 'Aguardando sua aprovação', cls: 'attention' };

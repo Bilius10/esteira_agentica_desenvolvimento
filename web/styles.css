@@ -376,3 +376,50 @@ body {
 .card-start-btn:disabled { opacity: .5; cursor: wait; }
 
 .card.idle { border-left: 3px solid var(--line); }
+
+/* ── Tarefa trazida de uma issue do GitHub ── */
+.card.incomplete { border-style: dashed; border-color: var(--muted); }
+.card.idle.incomplete { border-left: 3px dashed var(--muted); }
+
+.card-issue {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.card-issue-badge {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--panel2);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+}
+a.card-issue-badge:hover { text-decoration: underline; }
+
+.card-label {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--panel2);
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.card-issue-warning {
+  font-size: 11px;
+  color: var(--yellow);
+  margin-bottom: 4px;
+}
+
+.card-start-btn.card-complete-btn {
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
+.card-complete-btn:hover { background: var(--panel2); }
+
+/* Os mesmos badges no cabeçalho do detalhe. */
+.detail-meta .card-issue { margin-bottom: 0; }

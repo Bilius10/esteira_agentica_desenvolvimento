@@ -13,7 +13,7 @@ import uuid
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 # ──────────────────────────── enums ────────────────────────────
@@ -48,11 +48,24 @@ class TaskSettings(BaseModel):
     retry_max: int = Field(default=3, ge=0, le=10)
 
 
+class IssueInfo(BaseModel):
+    """Issue do GitHub de onde a tarefa veio (importada no cadastro do repositório)."""
+
+    number: int = Field(..., ge=1)
+    url: str = ""
+    labels: list[str] = Field(default_factory=list)
+    author: str = ""
+    author_association: str = ""
+    trusted: bool = False   # autor é dono, membro ou colaborador do repositório
+
+
 class TaskInputRequest(BaseModel):
     """Corpo recebido da UI ao clicar em 'Iniciar execução'."""
 
     title: str = Field(..., min_length=1)
-    description: str = Field(..., min_length=1)
+    # Obrigatória. Vazia só vale para a tarefa importada de uma issue que ainda não foi
+    # completada (ver ``TaskInput._description_optional``).
+    description: str = Field(...)
     attachments: list[str] = Field(default_factory=list)
     repo_url: str = Field(..., min_length=1)
     # Repositório cadastrado ao qual a tarefa pertence. Opcional: registros antigos e o
@@ -65,11 +78,31 @@ class TaskInputRequest(BaseModel):
     agent_prompts: dict[str, str] = Field(default_factory=dict)  # skill custom por agente
     settings: TaskSettings = Field(default_factory=TaskSettings)
 
+    @model_validator(mode="after")
+    def check_description(self) -> "TaskInputRequest":
+        if not self.description and not self._description_optional():
+            raise ValueError("a descrição é obrigatória")
+        return self
+
+    def _description_optional(self) -> bool:
+        """Corpos da API (POST/PUT) sempre exigem a descrição."""
+        return False
+
 
 class TaskInput(TaskInputRequest):
-    """``task_input.json`` — contrato de saída da task-01."""
+    """``task_input.json`` — contrato de saída da task-01.
+
+    ``issue`` e ``needs_completion`` existem só aqui, e não em ``TaskInputRequest``: um
+    POST/PUT não consegue forjar a issue de origem nem a marca de tarefa incompleta.
+    """
 
     task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    issue: Optional[IssueInfo] = None
+    # Tarefa importada de uma issue cuja descrição ainda não foi revisada: não pode iniciar.
+    needs_completion: bool = False
+
+    def _description_optional(self) -> bool:
+        return self.issue is not None and self.needs_completion
 
 
 # ─── repositórios cadastrados ───
@@ -95,6 +128,12 @@ class RepoCreateRequest(RepoDefaults):
     """Corpo de ``POST /api/repos``."""
 
     url: str = Field(..., min_length=1)
+    # Números das issues abertas que viram tarefas no backlog.
+    import_issues: list[int] = Field(default_factory=list)
+    # Números das issues mostradas ao usuário na verificação. Só as mostradas e não
+    # marcadas ficam registradas como ignoradas; uma issue aberta depois da verificação
+    # (que o usuário não viu) não é registrada e continua aparecendo nas próximas buscas.
+    offered_issues: list[int] = Field(default_factory=list)
 
 
 class RepoUpdateRequest(RepoDefaults):
