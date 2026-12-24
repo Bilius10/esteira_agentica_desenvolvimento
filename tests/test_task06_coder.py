@@ -8,7 +8,7 @@ import app.pipeline.agents.base as base
 from app import database
 from app.models import LogLevel, RunStatus, StepStatus
 from app.pipeline import lifecycle
-from app.pipeline.agents.prompting import ActivityReporter
+from app.pipeline.agents.prompting import GENERATING_ANSWER, ActivityReporter, planner_result
 from app.pipeline.agents.stream import Activity
 from app.pipeline.engine import PipelineEngine
 from tests.conftest import coder_answer, git, make_ctx
@@ -131,7 +131,8 @@ def test_coder_registra_atividade_escapada(agents):
     for part in ("1 leituras (0 repetidas)", "1 buscas", "300 tokens", "2 arquivo(s) entregue(s)"):
         assert part in summary.msg
     assert "agent_live" not in step.extra
-    assert agents.activity_calls == ["coder"]                 # Analyst, Planner e Reviewer sem callback
+    # Os quatro agentes recebem o callback do acompanhamento ao vivo.
+    assert agents.activity_calls == ["analyst", "planner", "coder", "reviewer"]
 
 
 def test_leituras_repetidas_sao_agrupadas(agents):
@@ -195,6 +196,40 @@ def test_estado_ao_vivo_com_throttling(monkeypatch):
         reporter.finish("ok", 1)
     asyncio.run(main())
     assert "agent_live" not in ctx.run.step("s7").extra
+
+
+def test_estado_ao_vivo_tem_rotulo_por_agente():
+    ctx = make_ctx()
+    labels = {}
+
+    async def main():
+        coder = ActivityReporter(ctx, "s7", idle_warn_s=0)
+        coder.start()
+        labels["s7"] = ctx.run.step("s7").extra["agent_live"]["generating_label"]
+        coder.finish("ok", 1)
+
+        answer = ActivityReporter(ctx, "s2", idle_warn_s=0, generating=GENERATING_ANSWER, show_files=False)
+        answer.start()
+        labels["s2"] = ctx.run.step("s2").extra["agent_live"]["generating_label"]
+        answer.on_activity(Activity("generating"))
+        answer.on_activity(Activity("file", "app/x.py"))
+        answer.finish("ok", result=planner_result(3))
+
+        failed = ActivityReporter(ctx, "s4", idle_warn_s=0, generating=GENERATING_ANSWER, show_files=False)
+        failed.start()
+        failed.finish("erro")
+    asyncio.run(main())
+
+    assert labels == {"s7": "gerando o código", "s2": "gerando a resposta"}
+    msgs = [line.msg for line in ctx.run.step("s2").logs]
+    assert "Leitura concluída — gerando a resposta (0 leituras, 0 buscas)" in msgs
+    assert not any(m.startswith("Gerado:") for m in msgs)
+    (summary,) = summary_of(ctx.run.step("s2").logs)
+    assert summary.level == LogLevel.OK and "3 passo(s)" in summary.msg
+    assert "arquivo(s) entregue(s)" not in summary.msg and "nenhum arquivo entregue" not in summary.msg
+    (failed_summary,) = summary_of(ctx.run.step("s4").logs)
+    assert failed_summary.level == LogLevel.ERR and "sem resultado" in failed_summary.msg
+    assert "nenhum arquivo entregue" not in failed_summary.msg
 
 
 def test_atividade_depois_do_aviso_retoma():
@@ -297,3 +332,16 @@ def test_relancamento_pelo_reviewer_mantem_logs(agents):
         next(m for m in msgs if m.startswith("Resumo:")))
     assert [log["msg"] for log in saved_logs(ctx)] == msgs
     assert ctx.run.step("s7").extra.get("executions") == 2
+
+
+def test_resumo_e_a_ultima_linha_de_cada_execucao_do_coder(agents):
+    agents.sequence("reviewer", {"complete": False, "gaps": ["falta validar expiração"]}, {"complete": True})
+    ctx = run(make_ctx())
+    msgs = [line.msg for line in ctx.run.step("s7").logs]
+    separator = msgs.index("──── Nova execução do Coder (#2, tentativa 2) ────")
+    # As conclusões (arquivos entregues, contexto salvo) vêm antes do resumo.
+    assert msgs[separator - 1].startswith("Resumo:")
+    assert msgs[-1].startswith("Resumo:")
+    first_summary = msgs.index(msgs[separator - 1])
+    assert msgs.index("2 arquivo(s) entregue(s)") < first_summary
+    assert msgs.index('Contexto salvo: <span class="file">coder_context.md</span>') < first_summary

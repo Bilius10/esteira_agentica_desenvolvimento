@@ -12,9 +12,13 @@ const STATUS_ICON = { pending: '\u2015', waiting: '\u23F8', done: '\u2713', erro
 const STATUS_LABEL = { idle: 'não iniciada', running: 'em execução', waiting: 'aguardando aprovação', done: 'concluída', error: 'erro' };
 const TYPE_LABEL = { agent: 'Agente', ui: 'UI', process: 'Processo' };
 
-/* Estado do agente na linha ao vivo do card (step.extra.agent_live). */
-const LIVE_STATE = { reading: 'lendo o projeto', generating: 'gerando o código' };
+/* Estado do agente na linha ao vivo do card (step.extra.agent_live). Na fase "gerando", o
+   servidor manda o rótulo do agente em generating_label ('gerando o código' no Coder). */
+const LIVE_STATE = { reading: 'lendo o projeto', generating: 'gerando a resposta' };
 const IDLE_STATE = 'sem atividade';
+
+/* Acima disso (sem contar as tags de realce), ou com quebra de linha, o log aparece resumido. */
+const LONG_LOG_CHARS = 160;
 
 const KANBAN_PHASES = [
   { title: 'Backlog', steps: ['s1'] },
@@ -33,6 +37,8 @@ let _run = null;
 let _tab = 'steps';
 let _logFilter = '';
 let _openSteps = new Set();
+/* Linhas longas expandidas, por chave `${step.id}:${índice}` (os logs só crescem; o reset os limpa). */
+let _expandedLogs = new Set();
 
 const $ = (sel) => _root.querySelector(sel);
 
@@ -75,6 +81,7 @@ export function initDrawer(containerEl) {
   });
   $('#detailSteps').addEventListener('click', onStepsClick);
   clickOnKeys($('#detailSteps'), '.step-card-head');
+  $('#logsView').addEventListener('click', onLogsClick);
   $('#detailActions').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-action]');
     if (btn) runAction(btn.dataset.action);
@@ -89,6 +96,7 @@ export async function openDrawer(taskId) {
   _taskId = taskId;
   _run = null;
   _openSteps = new Set();
+  _expandedLogs = new Set();
   _logFilter = '';
   $('#detail').classList.add('open');
   document.body.classList.add('detail-open');
@@ -293,9 +301,26 @@ function formatTokens(n) {
   return String(n);
 }
 
+/** Chave do botão "mostrar tudo" em foco dentro de ``container`` (para devolver o foco). */
+function focusedLogToggle(container) {
+  const active = document.activeElement;
+  if (!active || !container.contains(active)) return undefined;
+  return active.dataset?.logToggle;
+}
+
+function restoreLogToggleFocus(container, key) {
+  if (!key) return false;
+  const btn = container.querySelector(`[data-log-toggle="${CSS.escape(key)}"]`);
+  if (!btn) return false;
+  btn.focus({ preventScroll: true });
+  return true;
+}
+
 function renderSteps() {
+  const container = $('#detailSteps');
+  const toggleKey = focusedLogToggle(container);
   const focused = document.activeElement?.closest?.('.step-card')?.dataset.step;
-  $('#detailSteps').innerHTML = KANBAN_PHASES.map(phase => {
+  container.innerHTML = KANBAN_PHASES.map(phase => {
     const steps = _run.steps.filter(s => phase.steps.includes(s.id));
     if (!steps.length) return '';
     const status = phaseStatus(steps);
@@ -307,6 +332,7 @@ function renderSteps() {
       <div class="phase-status">${label}</div>
     </div>${steps.map(renderStep).join('')}`;
   }).join('');
+  if (restoreLogToggleFocus(container, toggleKey)) return;
   if (focused) $(`.step-card[data-step="${focused}"] .step-card-head`)?.focus({ preventScroll: true });
 }
 
@@ -352,7 +378,7 @@ function renderStep(step) {
         <span class="step-chevron">${hasBody ? '\u25B6' : ''}</span>
       </div>
     </div>
-    <div class="step-card-body">${step.logs.map(l => logLine(l)).join('')}${retryBanner(extra.retry_banner)}</div>
+    <div class="step-card-body">${step.logs.map((l, i) => logLine(l, '', `${step.id}:${i}`)).join('')}${retryBanner(extra.retry_banner)}</div>
   </div>`;
 }
 
@@ -375,6 +401,7 @@ function stepTime(step) {
 function liveState(live) {
   const quiet = Date.now() / 1000 - (live.last_activity_at || 0);
   if (live.idle || (live.idle_warn_s > 0 && quiet >= live.idle_warn_s)) return IDLE_STATE;
+  if (live.phase === 'generating') return live.generating_label || LIVE_STATE.generating;
   return LIVE_STATE[live.phase] || 'em execução';
 }
 
@@ -409,6 +436,12 @@ function onStepsClick(e) {
     showPlan();
     return;
   }
+  // O botão fica em .step-card-body: expandir a linha não abre nem fecha o card.
+  const toggle = e.target.closest('[data-log-toggle]');
+  if (toggle) {
+    toggleLog(toggle);
+    return;
+  }
   const head = e.target.closest('.step-card-head');
   if (!head) return;
   const card = head.parentElement;
@@ -416,6 +449,25 @@ function onStepsClick(e) {
   head.setAttribute('aria-expanded', String(open));
   if (open) _openSteps.add(card.dataset.step);
   else _openSteps.delete(card.dataset.step);
+}
+
+function onLogsClick(e) {
+  const toggle = e.target.closest('[data-log-toggle]');
+  if (toggle) toggleLog(toggle);
+}
+
+/** Expande ou recolhe uma linha longa, no lugar (sem re-render), nas duas telas. */
+function toggleLog(btn) {
+  const key = btn.dataset.logToggle;
+  if (!key) return;
+  const expanded = !_expandedLogs.has(key);
+  if (expanded) _expandedLogs.add(key);
+  else _expandedLogs.delete(key);
+  _root.querySelectorAll(`[data-log-toggle="${CSS.escape(key)}"]`).forEach(el => {
+    el.closest('.log-line')?.classList.toggle('expanded', expanded);
+    el.setAttribute('aria-expanded', String(expanded));
+    el.textContent = expanded ? 'recolher' : 'mostrar tudo';
+  });
 }
 
 function tick() {
@@ -430,20 +482,60 @@ function tick() {
 }
 
 /* ── Logs ── */
+/**
+ * O servidor já escapa o que vem do agente (``&lt;``). Aqui tudo é escapado de novo, só os
+ * realces permitidos viram markup e, por último, as entidades escapadas duas vezes voltam a
+ * ser entidades: ``&lt;`` aparece como ``<`` literal, sem virar tag. Como isso vem depois
+ * dos realces, um ``<span>`` escapado no servidor nunca vira realce de verdade. Logs antigos,
+ * sem escape no servidor, continuam escapados uma vez.
+ */
 function logMessage(msg) {
-  return escapeHtml(msg).replace(
-    /&lt;span class=&quot;(file|hi|ok|err)&quot;&gt;([\s\S]*?)&lt;\/span&gt;/g,
-    '<span class="log-$1">$2</span>',
-  );
+  return escapeHtml(msg)
+    .replace(
+      /&lt;span class=&quot;(file|hi|ok|err)&quot;&gt;([\s\S]*?)&lt;\/span&gt;/g,
+      '<span class="log-$1">$2</span>',
+    )
+    .replace(/&amp;(lt|gt|amp);/g, '&$1;');
 }
 
-function logLine(line, stepTitle = '') {
+/** Texto da mensagem sem as tags de realce: o que a pessoa lê. */
+function plainLog(msg) {
+  return msg.replace(/<span[^>]*>|<\/span>/g, '');
+}
+
+function plainLength(msg) {
+  return plainLog(msg).length;
+}
+
+function isLongLog(msg) {
+  return plainLength(msg) > LONG_LOG_CHARS || msg.includes('\n');
+}
+
+/** Primeira linha, cortada no limite, sem deixar uma entidade (``&lt;``) pela metade no fim. */
+function logSummary(msg) {
+  const firstLine = plainLog(msg).split('\n')[0];
+  return firstLine.slice(0, LONG_LOG_CHARS).replace(/&[#a-zA-Z0-9]*$/, '');
+}
+
+function logLine(line, stepTitle = '', key = '') {
   const level = line.level || 'INFO';
-  return `<div class="log-line">
+  const msg = line.msg || '';
+  let cls = 'log-line';
+  let content = logMessage(msg);
+  if (key && isLongLog(msg)) {
+    // O texto completo fica sempre no DOM; o CSS mostra o resumo ou ele.
+    const expanded = _expandedLogs.has(key);
+    cls += expanded ? ' long expanded' : ' long';
+    content = `<span class="log-msg-short">${logMessage(logSummary(msg))}\u2026</span>`
+      + `<span class="log-msg-full">${content}</span>`
+      + `<button type="button" class="log-toggle" data-log-toggle="${escapeHtml(key)}" aria-expanded="${expanded}">`
+      + `${expanded ? 'recolher' : 'mostrar tudo'}</button>`;
+  }
+  return `<div class="${cls}">
     <span class="log-ts">${escapeHtml(line.ts || '')}</span>
     <span class="log-level ${level}">${level}</span>
     ${stepTitle ? `<span class="log-step">${escapeHtml(stepTitle)}</span>` : ''}
-    <span class="log-msg">${logMessage(line.msg || '')}</span>
+    <span class="log-msg">${content}</span>
   </div>`;
 }
 
@@ -455,12 +547,14 @@ function renderLogs() {
   $('#logFilter').value = _logFilter;
 
   const shown = withLogs.filter(s => !_logFilter || s.id === _logFilter);
-  const lines = shown.flatMap(s => s.logs.map(l => logLine(l, s.title)));
+  const lines = shown.flatMap(s => s.logs.map((l, i) => logLine(l, s.title, `${s.id}:${i}`)));
   $('#logTotal').textContent = `${lines.length} linha(s)`;
   const view = $('#logsView');
+  const toggleKey = focusedLogToggle(view);
   const follow = isAtBottom(view);
   view.innerHTML = lines.join('') || '<div class="pane-empty">Os logs aparecem aqui quando a tarefa começar.</div>';
   if (follow) view.scrollTop = view.scrollHeight;
+  restoreLogToggleFocus(view, toggleKey);
 }
 
 function isAtBottom(el) {
@@ -540,7 +634,7 @@ function onLogLine({ step_id: stepId, line }) {
   } else {
     const body = $(`.step-card[data-step="${stepId}"] .step-card-body`);
     const follow = isAtBottom(body);
-    body.insertAdjacentHTML('beforeend', logLine(line));
+    body.insertAdjacentHTML('beforeend', logLine(line, '', `${stepId}:${step.logs.length - 1}`));
     if (follow) body.scrollTop = body.scrollHeight;
   }
   renderLogs();

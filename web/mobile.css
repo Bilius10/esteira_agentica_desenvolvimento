@@ -95,6 +95,8 @@
   /* Logs: a mensagem ocupa a linha inteira, abaixo de hora, nível e etapa */
   .log-line, .logs-view .log-line { flex-wrap: wrap; gap: 0 8px; padding: 4px 0; font-size: 12px; }
   .log-msg { flex: 1 0 100%; min-width: 0; overflow-wrap: anywhere; }
+  /* Expandir/recolher linhas longas: área de toque adequada */
+  .log-toggle { min-height: 32px; min-width: 44px; padding: 6px 8px; display: inline-flex; align-items: center; }
   .log-step { flex: 1 1 0; min-width: 0; }
   .logs-toolbar select { flex: 1; min-width: 0; font-size: 16px; }
   .logs-view { padding: 8px 12px; }
