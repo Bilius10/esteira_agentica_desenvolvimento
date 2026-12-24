@@ -65,9 +65,10 @@ class AgentResult:
 def load_cognitive_base(agent: str) -> str:
     """Lê a base cognitiva isolada do agente (agents/<agent>/CLAUDE.md)."""
     path = AGENTS_DIR / agent / "CLAUDE.md"
-    if path.exists():
-        return path.read_text(encoding="utf-8")
-    return f"Você é o agente {agent}. (base cognitiva não encontrada em {path})"
+    if not path.is_file():
+        # Sem a base o agente não teria regras nem formato de saída: melhor parar a etapa.
+        raise RuntimeError(f"base cognitiva não encontrada: {cognitive_base_path(agent)}")
+    return path.read_text(encoding="utf-8")
 
 
 def cognitive_base_path(agent: str) -> str:
@@ -98,7 +99,7 @@ def claude_cli_path() -> Optional[str]:
 
 
 def _cli_env(claude: str) -> dict[str, str]:
-    return {**os.environ, "PATH": os.environ.get("PATH", "") + ":" + str(Path(claude).parent)}
+    return {**os.environ, "PATH": os.environ.get("PATH", "") + os.pathsep + str(Path(claude).parent)}
 
 
 def _build_agent_args(model: str, system_prompt: str, effort: str,

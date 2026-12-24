@@ -590,3 +590,11 @@ def test_resposta_so_com_a_pasta_de_servico_nao_traz_arquivos(tmp_path):
     with pytest.raises(ValueError, match="não trouxe arquivos"):
         step06_coder._parse_files(repo, [{"path": ".esteira/attachments/a.md", "content": "x"},
                                          {"path": ".esteira", "content": "x"}])
+
+
+def test_agente_sem_base_cognitiva_para_com_erro(monkeypatch, tmp_path):
+    import app.pipeline.agents.base as agent_base
+    monkeypatch.setattr(agent_base, "AGENTS_DIR", tmp_path)
+    with pytest.raises(RuntimeError, match="base cognitiva não encontrada"):
+        agent_base.resolve_system_prompt("coder")
+    assert agent_base.resolve_system_prompt("coder", {"coder": "skill da tarefa"}) == "skill da tarefa"
