@@ -87,6 +87,9 @@ class StreamParser:
     ``result`` guarda o evento final (``type: result``) ou, no formato antigo
     ``--output-format json``, o objeto sem ``type`` que traz ``result``/``subtype``.
     Campos ausentes ou de tipo errado são ignorados: ``feed`` nunca lança.
+
+    Quando a resposta passa do limite de tokens, o CLI pede ao agente que continue e o
+    evento final traz só a última parte. ``answer`` devolve a resposta inteira.
     """
 
     def __init__(self) -> None:
@@ -95,6 +98,19 @@ class StreamParser:
         self._tail = ""            # fim do texto já varrido, para caminhos partidos entre deltas
         self._generating = False
         self._paths: set[str] = set()
+        # Textos desde a última ferramenta, como (id da mensagem, texto).
+        self._parts: list[tuple[str, str]] = []
+
+    @property
+    def answer(self) -> Optional[str]:
+        """Resposta emendada, ou ``None`` se ela veio em uma mensagem só.
+
+        Um texto sem ferramenta encerra o turno do agente. Se outra mensagem vem logo
+        depois, é a continuação de uma resposta cortada pelo limite de tokens.
+        """
+        if len({message_id for message_id, _ in self._parts}) < 2:
+            return None
+        return "".join(text for _, text in self._parts)
 
     def feed(self, event: dict) -> list[Activity]:
         if not isinstance(event, dict):
@@ -120,15 +136,24 @@ class StreamParser:
         content = message.get("content")
         if not isinstance(content, list):
             return []
+        message_id = _str(message.get("id"))
         activities: list[Activity] = []
         for block in content:
             if not isinstance(block, dict):
                 continue
             block_type = block.get("type")
             if block_type == "tool_use":
+                self._parts.clear()
                 activities += self._tool_use(block)
             elif block_type == "text":
-                activities += self._text(block.get("text"))
+                text = _str(block.get("text"))
+                if self._parts and self._parts[-1][0] != message_id:
+                    # Continuação: é código da resposta, mesmo curta, e não vai para os logs.
+                    activities += self._mark_generating() + self._new_paths(text)
+                else:
+                    activities += self._text(text)
+                if text:
+                    self._parts.append((message_id, text))
         return activities
 
     def _tool_use(self, block: dict) -> list[Activity]:

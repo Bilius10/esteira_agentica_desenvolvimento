@@ -179,6 +179,55 @@ def test_stream_completo(monkeypatch, tmp_path):
     assert "--include-partial-messages" not in argv
 
 
+def message(message_id, *blocks):
+    return out({"type": "assistant", "message": {"id": message_id, "content": list(blocks)}})
+
+
+RESUME = out({"type": "user", "message": {"content": [
+    {"type": "text", "text": "Output token limit hit. Resume directly"}]}})
+
+
+@pytest.mark.parametrize("cuts", [(60,), (30, 75)])
+def test_resposta_cortada_pelo_limite_de_tokens_e_emendada(monkeypatch, tmp_path, cuts):
+    answer = json.dumps({"files": [{"path": "app/a.py", "content": "SEGREDO = {'a': 1}"},
+                                   {"path": "app/b.py", "content": "SEGREDO = 2"}],
+                         "toolchain": {"name": "python"}})
+    edges = [0, *cuts, len(answer)]
+    parts = [answer[a:b] for a, b in zip(edges, edges[1:])]
+    steps = [message("m0", {"type": "text", "text": "Vou ler o projeto"}, tool("Read", file_path="x.py"))]
+    for number, part in enumerate(parts, 1):
+        steps += [message(f"m{number}", {"type": "thinking", "thinking": ""}),
+                  message(f"m{number}", {"type": "text", "text": part}), RESUME]
+    repo = fake_cli(monkeypatch, tmp_path, [*steps[:-1], result_event(parts[-1])])
+    seen = []
+    result = asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=repo, on_activity=seen.append))
+
+    assert result.text == answer
+    assert [f["path"] for f in base.extract_json(result.text)["files"]] == ["app/a.py", "app/b.py"]
+    assert len(kinds(seen, "generating")) == 1
+    assert not any("SEGREDO" in a.value for a in seen)
+
+
+def test_texto_antes_de_ferramenta_nao_entra_na_resposta():
+    parser = stream.StreamParser()
+    for message_id, block in (("m1", {"type": "text", "text": "Vou conferir"}),
+                              ("m1", tool("Read", file_path="x.py")),
+                              ("m2", {"type": "text", "text": '{"a": 1}'})):
+        parser.feed({"type": "assistant", "message": {"id": message_id, "content": [block]}})
+    assert parser.answer is None
+
+
+def test_limite_de_tokens_esgotado_continua_sendo_erro(monkeypatch, tmp_path):
+    repo = fake_cli(monkeypatch, tmp_path, [
+        message("m1", {"type": "text", "text": '{"files": ['}), RESUME,
+        message("m2", {"type": "text", "text": "API Error: exceeded the output token maximum"}),
+        out({"type": "result", "subtype": "success", "is_error": True,
+             "result": "API Error: exceeded the output token maximum"}),
+    ])
+    with pytest.raises(RuntimeError, match="exceeded the output token maximum"):
+        asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=repo))
+
+
 def test_atividade_chega_antes_do_fim(monkeypatch, tmp_path):
     repo = fake_cli(monkeypatch, tmp_path, [
         out({"type": "system", "subtype": "init"}),

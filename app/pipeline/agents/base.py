@@ -170,8 +170,12 @@ def _int(value: Any) -> int:
 
 
 def _result_from_stream(result: Optional[dict], stderr_head: str, stdout_head: str,
-                        returncode: int) -> AgentResult:
-    """Converte o evento final do stream em ``AgentResult`` (mesmas mensagens de erro de antes)."""
+                        returncode: int, answer: Optional[str] = None) -> AgentResult:
+    """Converte o evento final do stream em ``AgentResult`` (mesmas mensagens de erro de antes).
+
+    ``answer`` é a resposta emendada, quando ela passou do limite de tokens e veio em partes:
+    nesse caso o evento final só tem a última.
+    """
     if returncode != 0:
         # Sem stderr, o texto do evento final costuma explicar a falha (ex.: quota): o
         # retry por quota depende dele. O começo do stdout fica como último recurso.
@@ -184,7 +188,7 @@ def _result_from_stream(result: Optional[dict], stderr_head: str, stdout_head: s
         raise RuntimeError(f"CLI do Claude retornou erro: {str(result.get('result', ''))[:200]}")
     usage = result.get("usage")
     usage = usage if isinstance(usage, dict) else {}
-    text = result.get("result", "") or ""
+    text = answer or result.get("result", "") or ""
     return AgentResult(
         text=text if isinstance(text, str) else str(text),
         input_tokens=_int(usage.get("input_tokens")),
@@ -311,6 +315,7 @@ async def run_agent_async(
         stderr_head.decode(errors="replace"),
         stdout_head.decode(errors="replace"),
         proc.returncode,
+        parser.answer,
     )
 
 
