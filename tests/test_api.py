@@ -637,3 +637,28 @@ def test_detalhe_em_memoria_traz_o_indicador_desligado(client):
     run_id = make_ctx().run.task_id
     detail = client.get(f"/api/runs/{run_id}").json()
     assert detail["issue_closed"] is False and detail["issue_close_error"] == ""
+
+
+def test_servidor_sobe_e_encerra_os_lacos_periodicos(monkeypatch):
+    import asyncio
+
+    from app.pipeline import lifecycle
+    from app.processes import issue_sync
+
+    events = []
+
+    def loop(name):
+        async def run():
+            events.append(f"{name} iniciou")
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append(f"{name} encerrou")
+        return run
+
+    monkeypatch.setattr(lifecycle, "retention_loop", loop("retenção"))
+    monkeypatch.setattr(issue_sync, "sync_loop", loop("busca"))
+    with TestClient(app) as running:
+        assert running.get("/api/health").json()["ok"] is True
+        assert sorted(events) == ["busca iniciou", "retenção iniciou"]
+    assert sorted(events[2:]) == ["busca encerrou", "retenção encerrou"]

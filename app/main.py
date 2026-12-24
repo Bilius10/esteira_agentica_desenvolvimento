@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -29,7 +30,30 @@ from app.pipeline.engine import RUNS, RunContext, create_run, get_run, init_sema
 from app.processes import attachments, issue_sync, repos
 from app.processes.runner import offload
 
-app = FastAPI(title="Esteira Agêntica Local", version="0.3.0")
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    """Prepara o banco e as runs, mantém os laços periódicos e os encerra com o servidor."""
+    ensure_dirs()
+    database.init_db()
+    try:
+        repos.migrate_runs()
+    except Exception:
+        # Uma migração com problema não pode impedir o servidor de subir.
+        logging.getLogger("esteira").exception("falha na migração de repositórios")
+    init_semaphore()
+    lifecycle.restore_runs()
+    loops = [asyncio.create_task(lifecycle.retention_loop()),
+             asyncio.create_task(issue_sync.sync_loop())]
+    try:
+        yield
+    finally:
+        for task in loops:
+            task.cancel()
+        await asyncio.gather(*loops, return_exceptions=True)
+
+
+app = FastAPI(title="Esteira Agêntica Local", version="0.3.0", lifespan=_lifespan)
 
 
 class NoCacheStatic(BaseHTTPMiddleware):
@@ -46,21 +70,6 @@ app.add_middleware(NoCacheStatic)
 class CheckpointDecision(BaseModel):
     decision: Literal["approve", "reject"]
     feedback: str = ""
-
-
-@app.on_event("startup")
-async def _startup() -> None:
-    ensure_dirs()
-    database.init_db()
-    try:
-        repos.migrate_runs()
-    except Exception:
-        # Uma migração com problema não pode impedir o servidor de subir.
-        logging.getLogger("esteira").exception("falha na migração de repositórios")
-    init_semaphore()
-    lifecycle.restore_runs()
-    app.state.retention = asyncio.create_task(lifecycle.retention_loop())
-    app.state.issue_sync = asyncio.create_task(issue_sync.sync_loop())
 
 
 @app.exception_handler(lifecycle.RunConflict)

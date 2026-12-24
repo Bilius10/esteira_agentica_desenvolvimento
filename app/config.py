@@ -36,52 +36,57 @@ def _load_dotenv(path: Path) -> None:
 _load_dotenv(ROOT_DIR / ".env")
 
 
+def _env(name: str, default: str) -> str:
+    """Valor da variável sem espaços nas pontas; vazia ou ausente vale ``default``."""
+    return os.environ.get(name, "").strip() or default
+
+
 class Settings:
     """Configurações resolvidas a partir do ambiente."""
 
     # Retry: número máximo de tentativas para erros transientes (LLM e git).
-    max_retries: int = int(os.environ.get("ESTEIRA_MAX_RETRIES", "3") or "3")
+    max_retries: int = int(_env("ESTEIRA_MAX_RETRIES", "3"))
     # Retry: espera (s) entre tentativas por quota/rate-limit do LLM (pode ser longo).
-    retry_wait_s: float = float(os.environ.get("ESTEIRA_RETRY_WAIT_S", "60") or "60")
+    retry_wait_s: float = float(_env("ESTEIRA_RETRY_WAIT_S", "60"))
     # Retry: espera (s) entre tentativas por erro de rede em ops git/gh (curto).
-    retry_git_wait_s: float = float(os.environ.get("ESTEIRA_RETRY_GIT_WAIT_S", "10") or "10")
+    retry_git_wait_s: float = float(_env("ESTEIRA_RETRY_GIT_WAIT_S", "10"))
     # Agentes: segundos sem nenhum evento do CLI até avisar que o agente está sem atividade.
     # O aviso só informa e nunca interrompe. 0 = sem aviso.
-    agent_idle_warn_s: float = float(os.environ.get("ESTEIRA_AGENT_IDLE_WARN_S", "180") or "180")
+    agent_idle_warn_s: float = float(_env("ESTEIRA_AGENT_IDLE_WARN_S", "180"))
 
     # Intervalo (s) entre consultas ao PR: CI, reviews e comentários.
-    ci_poll_interval: float = max(1.0, float(os.environ.get("ESTEIRA_CI_POLL", "10") or "10"))
+    ci_poll_interval: float = max(1.0, float(_env("ESTEIRA_CI_POLL", "10")))
 
     # Intervalo (s) entre as buscas automáticas de issues novas, só nos repositórios com a
     # opção "Continuar trazendo issues novas" ligada. Mínimo de 30 s, para não esgotar o
     # limite de requisições do GitHub.
     issue_sync_interval: float = max(
-        30.0, float(os.environ.get("ESTEIRA_ISSUE_SYNC_INTERVAL", "300") or "300"))
+        30.0, float(_env("ESTEIRA_ISSUE_SYNC_INTERVAL", "300")))
 
     # Concluída: mesclar o PR automaticamente após aprovação (ação externa — opt-in).
-    auto_merge: bool = os.environ.get("ESTEIRA_AUTO_MERGE", "0").strip() in ("1", "true", "yes")
+    auto_merge: bool = _env("ESTEIRA_AUTO_MERGE", "0").lower() in ("1", "true", "yes")
 
     # Multi-run: nº máximo de runs executando ao mesmo tempo. Quem espera uma
     # pessoa (aprovação do plano, review do PR) não ocupa vaga. 0 = sem limite.
-    max_concurrent_runs: int = int(os.environ.get("ESTEIRA_MAX_CONCURRENT_RUNS", "3") or "3")
+    max_concurrent_runs: int = int(_env("ESTEIRA_MAX_CONCURRENT_RUNS", "3"))
 
     # Multi-run: dias para manter runs finalizadas (banco, workspace e imagem).
     # 0 = manter para sempre.
-    run_retention_days: int = int(os.environ.get("ESTEIRA_RUN_RETENTION_DAYS", "30") or "30")
+    run_retention_days: int = int(_env("ESTEIRA_RUN_RETENTION_DAYS", "30"))
 
     # Multi-run: caminho do banco SQLite das runs (':memory:' é aceito em testes).
-    db_path: str = os.environ.get("ESTEIRA_DB_PATH", "").strip() or str(DATA_DIR / "esteira.db")
+    db_path: str = _env("ESTEIRA_DB_PATH", str(DATA_DIR / "esteira.db"))
 
     # Anexos: nº máximo de arquivos anexados a uma tarefa.
-    attachments_max_files: int = int(os.environ.get("ESTEIRA_ATTACHMENTS_MAX_FILES", "10") or "10")
+    attachments_max_files: int = int(_env("ESTEIRA_ATTACHMENTS_MAX_FILES", "10"))
     # Anexos: tamanho máximo de cada arquivo, em bytes (o ambiente informa em MB).
     attachments_max_file_bytes: int = int(
-        float(os.environ.get("ESTEIRA_ATTACHMENTS_MAX_FILE_MB", "10") or "10") * 1024 * 1024)
+        float(_env("ESTEIRA_ATTACHMENTS_MAX_FILE_MB", "10")) * 1024 * 1024)
     # Anexos: soma máxima dos arquivos de uma tarefa, em bytes (o ambiente informa em MB).
     attachments_max_total_bytes: int = int(
-        float(os.environ.get("ESTEIRA_ATTACHMENTS_MAX_TOTAL_MB", "25") or "25") * 1024 * 1024)
+        float(_env("ESTEIRA_ATTACHMENTS_MAX_TOTAL_MB", "25")) * 1024 * 1024)
     # Anexos: total de caracteres dos anexos de texto colocados no prompt dos agentes.
-    attachments_prompt_chars: int = int(os.environ.get("ESTEIRA_ATTACHMENTS_PROMPT_CHARS", "20000") or "20000")
+    attachments_prompt_chars: int = int(_env("ESTEIRA_ATTACHMENTS_PROMPT_CHARS", "20000"))
 
 
 settings = Settings()
