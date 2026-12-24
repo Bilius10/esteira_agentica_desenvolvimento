@@ -147,6 +147,6 @@ async def revisar(ctx: RunContext) -> Optional[str]:
         "retry_banner": {"attempt": attempt, "max": retry_max, "gaps": gaps},
     })
     ctx.set_status("s9", StepStatus.ERROR)
-    ctx.reset_step("s7")
+    ctx.reset_step("s7", keep_logs=True)  # a nova execução do Coder aparece depois da anterior
     ctx.reset_step("s8")
     return GOTO_PREFIX + "s7"

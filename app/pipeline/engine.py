@@ -69,8 +69,9 @@ CONTINUE = "continue"
 STOP = "stop"
 GOTO_PREFIX = "goto:"
 
-# Marcas de "esperando alguém" em ``step.extra``: só valem enquanto a etapa está ativa.
-WAIT_MARKS = ("checkpoint", "awaiting_review")
+# Marcas em ``step.extra`` que só valem enquanto a etapa está ativa (esperando alguém ou o
+# estado ao vivo do agente): somem ao sair de RUNNING/WAITING e ao restaurar a run.
+WAIT_MARKS = ("checkpoint", "awaiting_review", "agent_live")
 
 StepHandler = Callable[["RunContext"], Awaitable[Optional[str]]]
 HANDLERS: dict[str, StepHandler] = {}
@@ -273,18 +274,26 @@ class RunContext:
             step.extra.pop(k, None)
         self.emit_step(step)
 
-    def reset_step(self, step_id: str) -> None:
-        """Volta uma etapa ao estado inicial, para ser refeita."""
+    def reset_step(self, step_id: str, keep_logs: bool = False) -> None:
+        """Volta uma etapa ao estado inicial, para ser refeita.
+
+        Com ``keep_logs``, os logs (em memória e no banco) e o contador ``executions`` de
+        ``step.extra`` são preservados: a nova execução aparece depois das anteriores.
+        """
         step = self.run.step(step_id)
         if step is None:
             return
-        step.logs = []
-        step.extra = {}
+        if keep_logs:
+            step.extra = {k: v for k, v in step.extra.items() if k == "executions"}
+        else:
+            step.logs = []
+            step.extra = {}
         step.status = StepStatus.PENDING
         step.attempt = 1
         step.started_at = None
         step.ended_at = None
-        database.delete_step_logs(self.run.task_id, step_id)
+        if not keep_logs:
+            database.delete_step_logs(self.run.task_id, step_id)
         self.emit_step(step)
 
     def add_tokens(self, n: int) -> None:
@@ -341,7 +350,8 @@ class RunContext:
                 })
                 first = ORDER.index("s7")
             for step_id in ORDER[first:]:
-                self.reset_step(step_id)
+                # O Coder mantém os logs das execuções anteriores; as outras etapas recomeçam.
+                self.reset_step(step_id, keep_logs=step_id == "s7")
         self.run.status = RunStatus.RUNNING
         self.run.started_at = self.run.started_at or time.time()
         self.run.ended_at = None

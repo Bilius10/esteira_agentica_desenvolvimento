@@ -3,6 +3,9 @@
 Sessão isolada: recebe o conteúdo do ``planner_context.md`` (injetado no prompt,
 com o nome do arquivo de origem) + base cognitiva própria e devolve os arquivos e
 testes, que esta etapa grava no workspace. Produz ``coder_context.md``.
+
+Enquanto o agente trabalha, ``ActivityReporter`` mostra ao vivo o que ele lê, busca e gera,
+e cada execução termina com um resumo (também ao falhar ou ser interrompida).
 """
 from __future__ import annotations
 
@@ -15,7 +18,7 @@ from app.models import CoderOutput, LogLevel, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.agents.base import cognitive_base_path
 from app.pipeline.agents.prompting import (
-    attachments_section, call_agent, cognitive_base_section, tree_section,
+    ActivityReporter, attachments_section, call_agent, cognitive_base_section, tree_section,
 )
 from app.pipeline.context import coder_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
@@ -77,7 +80,8 @@ def _files_section(ctx: RunContext, plan: dict) -> str:
     )
 
 
-async def _ask_coder(ctx: RunContext, plan: dict, detected: dict) -> dict:
+async def _ask_coder(ctx: RunContext, plan: dict, detected: dict,
+                     activity: ActivityReporter) -> dict:
     return await call_agent(
         ctx, "s7", AGENT,
         "## Contexto do Planner (origem: planner_context.md)\n\n"
@@ -96,6 +100,7 @@ async def _ask_coder(ctx: RunContext, plan: dict, detected: dict) -> dict:
         + " build, test, format, lint — cada um como lista de argumentos (ex.:"
         + " [\"pytest\", \"-q\"]) ou null quando não se aplicar. Os comandos rodam na raiz"
         + " do repositório, dentro da imagem Docker do projeto.",
+        activity=activity,
     )
 
 
@@ -140,10 +145,20 @@ def _write(repo: Path, files: list[CodeFile]) -> tuple[list[str], str]:
     return refused, git_ops.staged_diff(repo)
 
 
+def _mark_execution(ctx: RunContext) -> None:
+    """Conta as execuções do Coder nesta run e separa nos logs a nova das anteriores."""
+    executions = ctx.run.step("s7").extra.get("executions", 0) + 1
+    ctx.set_extra("s7", {"executions": executions})
+    if executions > 1:
+        ctx.log("s7", LogLevel.INFO,
+                f"──── Nova execução do Coder (#{executions}, tentativa {ctx.attempt}) ────")
+
+
 @register("s7")
 async def codar(ctx: RunContext) -> Optional[str]:
     ctx.run.step("s7").attempt = ctx.attempt
     ctx.set_status("s7", StepStatus.RUNNING)
+    _mark_execution(ctx)
 
     if ctx.delta:
         ctx.log("s7", LogLevel.INFO, f"Tentativa {ctx.attempt} — recebendo delta_task.json (sessão nova)")
@@ -157,8 +172,10 @@ async def codar(ctx: RunContext) -> Optional[str]:
     detected = toolchain.detect(ctx.workspace) if ctx.workspace else None
     ctx.log("s7", LogLevel.INFO, 'Lendo contexto: <span class="file">planner_context.md</span>')
 
+    activity = ActivityReporter(ctx, "s7")
     try:
-        data = await _ask_coder(ctx, plan, detected or {})
+        activity.start()
+        data = await _ask_coder(ctx, plan, detected or {}, activity)
         files = _parse_files(ctx.workspace, data.get("files", []))
         for file in files:
             shrunk = _shrunk(ctx.workspace, file)
@@ -168,10 +185,16 @@ async def codar(ctx: RunContext) -> Optional[str]:
                 ctx.log("s7", LogLevel.WARN,
                         f"{file.path} encolheu de {shrunk[0]} para {shrunk[1]} linhas — confira no diff")
         refused, diff = await offload(_write, ctx.workspace, files)
+        activity.finish("ok", len(files))
     except Exception as exc:
+        activity.finish("erro")
         ctx.log("s7", LogLevel.ERR, f"Falha no Coder ({exc}) — implementação não gerada")
         ctx.set_status("s7", StepStatus.ERROR)
         return STOP
+    finally:
+        # Interrupção (CancelledError) não passa pelo except: o resumo sai mesmo assim.
+        # Nos outros caminhos o resumo já foi registrado e esta chamada não faz nada.
+        activity.finish("interrompido")
 
     for path in refused:
         ctx.log("s7", LogLevel.WARN, f"{path} está no .gitignore e não irá para o PR")

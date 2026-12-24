@@ -183,6 +183,18 @@ body.detail-open { overflow: hidden; }
   color: var(--muted);
   margin-top: 1px;
 }
+/* Linha ao vivo do agente: tempo em execução, última atividade e estado */
+.step-live {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.step-live-state { font-family: inherit; color: var(--text); }
+.step-live.idle .step-live-state { color: var(--yellow); }
 .step-card-right {
   display: flex;
   align-items: center;

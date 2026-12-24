@@ -20,6 +20,7 @@ import app.processes.git_ops as git_ops_mod
 import app.processes.github as github_mod
 from app.models import TaskInput, TaskSettings
 from app.pipeline import steps  # noqa: F401  (registra os handlers)
+from app.pipeline.agents.stream import Activity
 
 PR_URL = "https://github.com/acme/api/pull/42"
 TEST_OUTPUT = (
@@ -85,12 +86,19 @@ def reviewer_answer(prompt):
 
 
 class Agents:
-    """Dublê do CLI do Claude. ``answers[agente]`` recebe o prompt e devolve dict ou texto."""
+    """Dublê do CLI do Claude. ``answers[agente]`` recebe o prompt e devolve dict ou texto.
+
+    ``activity[agente]`` (lista de ``Activity`` ou função que recebe o workspace e devolve a
+    lista) simula o stream: cada item vai para ``on_activity`` antes da resposta, quando a
+    etapa passa o callback. ``activity_calls`` lista os agentes que receberam o callback.
+    """
 
     def __init__(self):
         self.answers = {"analyst": analyst_answer, "planner": planner_answer,
                         "coder": coder_answer, "reviewer": reviewer_answer}
         self.calls = []          # (agente, prompt)
+        self.activity = {}       # agente -> [Activity] ou callable(workspace) -> [Activity]
+        self.activity_calls = []  # agentes que receberam on_activity
 
     def names(self):
         return [name for name, _ in self.calls]
@@ -109,10 +117,23 @@ class Agents:
             return item(prompt) if callable(item) else item
         self.answers[agent] = answer
 
-    async def run(self, model, system, user, effort="medium", workspace=None):
+    def _activity_for(self, agent, workspace):
+        events = self.activity.get(agent) or []
+        if callable(events):
+            events = events(workspace)
+        events = list(events)
+        for event in events:
+            assert isinstance(event, Activity), event
+        return events
+
+    async def run(self, model, system, user, effort="medium", workspace=None, on_activity=None):
         assert workspace is not None and workspace.is_dir()
         name = next(n for n in self.answers if f"você é o **{n}**" in system.lower())
         self.calls.append((name, user))
+        if on_activity is not None:
+            self.activity_calls.append(name)
+            for event in self._activity_for(name, workspace):
+                on_activity(event)
         answer = self.answers[name](user)
         text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
         return agent_base.AgentResult(text=text, input_tokens=100, output_tokens=200)
