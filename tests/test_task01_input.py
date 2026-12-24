@@ -53,3 +53,20 @@ def test_validation_requires_fields():
     from pydantic import ValidationError
     with pytest.raises(ValidationError):
         TaskInputRequest(title="", description="x", repo_url="y")
+
+
+def test_url_da_base_cognitiva():
+    from app.pipeline.steps.step01_input import _readme_url
+    raw = "https://raw.githubusercontent.com/acme/api"
+    assert _readme_url("github.com/acme/api") == f"{raw}/HEAD/README.md"
+    assert _readme_url("https://github.com/acme/api/blob/main/docs/guia.md") == f"{raw}/main/docs/guia.md"
+    assert _readme_url("https://exemplo.com/guia.md") == "https://exemplo.com/guia.md"
+
+
+def test_dados_da_tarefa_sao_escapados_no_log():
+    ti = _task_input()
+    ti.title = '<span class="ok">x</span>'
+    ctx = create_run(ti)
+    asyncio.run(PipelineEngine().run(ctx))
+    line = next(log.msg for log in ctx.run.step("s1").logs if log.msg.startswith("Título"))
+    assert "&lt;span" in line and "<span" not in line

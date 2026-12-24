@@ -4,9 +4,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# Runtime data (pipeline runs, handoff JSONs, cloned repos)
-/data/runs/
-/data/workspaces/
+# Runtime data (database, pipeline runs, handoff JSONs, cloned repos)
+/data/
 *.log
 
 # Env / secrets
@@ -17,4 +16,3 @@ __pycache__/
 # OS
 .DS_Store
 Thumbs.db
-data/esteira.db

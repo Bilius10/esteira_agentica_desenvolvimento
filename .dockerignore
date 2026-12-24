@@ -1,0 +1,11 @@
+# Nada disto entra na imagem: segredos, dados das tarefas, histórico e ambiente local.
+.env
+.env.*
+!.env.example
+.git
+data/
+.venv/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+*.log
