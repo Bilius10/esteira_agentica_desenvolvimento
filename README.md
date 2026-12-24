@@ -125,6 +125,7 @@ A esteira não tem login: não a exponha fora da sua máquina.
 | Você edita os padrões de um repositório | As tarefas já criadas não mudam: cada uma guarda uma cópia dos valores. |
 | Você remove um repositório com tarefas | A esteira recusa e pede para excluir as tarefas antes. Nada é apagado no GitHub. |
 | O servidor sobe com tarefas antigas | Cada uma é vinculada ao repositório da sua URL, cadastrado sem consultar o GitHub. Uma URL inválida fica sem vínculo. |
+| Uma issue nova é aberta num repositório cadastrado | O botão **Buscar issues agora** (ou a busca automática, com **Continuar trazendo issues novas** ligado) a coloca no backlog, sem iniciar. |
 
 ---
 
@@ -137,6 +138,7 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 | `ANTHROPIC_API_KEY` | — | Repassada ao CLI do Claude; sem ela, vale o `claude login`. |
 | `GITHUB_TOKEN` | — | Repassado ao `gh`; sem ele, vale o `gh auth login`. |
 | `ESTEIRA_CI_POLL` | `10` | Intervalo (s) entre consultas ao PR (CI, reviews e comentários). |
+| `ESTEIRA_ISSUE_SYNC_INTERVAL` | `300` | Intervalo (s) entre as buscas automáticas de issues novas, só nos repositórios com 'Continuar trazendo issues novas' ligado (mínimo 30). |
 | `ESTEIRA_AUTO_MERGE` | `0` | `1` = mescla o PR depois da aprovação. |
 | `ESTEIRA_MAX_CONCURRENT_RUNS` | `3` | Runs executando ao mesmo tempo (`0` = sem limite). |
 | `ESTEIRA_RUN_RETENTION_DAYS` | `30` | Dias para manter tarefas encerradas, com arquivos e imagem Docker (`0` = para sempre). A limpeza roda ao subir o servidor e uma vez por dia. |
@@ -206,6 +208,7 @@ app/
   processes/           git, GitHub, Docker, toolchain e arquivos em disco
     runner.py          roda comandos sem travar o servidor e os encerra ao parar
     repos.py           cadastro de repositórios: normalização, verificação no GitHub e migração
+    issue_sync.py      busca de issues novas (botão e busca automática periódica)
 agents/<agente>/CLAUDE.md   bases cognitivas isoladas
 web/
   index.html           página principal (Kanban board)
@@ -277,6 +280,20 @@ instrução — mantenha essa diretriz ao customizá-los.
 | `POST /api/repos` | Verifica e cadastra (`url` + padrões das tarefas). Duplicado responde 409. |
 | `PUT /api/repos/{id}` | Altera os padrões. A URL fica só leitura depois do cadastro. |
 | `DELETE /api/repos/{id}` | Remove o cadastro. Com tarefas vinculadas responde 409. |
+| `POST /api/repos/{id}/sync` | Busca agora as issues novas do repositório e devolve `{imported, repo}`. Issues ignoradas ou de tarefas excluídas não voltam, e nenhuma tarefa inicia sozinha. |
+
+`GET`, `POST` e `PUT /api/repos` trazem também `sync_issues` (a opção **Continuar
+trazendo issues novas**; no `PUT`, sem o campo, o valor atual é mantido),
+`last_sync_at` e `last_sync_error` (hora e erro da última busca). A busca não usa
+webhook: ela consulta o GitHub pelo `gh`, e uma falha fica registrada só naquele
+repositório. Para as issues já trazidas:
+
+- **Issue alterada:** se o título ou a descrição mudam no GitHub, a tarefa que você
+  nunca salvou recebe o texto novo. Se você já salvou a tarefa, o texto dela não muda e
+  o card mostra *Issue alterada no GitHub*; a marca some quando você salva a tarefa de novo.
+- **Issue fechada:** com a tarefa ainda no backlog, o card mostra *Issue fechada no
+  GitHub*. A tarefa nunca é excluída, e a marca some se a issue for reaberta.
+- Tarefas já iniciadas nunca são alteradas pela busca.
 
 `POST /api/runs` e `PUT /api/runs/{id}` aceitam o campo opcional `repo_id`: com ele, a
 tarefa fica vinculada ao repositório cadastrado e usa a URL dele (um id inexistente

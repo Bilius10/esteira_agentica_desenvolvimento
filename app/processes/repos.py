@@ -7,6 +7,10 @@ A consulta ao GitHub passa por ``github.repo_api`` e ``github.list_open_issues``
 ``verify_url``, ``register_records`` e ``register`` são bloqueantes: a API os chama via
 ``offload``. ``publish_imported`` põe no ar as tarefas importadas e deve rodar no laço de
 eventos (emite os eventos do quadro). A migração nunca fala com o GitHub.
+
+``issue_task_input`` monta a tarefa do backlog a partir de uma issue com os padrões
+gravados no repositório; ela também é usada pela busca de issues novas
+(``app/processes/issue_sync.py``), para o cadastro e a busca criarem a tarefa do mesmo jeito.
 """
 from __future__ import annotations
 
@@ -214,23 +218,27 @@ def verify_url(url: str) -> dict:
 
 
 # ──────────────────────────── cadastro e edição ────────────────────────────
-def _imported_task_input(
-    issue: dict, info: dict, repo_data: dict, req: RepoCreateRequest, repo_id: int
-) -> TaskInput:
-    """Tarefa do backlog criada a partir de uma issue, com os padrões do repositório."""
+def issue_task_input(issue: dict, repo: dict, repo_id: int) -> TaskInput:
+    """Tarefa do backlog criada a partir de uma issue, com os padrões do repositório.
+
+    ``repo`` tem o formato da linha de ``database.get_repo``: ``url``, ``base_branch``,
+    ``model``, ``effort``, ``checkpoint_enabled``, ``lint_enabled``, ``retry_max`` e
+    ``cognitive_base_url``. A tarefa nasce incompleta (``needs_completion``), com a
+    ``IssueInfo`` completa, e nunca inicia sozinha.
+    """
     return TaskInput(
         title=issue["title"],
         description=issue["body"],
-        repo_url=info["url"],
+        repo_url=repo["url"],
         repo_id=repo_id,
-        base_branch=repo_data["base_branch"],
-        model=req.model,
-        effort=req.effort,
-        cognitive_base_url=repo_data["cognitive_base_url"],
+        base_branch=repo["base_branch"],
+        model=repo["model"],
+        effort=repo["effort"],
+        cognitive_base_url=repo["cognitive_base_url"],
         settings=TaskSettings(
-            checkpoint_enabled=req.checkpoint_enabled,
-            lint_enabled=req.lint_enabled,
-            retry_max=req.retry_max,
+            checkpoint_enabled=bool(repo["checkpoint_enabled"]),
+            lint_enabled=bool(repo["lint_enabled"]),
+            retry_max=int(repo["retry_max"]),
         ),
         issue=IssueInfo(
             number=issue["number"],
@@ -288,13 +296,14 @@ def register_records(req: RepoCreateRequest) -> tuple[dict, list[RunContext]]:
         "lint_enabled": req.lint_enabled,
         "retry_max": req.retry_max,
         "cognitive_base_url": req.cognitive_base_url.strip(),
+        "sync_issues": req.sync_issues,
     }
     ctxs: list[RunContext] = []
 
     def build_runs(repo_id: int) -> list[tuple[Any, TaskInput]]:
         ctxs.clear()
         for issue in selected:
-            ctxs.append(RunContext(_imported_task_input(issue, info, repo_data, req, repo_id)))
+            ctxs.append(RunContext(issue_task_input(issue, {**repo_data}, repo_id)))
         return [(ctx.run, ctx.task_input) for ctx in ctxs]
 
     try:
@@ -332,13 +341,19 @@ def register(req: RepoCreateRequest) -> dict:
 
 
 def update_defaults(repo_id: int, req: RepoUpdateRequest) -> dict:
-    """Altera os padrões das tarefas novas do repositório (as já criadas não mudam)."""
+    """Altera os padrões das tarefas novas do repositório (as já criadas não mudam).
+
+    Sem ``sync_issues`` no corpo (None), a opção "Continuar trazendo issues novas"
+    mantém o valor atual.
+    """
     if database.get_repo(repo_id) is None:
         raise RepoError(404, "Repositório não encontrado.")
     base_branch = req.base_branch.strip()
     if not base_branch:
         raise RepoError(422, "Informe a branch base.")
     data = req.model_dump()
+    if data.get("sync_issues") is None:
+        data.pop("sync_issues", None)
     data["base_branch"] = base_branch
     data["cognitive_base_url"] = req.cognitive_base_url.strip()
     updated = database.update_repo_defaults(repo_id, data)

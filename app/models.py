@@ -49,7 +49,7 @@ class TaskSettings(BaseModel):
 
 
 class IssueInfo(BaseModel):
-    """Issue do GitHub de onde a tarefa veio (importada no cadastro do repositório)."""
+    """Issue do GitHub de onde a tarefa veio (importada no cadastro ou pela busca de issues)."""
 
     number: int = Field(..., ge=1)
     url: str = ""
@@ -57,6 +57,10 @@ class IssueInfo(BaseModel):
     author: str = ""
     author_association: str = ""
     trusted: bool = False   # autor é dono, membro ou colaborador do repositório
+    # A issue mudou (título ou corpo) no GitHub depois que o usuário salvou a tarefa.
+    changed: bool = False
+    # A issue foi fechada no GitHub com a tarefa ainda no backlog.
+    closed: bool = False
 
 
 class TaskInputRequest(BaseModel):
@@ -92,14 +96,18 @@ class TaskInputRequest(BaseModel):
 class TaskInput(TaskInputRequest):
     """``task_input.json`` — contrato de saída da task-01.
 
-    ``issue`` e ``needs_completion`` existem só aqui, e não em ``TaskInputRequest``: um
-    POST/PUT não consegue forjar a issue de origem nem a marca de tarefa incompleta.
+    ``issue``, ``needs_completion`` e ``user_edited`` existem só aqui, e não em
+    ``TaskInputRequest``: um POST/PUT não consegue forjar a issue de origem, a marca de
+    tarefa incompleta nem a marca de tarefa já salva pelo usuário.
     """
 
     task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     issue: Optional[IssueInfo] = None
     # Tarefa importada de uma issue cuja descrição ainda não foi revisada: não pode iniciar.
     needs_completion: bool = False
+    # Marca que o usuário já salvou a tarefa pelo PUT: a partir daí a busca de issues nunca
+    # sobrescreve o texto dela (só avisa que a issue mudou no GitHub).
+    user_edited: bool = False
 
     def _description_optional(self) -> bool:
         return self.issue is not None and self.needs_completion
@@ -134,6 +142,8 @@ class RepoCreateRequest(RepoDefaults):
     # marcadas ficam registradas como ignoradas; uma issue aberta depois da verificação
     # (que o usuário não viu) não é registrada e continua aparecendo nas próximas buscas.
     offered_issues: list[int] = Field(default_factory=list)
+    # Opção "Continuar trazendo issues novas": liga a busca automática de issues.
+    sync_issues: bool = False
 
 
 class RepoUpdateRequest(RepoDefaults):
@@ -141,6 +151,10 @@ class RepoUpdateRequest(RepoDefaults):
 
     Sem ``url``: ela fica só leitura depois do cadastro, para não desvincular tarefas.
     """
+
+    # Opção "Continuar trazendo issues novas". None (campo ausente) mantém o valor atual:
+    # um cliente antigo que não manda o campo não desliga a opção.
+    sync_issues: Optional[bool] = None
 
 
 # ──────────────────── contratos de handoff (agentes) ────────────────────

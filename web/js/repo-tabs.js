@@ -4,7 +4,10 @@
  * As abas vêm de /api/repos ("Todos" + uma por repositório) e ficam antes do botão
  * "+ Cadastrar repositório" (#btnNewRepo), que continua sendo o último item da linha.
  * A aba escolhida é lembrada no localStorage; se o repositório deixar de existir, volta
- * para "Todos". Dados externos entram só por ``textContent``, nunca como HTML.
+ * para "Todos". Com um repositório escolhido, a linha de contexto mostra "Editar
+ * repositório", o botão "Buscar issues agora" (desabilitado e com "Buscando..." durante a
+ * busca) e a hora e o erro da última busca de issues, vindos do servidor. Dados externos
+ * entram só por ``textContent``, nunca como HTML.
  */
 
 const STORAGE_KEY = 'esteira.repoTab';
@@ -17,6 +20,9 @@ let _total = 0;
 let _selected = null;     // id do repositório escolhido; null = "Todos"
 let _onSelect = null;
 let _onEditRepo = null;
+let _onSyncRepo = null;
+const _syncing = new Set();   // ids (string) dos repositórios com busca em andamento
+let _syncFocusPending = false; // o botão de busca tinha o foco e precisa recebê-lo de volta
 
 function _readStored() {
   try {
@@ -44,12 +50,13 @@ function _normalize(repoId) {
   return Number.isFinite(id) ? id : null;
 }
 
-export function initRepoTabs(navEl, contextEl, { onSelect, onEditRepo } = {}) {
+export function initRepoTabs(navEl, contextEl, { onSelect, onEditRepo, onSyncRepo } = {}) {
   _nav = navEl;
   _ctx = contextEl;
   _newBtn = navEl.querySelector('#btnNewRepo');
   _onSelect = onSelect || null;
   _onEditRepo = onEditRepo || null;
+  _onSyncRepo = onSyncRepo || null;
   _selected = _readStored();
 
   // Um só listener delegado; Enter e Espaço já disparam click por serem <button>.
@@ -86,6 +93,14 @@ export function selectRepoTab(repoId) {
   _nav?.querySelector('.repo-tab[aria-pressed="true"]')
     ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   _onSelect?.(_selected);
+}
+
+/** Marca (ou desmarca) a busca de issues em andamento no repositório e redesenha o contexto. */
+export function setRepoSyncing(repoId, busy) {
+  const key = String(repoId);
+  if (busy) _syncing.add(key);
+  else _syncing.delete(key);
+  _renderContext();
 }
 
 export function getSelectedRepoId() {
@@ -158,11 +173,25 @@ function _updatePressed() {
   });
 }
 
+/** "Última busca: <data e hora>" ou "Nenhuma busca ainda". */
+function _lastSyncText(repo) {
+  const at = Number(repo.last_sync_at);
+  if (!repo.last_sync_at || !Number.isFinite(at)) return 'Nenhuma busca ainda';
+  const when = new Date(at * 1000).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+  return `Última busca: ${when}`;
+}
+
 function _renderContext() {
   if (!_ctx) return;
+  // Redesenhar não pode tirar o foco de quem acabou de usar o botão de busca pelo teclado.
+  const active = document.activeElement;
+  if (active && _ctx.contains(active) && active.classList?.contains('repo-sync-btn')) {
+    _syncFocusPending = true;
+  }
   const repo = _selected === null ? null : getRepo(_selected);
   const text = document.createElement('span');
   if (!repo) {
+    _syncFocusPending = false;
     text.textContent = 'Tarefas de todos os repositórios cadastrados';
     _ctx.replaceChildren(text);
     return;
@@ -173,5 +202,33 @@ function _renderContext() {
   edit.className = 'btn-repo';
   edit.textContent = 'Editar repositório';
   edit.addEventListener('click', () => _onEditRepo?.(repo));
-  _ctx.replaceChildren(text, edit);
+
+  const busy = _syncing.has(String(repo.id));
+  const sync = document.createElement('button');
+  sync.type = 'button';
+  sync.className = 'btn-repo repo-sync-btn';
+  sync.textContent = busy ? 'Buscando...' : 'Buscar issues agora';
+  sync.disabled = busy;
+  sync.addEventListener('click', () => _onSyncRepo?.(repo));
+
+  const status = document.createElement('span');
+  status.className = 'repo-sync-status';
+  status.textContent = _lastSyncText(repo);
+
+  const children = [text, edit, sync, status];
+  if (repo.last_sync_error) {
+    const error = document.createElement('span');
+    error.className = 'repo-sync-error';
+    error.textContent = 'Falha na última busca: ' + String(repo.last_sync_error);
+    children.push(error);
+  }
+  _ctx.replaceChildren(...children);
+
+  // Um botão desabilitado não recebe foco: a devolução espera a busca terminar, e só
+  // acontece se o usuário não tiver levado o foco para outro lugar enquanto isso.
+  if (_syncFocusPending && !busy) {
+    const current = document.activeElement;
+    if (!current || current === document.body) sync.focus({ preventScroll: true });
+    _syncFocusPending = false;
+  }
 }

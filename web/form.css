@@ -344,7 +344,9 @@
   gap: 8px;
 }
 
-.repo-issue-item {
+/* Item da lista de issues e checkbox "Continuar trazendo issues novas": mesmo visual,
+   alvo de toque de 48px e foco visível. */
+.repo-issue-item, .repo-sync-toggle {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -356,10 +358,11 @@
   font-size: 13px;
   cursor: pointer;
 }
-.repo-issue-item:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
-.repo-issue-item input {
+.repo-issue-item:focus-within, .repo-sync-toggle:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.repo-issue-item input, .repo-sync-toggle input {
   width: 18px;
   height: 18px;
+  padding: 0;
   flex: none;
   accent-color: var(--accent);
 }

@@ -127,3 +127,8 @@ export async function deleteRepo(repoId) {
     headers: { 'Content-Type': 'application/json' },
   });
 }
+
+/** Busca agora as issues novas do repositório: ``{ imported, repo }``. */
+export async function syncRepo(repoId) {
+  return _fetch(`/repos/${repoId}/sync`, { method: 'POST' });
+}

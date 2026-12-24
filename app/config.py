@@ -52,6 +52,12 @@ class Settings:
     # Intervalo (s) entre consultas ao PR: CI, reviews e comentários.
     ci_poll_interval: float = max(1.0, float(os.environ.get("ESTEIRA_CI_POLL", "10") or "10"))
 
+    # Intervalo (s) entre as buscas automáticas de issues novas, só nos repositórios com a
+    # opção "Continuar trazendo issues novas" ligada. Mínimo de 30 s, para não esgotar o
+    # limite de requisições do GitHub.
+    issue_sync_interval: float = max(
+        30.0, float(os.environ.get("ESTEIRA_ISSUE_SYNC_INTERVAL", "300") or "300"))
+
     # Concluída: mesclar o PR automaticamente após aprovação (ação externa — opt-in).
     auto_merge: bool = os.environ.get("ESTEIRA_AUTO_MERGE", "0").strip() in ("1", "true", "yes")
 

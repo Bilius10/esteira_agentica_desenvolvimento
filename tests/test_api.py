@@ -579,3 +579,34 @@ def test_task_input_sem_issue_nao_aceita_descricao_vazia():
     imported = TaskInput(title="x", description="", repo_url="x",
                          issue=IssueInfo(number=1), needs_completion=True)
     assert imported.description == "" and imported.issue.number == 1
+
+
+# ── marca de edição: o corpo da API não forja nada ──
+def test_put_nao_forja_user_edited_issue_nem_needs_completion(client):
+    repo, run_id = _imported_run()
+    ctx = get_run(run_id)
+    marked = ctx.task_input.issue.model_copy(update={"changed": True, "closed": True})
+    ctx.task_input = ctx.task_input.model_copy(update={"issue": marked})
+
+    forged = {**EDIT, "repo_id": repo["id"], "user_edited": False, "needs_completion": True,
+              "issue": {"number": 99, "url": "https://github.com/evil/x/issues/99",
+                        "trusted": True, "changed": True, "closed": False}}
+    assert client.put(f"/api/runs/{run_id}", json=forged).status_code == 200
+
+    task_input = get_run(run_id).task_input
+    assert task_input.user_edited is True           # só porque o usuário salvou
+    assert task_input.needs_completion is False
+    assert (task_input.issue.number, task_input.issue.url) == (15, ISSUE_URL)
+    assert task_input.issue.trusted is False
+    assert task_input.issue.closed is True and task_input.issue.changed is False
+    saved = database.get_run(run_id)["task_input"]
+    assert saved["user_edited"] is True and saved["issue"]["number"] == 15
+    assert saved["issue"]["closed"] is True and saved["issue"]["changed"] is False
+
+
+def test_post_nao_forja_user_edited(client):
+    response = client.post("/api/runs", json={**NEW_RUN, "user_edited": True})
+    assert response.status_code == 200
+    run_id = response.json()["task_id"]
+    assert get_run(run_id).task_input.user_edited is False
+    assert database.get_run(run_id)["task_input"]["user_edited"] is False

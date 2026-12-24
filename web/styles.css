@@ -164,6 +164,11 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* Busca de issues novas: hora e erro da última busca, e o botão enquanto busca. */
+.repo-sync-status { color: var(--muted); }
+.repo-sync-error { color: var(--yellow); overflow-wrap: anywhere; }
+.repo-sync-btn:disabled { opacity: .5; cursor: wait; }
+
 /* ── Board ── */
 .board {
   display: flex;

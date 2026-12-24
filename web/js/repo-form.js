@@ -1,8 +1,8 @@
 /**
  * Painel lateral de repositórios: lista, cadastro (com verificação no GitHub e escolha
- * das issues abertas que viram tarefas), edição dos padrões das tarefas e remoção. Todo
- * texto vindo do usuário ou do GitHub entra só por ``textContent`` ou ``.value``, nunca
- * como HTML.
+ * das issues abertas que viram tarefas), edição dos padrões das tarefas (inclusive a
+ * opção "Continuar trazendo issues novas") e remoção. Todo texto vindo do usuário ou do
+ * GitHub entra só por ``textContent`` ou ``.value``, nunca como HTML.
  */
 import * as api from './api.js';
 import { overlayOpened, dismissOverlay } from './overlay.js';
@@ -56,6 +56,10 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
             <p class="repo-verify-result" id="rResult" role="status" aria-live="polite" hidden></p>
             <fieldset class="repo-issues" id="rIssues" hidden><legend id="rIssuesLegend"></legend><div id="rIssuesList"></div></fieldset>
             <h3 class="repo-section-title">Padrões das tarefas deste repositório</h3>
+            <div class="field">
+              <label class="repo-sync-toggle" for="rSync"><input type="checkbox" id="rSync" aria-describedby="rSyncHint"><span>Continuar trazendo issues novas</span></label>
+              <p class="field-hint" id="rSyncHint">A esteira consulta o GitHub de tempos em tempos e coloca as issues novas no backlog, sem iniciar nenhuma tarefa.</p>
+            </div>
             <div class="field-row">
               <div class="field">
                 <label class="field-label" for="rBranch">Branch base</label>
@@ -292,6 +296,7 @@ function _setSelect(id, value) {
 
 function _writeDefaults(values) {
   _removeExtraOptions();
+  _el('rSync').checked = Boolean(values.sync_issues);
   _el('rBranch').value = values.base_branch ?? '';
   _setSelect('rModel', values.model || 'default');
   _setSelect('rEffort', values.effort || 'medium');
@@ -326,6 +331,7 @@ function _readDefaults() {
     lint_enabled: _el('rLint').value === 'true',
     retry_max: retries,
     cognitive_base_url: _el('rCogBase').value.trim(),
+    sync_issues: _el('rSync').checked,
   };
 }
 
@@ -379,6 +385,7 @@ export function openRepoCreate() {
   _writeDefaults({
     base_branch: '', model: 'default', effort: 'medium', retry_max: 3,
     checkpoint_enabled: true, lint_enabled: true, cognitive_base_url: '',
+    sync_issues: true,
   });
   _setResult('', null);
   _clearIssues();

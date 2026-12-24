@@ -3,7 +3,7 @@
   /* Alvos de toque confortáveis */
   .btn-new, .card-start-btn, .card-complete-btn, .card-pr, .action-btn, .btn-cancel, .btn-start, .btn-plan,
   .notif-badge, .detail-tab, .artifact-name, .logs-toolbar select,
-  .btn-repo, .link-btn, .repo-item .action-btn, #rVerify, .repo-issue-item {
+  .btn-repo, .link-btn, .repo-item .action-btn, #rVerify, .repo-issue-item, .repo-sync-toggle {
     min-height: 44px;
     font-size: 14px;
   }
@@ -33,6 +33,8 @@
   /* Fora do topo os botões de repositório mostram o texto (sobrepõe o ícone de 44px). */
   .repo-tabs .btn-repo, .repo-context .btn-repo { width: auto; padding: 0 14px; flex: none; }
   .repo-context { padding: 8px 12px 0; }
+  /* Hora e erro da última busca de issues descem para uma linha própria. */
+  .repo-context .repo-sync-status, .repo-context .repo-sync-error { flex: 1 0 100%; font-size: 13px; }
 
   /* Repositórios: painel e campo do formulário */
   .link-btn { padding: 0 8px; }

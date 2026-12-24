@@ -1,7 +1,9 @@
 """Fila, parar, tentar de novo, reinício do servidor, exclusão e tarefas trazidas de issues."""
 import asyncio
 import contextlib
+import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +17,7 @@ from app.pipeline.engine import RUNS
 from tests.conftest import coder_answer, make_ctx, pr_info
 
 ISSUE_URL = "https://github.com/Acme/Api/issues/12"
+IMPORTED_TITLE = "Login falha com e-mail maiúsculo"
 
 
 async def until(condition, message="condição não atingida"):
@@ -63,7 +66,7 @@ def _imported_ctx(description="", needs_completion=True, assoc="NONE"):
 
     def build_runs(repo_id):
         ctx = engine_mod.RunContext(TaskInput(
-            title="Login falha com e-mail maiúsculo", description=description,
+            title=IMPORTED_TITLE, description=description,
             repo_url="https://github.com/Acme/Api", repo_id=repo_id,
             settings=TaskSettings(checkpoint_enabled=False),
             issue=IssueInfo(number=12, url=ISSUE_URL, labels=["bug"], author="fulano",
@@ -86,6 +89,12 @@ def _completion(ctx, description="Normalizar o e-mail antes de comparar.", **fie
         "repo_url": "https://github.com/Acme/Api", "repo_id": ctx.run.repo_id,
         "settings": TaskSettings(checkpoint_enabled=False), **fields,
     })
+
+
+def _mark_issue(ctx, **flags):
+    """Liga marcas da issue (``changed``/``closed``) direto na memória da run."""
+    marked = ctx.task_input.issue.model_copy(update=flags)
+    ctx.task_input = ctx.task_input.model_copy(update={"issue": marked})
 
 
 # ── vaga e fila ──
@@ -473,3 +482,122 @@ def test_excluir_importada_marca_a_issue_como_excluida():
         [record] = database.list_repo_issues(repo_id)
         assert (record["issue_number"], record["state"], record["run_id"]) == (12, "deleted", None)
     asyncio.run(main())
+
+
+# ── marca de edição e busca de issues ──
+def test_update_marca_user_edited_e_limpa_issue_alterada():
+    ctx = _imported_ctx()
+    _mark_issue(ctx, changed=True, closed=True)
+    assert ctx.task_input.user_edited is False
+    assert lifecycle.was_user_edited(ctx.task_input) is False
+
+    new = lifecycle.update(ctx, _completion(ctx))
+    assert new.user_edited is True
+    assert new.issue.changed is False and new.issue.closed is True
+    assert lifecycle.was_user_edited(new) is True
+    saved = database.get_run(ctx.run.task_id)["task_input"]
+    assert saved["user_edited"] is True
+    assert saved["issue"]["changed"] is False and saved["issue"]["closed"] is True
+    assert ctx.run.outputs["task_input.json"]["user_edited"] is True
+
+
+def test_update_com_descricao_em_branco_tambem_marca_user_edited():
+    ctx = _imported_ctx()
+    new = lifecycle.update(ctx, _completion(ctx, description="  "))
+    assert new.needs_completion is True and new.user_edited is True
+    assert lifecycle.was_user_edited(new) is True
+
+
+@pytest.mark.parametrize("needs_completion, description, expected", [
+    (False, "Já revisada antes da marca existir", True),
+    (True, "", False),
+])
+def test_restore_trata_importadas_antigas(needs_completion, description, expected):
+    run_id = _imported_ctx(description=description, needs_completion=needs_completion).run.task_id
+    conn = database._get_conn()
+    with database._lock, conn:   # registro antigo: o task_input_json não tem user_edited
+        conn.execute("UPDATE runs SET task_input_json = json_remove(task_input_json, '$.user_edited') "
+                     "WHERE id = ?", (run_id,))
+    assert "user_edited" not in database.get_run(run_id)["task_input"]
+
+    restart()
+    ctx = RUNS[run_id]
+    assert ctx.task_input.user_edited is expected
+    assert lifecycle.was_user_edited(ctx.task_input) is expected
+    assert ctx.task_input.needs_completion is needs_completion
+
+
+def test_restore_preserva_user_edited_gravado():
+    ctx = _imported_ctx()
+    lifecycle.update(ctx, _completion(ctx, description=" "))
+    restart()
+    restored = RUNS[ctx.run.task_id]
+    assert restored.task_input.user_edited is True
+    assert restored.task_input.needs_completion is True
+
+
+@pytest.mark.parametrize("state", ["running", "waiting", "done", "error", "queued", "active"])
+def test_apply_issue_sync_nao_mexe_em_tarefa_iniciada(state):
+    ctx = _imported_ctx()
+    if state == "queued":
+        ctx.queued = True
+    elif state == "active":
+        ctx.task = SimpleNamespace(done=lambda: False)
+    else:
+        ctx.run.status = RunStatus(state)
+    before = ctx.task_input
+
+    changed = lifecycle.apply_issue_sync(ctx, title="Outro", description="Outra",
+                                         changed=True, closed=True)
+    assert changed is False
+    assert ctx.task_input is before
+    assert ctx.run.title == IMPORTED_TITLE
+    saved = database.get_run(ctx.run.task_id)
+    assert saved["title"] == IMPORTED_TITLE
+    assert saved["task_input"]["description"] == ""
+    assert saved["task_input"]["issue"]["changed"] is False
+    assert saved["task_input"]["issue"]["closed"] is False
+
+
+def test_apply_issue_sync_atualiza_tarefa_parada(monkeypatch):
+    ctx = _imported_ctx()
+    events = []
+    original = global_bus.publish
+
+    def spy(event):
+        events.append(event)
+        original(event)
+
+    monkeypatch.setattr(global_bus, "publish", spy)
+    assert lifecycle.apply_issue_sync(ctx, title="Título novo", description="Corpo novo") is True
+
+    task_input = ctx.task_input
+    assert (task_input.title, task_input.description) == ("Título novo", "Corpo novo")
+    assert task_input.needs_completion is True and task_input.user_edited is False
+    assert task_input.issue.changed is False and task_input.issue.closed is False
+    assert ctx.run.title == "Título novo"
+    row = database.get_run(ctx.run.task_id)
+    assert row["title"] == "Título novo"
+    assert row["task_input"]["description"] == "Corpo novo"
+    artifact = app_config.RUNS_DIR / ctx.run.task_id / "task_input.json"
+    assert json.loads(artifact.read_text(encoding="utf-8"))["title"] == "Título novo"
+    cards = [event["run"] for event in events if event["type"] == "run_updated"]
+    assert cards and cards[-1]["title"] == "Título novo"
+
+    # Só a marca de fechada: o texto continua.
+    assert lifecycle.apply_issue_sync(ctx, closed=True) is True
+    assert ctx.task_input.issue.closed is True and ctx.task_input.title == "Título novo"
+    assert database.get_run(ctx.run.task_id)["task_input"]["issue"]["closed"] is True
+    assert cards and [e["run"] for e in events if e["type"] == "run_updated"][-1]["issue"]["closed"]
+
+    # Nada mudou: não grava nem emite.
+    published = len(events)
+    assert lifecycle.apply_issue_sync(ctx, title="Título novo", closed=True) is False
+    assert len(events) == published
+    assert ctx.task is None and ctx.run.status == RunStatus.IDLE
+
+
+def test_apply_issue_sync_ignora_tarefa_manual():
+    ctx = make_ctx()
+    assert lifecycle.apply_issue_sync(ctx, title="Outro", closed=True) is False
+    assert ctx.run.title == "Adicionar auth JWT"
