@@ -165,12 +165,20 @@ async def list_repos_endpoint() -> JSONResponse:
 
 @app.post("/api/repos/verify")
 async def verify_repo_endpoint(body: RepoVerifyRequest) -> JSONResponse:
-    """Confere no GitHub (sem cadastrar) se o repositório existe e aceita escrita."""
+    """Confere no GitHub (sem cadastrar) se o repositório existe e aceita escrita.
+
+    Devolve também ``issues``: as issues abertas (sem PRs), para o usuário escolher quais
+    trazer ao backlog. Issues desativadas devolvem lista vazia.
+    """
     return JSONResponse(await offload(repos.verify_url, body.url))
 
 
 @app.post("/api/repos")
 async def create_repo_endpoint(body: RepoCreateRequest) -> JSONResponse:
+    """Cadastra o repositório. ``import_issues`` lista as issues abertas que viram tarefas.
+
+    Devolve o repositório gravado mais ``imported_issues`` (quantas tarefas nasceram).
+    """
     return JSONResponse(await offload(repos.register, body), status_code=201)
 
 
@@ -203,6 +211,9 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
     row = database.get_run_full(task_id)
     if row is None:
         raise HTTPException(status_code=404, detail="tarefa não encontrada")
+    task_input = row.get("task_input") or {}
+    row["issue"] = task_input.get("issue")
+    row["needs_completion"] = bool(task_input.get("needs_completion"))
     return JSONResponse(row)
 
 

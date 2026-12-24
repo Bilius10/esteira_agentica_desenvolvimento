@@ -1,9 +1,9 @@
 /* ── Celular: carregado por último, sobrepõe os demais estilos ── */
 @media (max-width: 700px) {
   /* Alvos de toque confortáveis */
-  .btn-new, .card-start-btn, .card-pr, .action-btn, .btn-cancel, .btn-start, .btn-plan,
+  .btn-new, .card-start-btn, .card-complete-btn, .card-pr, .action-btn, .btn-cancel, .btn-start, .btn-plan,
   .notif-badge, .detail-tab, .artifact-name, .logs-toolbar select,
-  .btn-repo, .link-btn, .repo-item .action-btn, #rVerify {
+  .btn-repo, .link-btn, .repo-item .action-btn, #rVerify, .repo-issue-item {
     min-height: 44px;
     font-size: 14px;
   }
@@ -60,6 +60,9 @@
   .card-substep-label, .card-time, .card-model { font-size: 12px; }
   .card-time { color: var(--muted); }
   .card-substep-dot { width: 8px; height: 8px; }
+  /* Tarefa trazida de uma issue: o link da issue também é alvo de toque */
+  a.card-issue-badge { display: inline-flex; align-items: center; min-height: 44px; padding: 0 10px; font-size: 13px; }
+  .card-label, .card-issue-warning { font-size: 12px; }
 
   /* Formulário em tela cheia */
   .modal-overlay { padding: 0; }

@@ -1,9 +1,11 @@
-"""Repositórios cadastrados: normalização da URL, verificação no GitHub, cadastro,
-edição dos padrões, remoção, vínculo das tarefas e migração das runs antigas.
+"""Repositórios cadastrados: normalização da URL, verificação no GitHub, issues abertas,
+cadastro (com importação das issues), edição dos padrões, remoção, vínculo das tarefas
+e migração das runs antigas.
 
-A consulta ao GitHub passa por ``github.repo_api`` (chamado na hora da execução, para
-os testes poderem dublá-lo). ``verify``, ``verify_url`` e ``register`` são bloqueantes:
-a API os chama via ``offload``. A migração nunca fala com o GitHub.
+A consulta ao GitHub passa por ``github.repo_api`` e ``github.list_open_issues``
+(chamados na hora da execução, para os testes poderem dublá-los). ``verify``,
+``verify_url`` e ``register`` são bloqueantes: a API os chama via ``offload``. A migração
+nunca fala com o GitHub.
 """
 from __future__ import annotations
 
@@ -15,7 +17,16 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from app import database
-from app.models import RepoCreateRequest, RepoDefaults, RepoUpdateRequest, TaskInputRequest
+from app.models import (
+    IssueInfo,
+    RepoCreateRequest,
+    RepoDefaults,
+    RepoUpdateRequest,
+    TaskInput,
+    TaskInputRequest,
+    TaskSettings,
+)
+from app.pipeline.engine import RunContext, publish_run
 from app.processes import github
 
 logger = logging.getLogger("esteira")
@@ -117,11 +128,11 @@ def _classify_failure(ref: RepoRef, code: int, out: str) -> RepoError:
     return RepoError(502, f"O GitHub recusou a consulta: {first_line}")
 
 
-def verify(ref: RepoRef) -> dict:
-    """Confere no GitHub se o repositório existe e se a conta do gh pode escrever nele.
+def _fetch_repo(ref: RepoRef) -> tuple[dict, dict]:
+    """Consulta o repositório no GitHub. Devolve ``(info, resposta_crua)``.
 
-    Bloqueante. Devolve ``full_name``, ``slug``, ``url`` e ``default_branch``, sempre com
-    o nome devolvido pelo GitHub. Lança ``RepoError`` com o motivo em cada falha.
+    ``info`` é o que ``verify`` devolve; a resposta crua serve para saber, por exemplo,
+    se o repositório tem as issues ativadas. Lança ``RepoError`` em cada falha.
     """
     code, out = github.repo_api(ref.owner, ref.name)
     out = out or ""
@@ -141,12 +152,45 @@ def verify(ref: RepoRef) -> dict:
             f"Sua conta do GitHub não tem permissão de escrita em {full_name}. "
             "A esteira precisa enviar branches e abrir PRs.",
         )
-    return {
+    info = {
         "full_name": full_name,
         "slug": full_name.lower(),
         "url": "https://github.com/" + full_name,
         "default_branch": data.get("default_branch") or "main",
     }
+    return info, data
+
+
+def verify(ref: RepoRef) -> dict:
+    """Confere no GitHub se o repositório existe e se a conta do gh pode escrever nele.
+
+    Bloqueante. Devolve ``full_name``, ``slug``, ``url`` e ``default_branch``, sempre com
+    o nome devolvido pelo GitHub. Lança ``RepoError`` com o motivo em cada falha.
+    """
+    info, _ = _fetch_repo(ref)
+    return info
+
+
+def fetch_open_issues(full_name: str, repo_data: dict) -> list[dict]:
+    """Issues abertas do repositório (sem PRs, todas as páginas). Bloqueante.
+
+    Issues desativadas (``has_issues`` falso ou HTTP 410) devolvem lista vazia sem erro.
+    Qualquer outra falha do GitHub lança ``RepoError`` com uma mensagem clara.
+    """
+    if repo_data.get("has_issues") is False:
+        return []
+    owner, _, name = full_name.partition("/")
+    code, out = github.list_open_issues(owner, name)
+    out = out or ""
+    if code != 0:
+        if "HTTP 410" in out:
+            return []
+        raise _classify_failure(RepoRef(owner, name), code, out)
+    try:
+        return github.parse_issues(out)
+    except ValueError:
+        raise RepoError(
+            502, f"Resposta inesperada do GitHub ao listar as issues de {full_name}.") from None
 
 
 def _ensure_new(slug: str) -> None:
@@ -157,19 +201,63 @@ def _ensure_new(slug: str) -> None:
 
 
 def verify_url(url: str) -> dict:
-    """Normaliza a URL, recusa duplicados e verifica no GitHub. Bloqueante."""
+    """Normaliza a URL, recusa duplicados, verifica no GitHub e lista as issues abertas.
+
+    Bloqueante. Devolve o mesmo que ``verify`` mais ``issues``.
+    """
     ref = parse_repo_url(url)
     _ensure_new(ref.slug)
-    info = verify(ref)
+    info, data = _fetch_repo(ref)
     _ensure_new(info["slug"])  # o GitHub pode devolver outro nome (repositório renomeado)
-    return info
+    return {**info, "issues": fetch_open_issues(info["full_name"], data)}
 
 
 # ──────────────────────────── cadastro e edição ────────────────────────────
+def _imported_task_input(
+    issue: dict, info: dict, repo_data: dict, req: RepoCreateRequest, repo_id: int
+) -> TaskInput:
+    """Tarefa do backlog criada a partir de uma issue, com os padrões do repositório."""
+    return TaskInput(
+        title=issue["title"],
+        description=issue["body"],
+        repo_url=info["url"],
+        repo_id=repo_id,
+        base_branch=repo_data["base_branch"],
+        model=req.model,
+        effort=req.effort,
+        cognitive_base_url=repo_data["cognitive_base_url"],
+        settings=TaskSettings(
+            checkpoint_enabled=req.checkpoint_enabled,
+            lint_enabled=req.lint_enabled,
+            retry_max=req.retry_max,
+        ),
+        issue=IssueInfo(
+            number=issue["number"],
+            url=issue["url"],
+            labels=issue["labels"],
+            author=issue["author"],
+            author_association=issue["author_association"],
+            trusted=issue["trusted"],
+        ),
+        needs_completion=True,
+    )
+
+
 def register(req: RepoCreateRequest) -> dict:
-    """Verifica e cadastra o repositório com os padrões informados. Bloqueante."""
+    """Verifica e cadastra o repositório com os padrões informados. Bloqueante.
+
+    As issues abertas marcadas em ``req.import_issues`` viram tarefas no backlog (sem
+    iniciar, marcadas como incompletas); as demais ficam registradas como ignoradas.
+    Números que não estão abertos são ignorados. Uma falha do GitHub lança
+    ``RepoError`` antes de qualquer gravação, e a gravação é uma transação só: nada
+    fica pela metade. As runs só entram na memória e no quadro depois do commit.
+    """
     info = verify_url(req.url)
-    data = {
+    issues = info.pop("issues")
+    wanted = set(req.import_issues)
+    selected = [issue for issue in issues if issue["number"] in wanted]
+    ignored = [issue for issue in issues if issue["number"] not in wanted]
+    repo_data = {
         "slug": info["slug"],
         "full_name": info["full_name"],
         "url": info["url"],
@@ -181,10 +269,26 @@ def register(req: RepoCreateRequest) -> dict:
         "retry_max": req.retry_max,
         "cognitive_base_url": req.cognitive_base_url.strip(),
     }
+    ctxs: list[RunContext] = []
+
+    def build_runs(repo_id: int) -> list[tuple[Any, TaskInput]]:
+        ctxs.clear()
+        for issue in selected:
+            ctxs.append(RunContext(_imported_task_input(issue, info, repo_data, req, repo_id)))
+        return [(ctx.run, ctx.task_input) for ctx in ctxs]
+
     try:
-        return database.create_repo(data)
+        repo = database.create_repo_with_issues(repo_data, build_runs, ignored)
     except sqlite3.IntegrityError:
         raise RepoError(409, f"O repositório {info['full_name']} já está cadastrado.") from None
+
+    for ctx in ctxs:
+        try:
+            publish_run(ctx)
+        except Exception:
+            logger.exception("não foi possível publicar a tarefa %s trazida da issue",
+                             ctx.run.task_id)
+    return {**repo, "imported_issues": len(ctxs)}
 
 
 def update_defaults(repo_id: int, req: RepoUpdateRequest) -> dict:
@@ -204,7 +308,10 @@ def update_defaults(repo_id: int, req: RepoUpdateRequest) -> dict:
 
 
 def remove(repo_id: int) -> None:
-    """Remove o cadastro; recusa (409) enquanto houver tarefas vinculadas."""
+    """Remove o cadastro; recusa (409) enquanto houver tarefas vinculadas.
+
+    Os registros das issues do repositório saem junto, em ``database.delete_repo``.
+    """
     repo = database.get_repo(repo_id)
     if repo is None:
         raise RepoError(404, "Repositório não encontrado.")

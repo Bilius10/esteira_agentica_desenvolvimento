@@ -5,6 +5,7 @@ import { clickOnKeys, formatElapsed, escapeHtml, repoShortName, prLink, showToas
 import { initPlanModal, openPlanModal, closePlanModal, clearPlanDraft } from './plan-modal.js';
 import { confirmAction } from './confirm-modal.js';
 import { openEditForm } from './form.js';
+import { issueBadgesHtml } from './board.js';
 
 const RECONNECT_MS = 3000;
 
@@ -170,6 +171,17 @@ function showTab(tab) {
   if (tab === 'logs') renderLogs();
 }
 
+/* ── Issue de origem ── */
+/** Issue do GitHub de onde a tarefa veio (ou ``null``). */
+function runIssue() {
+  return _run.issue ?? _run.task_input?.issue ?? _run.outputs['task_input.json']?.issue ?? null;
+}
+
+/** Tarefa importada de uma issue que ainda precisa ter os dados completados. */
+function runIncomplete() {
+  return Boolean(_run.needs_completion ?? _run.outputs['task_input.json']?.needs_completion);
+}
+
 /* ── Cabeçalho e ações ── */
 function runStatus() {
   if (_run.queued) return ['idle', 'na fila, aguardando vaga'];
@@ -186,6 +198,7 @@ function renderHeader() {
       <span class="status-badge ${cls}">${escapeHtml(label)}</span>
       <span id="detailElapsed">${runElapsed()}</span>
       <span>${escapeHtml(repoShortName(_run.repo_url))}</span>
+      ${issueBadgesHtml(runIssue())}
     </div>`;
 }
 
@@ -200,7 +213,9 @@ function renderActions() {
   const button = (action, cls, label) => `<button class="action-btn ${cls}" data-action="${action}">${label}</button>`;
   let html = prLink(_run.pr_url || (_run.outputs['pr_result.json'] || {}).pr_url, 'action-btn pr');
   if (status === 'idle' && !queued) {
-    html += button('start', 'primary', 'Iniciar execução');
+    html += runIncomplete()
+      ? button('complete', 'primary', 'Completar dados')
+      : button('start', 'primary', 'Iniciar execução');
     html += button('edit', 'secondary', 'Editar');
   }
   if (status === 'waiting') {
@@ -222,15 +237,16 @@ function renderActions() {
 async function runAction(action, feedback = '') {
   const taskId = _taskId;
   if (!taskId) return;
-  if (action === 'edit') {
+  if (action === 'edit' || action === 'complete') {
     const input = _run && _run.outputs['task_input.json'];
     if (!input) {
       showToast('Não foi possível carregar os dados desta tarefa para edição');
       return;
     }
+    const completing = action === 'complete';
     openEditForm(taskId, input, () => {
       if (taskId === _taskId) {
-        showToast('Tarefa atualizada');
+        showToast(completing ? 'Dados salvos. A tarefa já pode ser iniciada.' : 'Tarefa atualizada');
         refreshDrawer();
       }
     });

@@ -1,4 +1,4 @@
-"""Fila, parar, tentar de novo, reinício do servidor e exclusão."""
+"""Fila, parar, tentar de novo, reinício do servidor, exclusão e tarefas trazidas de issues."""
 import asyncio
 import contextlib
 import time
@@ -9,10 +9,12 @@ import app.config as app_config
 import app.pipeline.engine as engine_mod
 from app import database
 from app.events import global_bus
-from app.models import RunStatus, StepStatus
+from app.models import IssueInfo, RunStatus, StepStatus, TaskInput, TaskInputRequest, TaskSettings
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS
 from tests.conftest import make_ctx, pr_info
+
+ISSUE_URL = "https://github.com/Acme/Api/issues/12"
 
 
 async def until(condition, message="condição não atingida"):
@@ -49,6 +51,41 @@ async def abandon(task):
 
 async def wait_checkpoint(ctx):
     await until(lambda: ctx.run.status == RunStatus.WAITING, "não chegou ao checkpoint")
+
+
+def _imported_ctx(description="", needs_completion=True, assoc="NONE"):
+    """Tarefa trazida da issue #12 no cadastro do repositório (fixture de teste).
+
+    Grava repositório, run e registro da issue numa transação só, como o cadastro faz,
+    e só depois publica a run.
+    """
+    holder = []
+
+    def build_runs(repo_id):
+        ctx = engine_mod.RunContext(TaskInput(
+            title="Login falha com e-mail maiúsculo", description=description,
+            repo_url="https://github.com/Acme/Api", repo_id=repo_id,
+            settings=TaskSettings(checkpoint_enabled=False),
+            issue=IssueInfo(number=12, url=ISSUE_URL, labels=["bug"], author="fulano",
+                            author_association=assoc),
+            needs_completion=needs_completion,
+        ))
+        holder.append(ctx)
+        return [(ctx.run, ctx.task_input)]
+
+    database.create_repo_with_issues(
+        {"slug": "acme/api", "full_name": "Acme/Api", "url": "https://github.com/Acme/Api"},
+        build_runs, [])
+    engine_mod.publish_run(holder[0])
+    return holder[0]
+
+
+def _completion(ctx, description="Normalizar o e-mail antes de comparar.", **fields):
+    return TaskInputRequest(**{
+        "title": "Login com e-mail maiúsculo", "description": description,
+        "repo_url": "https://github.com/Acme/Api", "repo_id": ctx.run.repo_id,
+        "settings": TaskSettings(checkpoint_enabled=False), **fields,
+    })
 
 
 # ── vaga e fila ──
@@ -320,4 +357,81 @@ def test_tempo_conta_a_partir_do_inicio():
         await ctx.task
         assert ctx.run.started_at >= before
         assert database.get_run(ctx.run.task_id)["started_at"] == ctx.run.started_at
+    asyncio.run(main())
+
+
+# ── tarefas trazidas de issues ──
+def test_start_recusa_tarefa_incompleta():
+    ctx = _imported_ctx()
+    with pytest.raises(lifecycle.RunConflict, match="Complete os dados"):
+        lifecycle.start(ctx)
+    assert ctx.task is None and not ctx.active
+    assert ctx.run.status == RunStatus.IDLE
+    assert database.get_run(ctx.run.task_id)["status"] == "idle"
+
+
+def test_importada_incompleta_sobrevive_ao_reinicio():
+    run_id = _imported_ctx().run.task_id
+    restart()
+    ctx = RUNS[run_id]
+    assert ctx.run.status == RunStatus.IDLE
+    assert database.get_run(run_id)["status"] == "idle"
+    assert ctx.task_input.description == ""
+    assert ctx.task_input.needs_completion is True
+    assert ctx.task_input.issue == IssueInfo(number=12, url=ISSUE_URL, labels=["bug"],
+                                             author="fulano", author_association="NONE")
+    assert ctx.summary()["needs_completion"] is True
+    assert ctx.summary()["issue"]["number"] == 12
+    with pytest.raises(lifecycle.RunConflict):
+        lifecycle.start(ctx)
+
+
+def test_update_completa_e_preserva_a_issue():
+    async def main():
+        ctx = _imported_ctx()
+        new = lifecycle.update(ctx, _completion(ctx))
+        assert new.needs_completion is False
+        assert new.issue == IssueInfo(number=12, url=ISSUE_URL, labels=["bug"], author="fulano",
+                                      author_association="NONE")
+        assert ctx.task_input is new
+        saved = database.get_run(ctx.run.task_id)["task_input"]
+        assert saved["needs_completion"] is False and saved["issue"]["number"] == 12
+        assert ctx.run.outputs["task_input.json"]["needs_completion"] is False
+
+        lifecycle.start(ctx)
+        await ctx.task
+        assert ctx.run.status == RunStatus.DONE
+    asyncio.run(main())
+
+
+def test_update_recusa_trocar_o_repositorio_da_importada():
+    ctx = _imported_ctx()
+    original_repo = ctx.run.repo_id
+    other = database.create_repo({"slug": "acme/web", "full_name": "Acme/Web",
+                                  "url": "https://github.com/Acme/Web"})
+    for repo_id in (other["id"], None):
+        with pytest.raises(lifecycle.RunConflict, match="repositório"):
+            lifecycle.update(ctx, _completion(ctx, repo_id=repo_id))
+    assert ctx.run.repo_id == original_repo
+    assert ctx.task_input.needs_completion is True
+    assert database.get_run(ctx.run.task_id)["repo_id"] == original_repo
+
+
+def test_update_com_descricao_em_branco_segue_incompleta():
+    ctx = _imported_ctx()
+    new = lifecycle.update(ctx, _completion(ctx, description="   ", title="Novo título"))
+    assert new.needs_completion is True
+    assert new.title == "Novo título" and new.issue.number == 12
+    with pytest.raises(lifecycle.RunConflict, match="Complete os dados"):
+        lifecycle.start(ctx)
+
+
+def test_excluir_importada_marca_a_issue_como_excluida():
+    async def main():
+        ctx = _imported_ctx()
+        run_id, repo_id = ctx.run.task_id, ctx.run.repo_id
+        assert await lifecycle.delete(run_id)
+        assert database.get_run(run_id) is None and run_id not in RUNS
+        [record] = database.list_repo_issues(repo_id)
+        assert (record["issue_number"], record["state"], record["run_id"]) == (12, "deleted", None)
     asyncio.run(main())

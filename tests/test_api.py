@@ -4,13 +4,14 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 import app.config as app_config
 from app import database
 from app.main import app
-from app.models import RunStatus
+from app.models import IssueInfo, RunStatus, TaskInput, TaskInputRequest
 from app.pipeline import lifecycle
-from app.pipeline.engine import RUNS, get_run
+from app.pipeline.engine import RUNS, RunContext, get_run, publish_run
 from app.processes import attachments
 from tests.conftest import make_ctx
 
@@ -454,3 +455,127 @@ def test_vinculo_com_o_repositorio_sobrevive_ao_reinicio(client):
     assert ctx.run.repo_id == repo["id"]
     assert ctx.task_input.repo_id == repo["id"]
     assert ctx.summary()["repo_id"] == repo["id"]
+
+
+# ── tarefa trazida de uma issue do GitHub ──
+ISSUE_URL = "https://github.com/Acme/Api/issues/15"
+
+
+def _imported_run(description=""):
+    """Cadastra o repositório com a issue #15 importada, como o cadastro faz."""
+    holder = []
+
+    def build_runs(repo_id):
+        ctx = RunContext(TaskInput(
+            title="Exportar pedidos em CSV", description=description,
+            repo_url=REPO["url"], repo_id=repo_id, base_branch="develop",
+            issue=IssueInfo(number=15, url=ISSUE_URL, labels=["melhoria"], author="fulano",
+                            author_association="NONE"),
+            needs_completion=True,
+        ))
+        holder.append(ctx)
+        return [(ctx.run, ctx.task_input)]
+
+    repo = database.create_repo_with_issues(REPO, build_runs, [])
+    publish_run(holder[0])
+    return repo, holder[0].run.task_id
+
+
+def test_criar_tarefa_manual_com_descricao_vazia_continua_422(client):
+    response = client.post("/api/runs", json={**NEW_RUN, "description": ""})
+    assert response.status_code == 422
+    # Forjar a issue ou a marca de incompleta no corpo não libera a descrição vazia...
+    forged = {**NEW_RUN, "description": "", "issue": {"number": 1}, "needs_completion": True}
+    assert client.post("/api/runs", json=forged).status_code == 422
+    assert client.get("/api/runs").json()["total"] == 0
+    # ...e com descrição os campos forjados são ignorados.
+    response = client.post("/api/runs", json={**forged, "description": "x"})
+    assert response.status_code == 200
+    ctx = get_run(response.json()["task_id"])
+    assert ctx.task_input.issue is None and ctx.task_input.needs_completion is False
+
+
+def test_iniciar_tarefa_incompleta_responde_409_em_portugues(client):
+    _, run_id = _imported_run()
+    response = client.post(f"/api/runs/{run_id}/start")
+    assert response.status_code == 409
+    assert "Complete os dados" in response.json()["detail"]
+    assert get_run(run_id).task is None
+    assert database.get_run(run_id)["status"] == "idle"
+
+
+def test_completar_importada_sem_descricao_responde_422_e_segue_incompleta(client):
+    repo, run_id = _imported_run()
+    response = client.put(f"/api/runs/{run_id}", json={**EDIT, "repo_id": repo["id"],
+                                                       "description": ""})
+    assert response.status_code == 422
+    assert get_run(run_id).task_input.needs_completion is True
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert detail["needs_completion"] is True and detail["title"] == "Exportar pedidos em CSV"
+
+
+def test_completar_importada_libera_o_inicio(client, monkeypatch):
+    repo, run_id = _imported_run()
+    response = client.put(f"/api/runs/{run_id}", json={**EDIT, "repo_id": repo["id"]})
+    assert response.status_code == 200
+
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert detail["needs_completion"] is False
+    assert detail["issue"]["number"] == 15
+    assert detail["issue"]["url"] == ISSUE_URL
+    assert detail["issue"]["labels"] == ["melhoria"] and detail["issue"]["author"] == "fulano"
+    assert detail["outputs"]["task_input.json"]["issue"]["number"] == 15
+    assert detail["repo_url"] == "https://github.com/Acme/Api"
+
+    launched = []
+    monkeypatch.setattr(lifecycle, "_launch", lambda ctx, start_at=None: launched.append(ctx))
+    assert client.post(f"/api/runs/{run_id}/start").status_code == 200
+    assert launched == [get_run(run_id)]
+
+    # Fora da memória, o detalhe lido do banco traz os mesmos campos.
+    RUNS.clear()
+    from_db = client.get(f"/api/runs/{run_id}").json()
+    assert from_db["needs_completion"] is False
+    assert from_db["issue"]["number"] == 15
+
+
+def test_trocar_repo_de_importada_responde_409(client):
+    repo, run_id = _imported_run()
+    other = database.create_repo(OTHER_REPO)
+    response = client.put(f"/api/runs/{run_id}", json={**EDIT, "repo_id": other["id"]})
+    assert response.status_code == 409
+    assert "repositório" in response.json()["detail"]
+    assert database.get_run(run_id)["repo_id"] == repo["id"]
+    assert get_run(run_id).task_input.needs_completion is True
+
+
+def test_listar_runs_traz_issue_e_needs_completion(client):
+    _, run_id = _imported_run()
+    manual = client.post("/api/runs", json=NEW_RUN).json()["task_id"]
+
+    cards = {c["task_id"]: c for c in client.get("/api/runs").json()["runs"]}
+    assert cards[run_id]["issue"]["number"] == 15
+    assert cards[run_id]["needs_completion"] is True
+    assert cards[manual]["issue"] is None and cards[manual]["needs_completion"] is False
+
+    RUNS.clear()                       # só o banco: as linhas trazem os mesmos dados
+    rows = {r["id"]: r for r in client.get("/api/runs").json()["runs"]}
+    assert rows[run_id]["issue"]["labels"] == ["melhoria"]
+    assert rows[run_id]["needs_completion"] is True
+    assert rows[manual]["issue"] is None and rows[manual]["needs_completion"] is False
+
+
+def test_task_input_sem_issue_nao_aceita_descricao_vazia():
+    with pytest.raises(ValidationError):
+        TaskInput(title="x", description="", repo_url="x")
+    with pytest.raises(ValidationError):
+        TaskInput(title="x", description="", repo_url="x", issue=IssueInfo(number=1))
+    with pytest.raises(ValidationError):
+        TaskInput(title="x", description="", repo_url="x", needs_completion=True)
+    with pytest.raises(ValidationError):
+        TaskInputRequest(title="x", description="", repo_url="x")
+    with pytest.raises(ValidationError):
+        IssueInfo(number=0)
+    imported = TaskInput(title="x", description="", repo_url="x",
+                         issue=IssueInfo(number=1), needs_completion=True)
+    assert imported.description == "" and imported.issue.number == 1

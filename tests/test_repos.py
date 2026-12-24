@@ -1,14 +1,16 @@
-"""Repositórios cadastrados: normalização, verificação (gh dublado), API, conflitos e migração."""
+"""Repositórios cadastrados: normalização, verificação (gh dublado), issues, API, conflitos e migração."""
 import json
 import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
 
+import app.config as app_config
 import app.processes.github as github_mod
 from app import database
+from app.events import global_bus
 from app.main import app
-from app.models import TaskInput, TaskSettings
+from app.models import RepoCreateRequest, RunStatus, TaskInput, TaskSettings
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS, create_run, get_run
 from app.processes import repos
@@ -20,22 +22,30 @@ DEFAULTS = {"base_branch": "", "model": "opus", "effort": "high", "checkpoint_en
 
 
 class FakeGh:
-    """Dublê de ``github.repo_api``: respostas por ``dono/repo`` em minúsculas."""
+    """Dublê de ``github.repo_api`` e ``github.list_open_issues``: respostas por ``dono/repo``."""
 
     def __init__(self):
         self.responses = {}
         self.calls = []
+        self.issue_responses = {}
+        self.issue_calls = []
 
     def __call__(self, owner, name):
         slug = f"{owner}/{name}".lower()
         self.calls.append(slug)
         return self.responses.get(slug, (0, OK_REPO))
 
+    def issues(self, owner, name):
+        slug = f"{owner}/{name}".lower()
+        self.issue_calls.append(slug)
+        return self.issue_responses.get(slug, (0, ""))
+
 
 @pytest.fixture
 def gh(monkeypatch):
     fake = FakeGh()
     monkeypatch.setattr(github_mod, "repo_api", fake)
+    monkeypatch.setattr(github_mod, "list_open_issues", fake.issues)
     return fake
 
 
@@ -61,6 +71,16 @@ def _clear_links():
     conn = database._get_conn()
     with database._lock, conn:
         conn.execute("UPDATE runs SET repo_id = NULL")
+
+
+def _issue_line(number, title, body="", pr=False, assoc="OWNER", labels=("bug",)):
+    """Uma linha da saída de ``list_open_issues`` (formato do jq)."""
+    return json.dumps({
+        "number": number, "title": title, "body": body,
+        "html_url": f"https://github.com/Acme/Api/issues/{number}",
+        "author_association": assoc, "login": "fulano", "labels": list(labels),
+        "pull_request": pr,
+    })
 
 
 # ── normalização ──
@@ -140,6 +160,121 @@ def test_verificar_pela_api(client, gh):
     assert gh.calls == ["acme/api"]
 
 
+# ── issues abertas ──
+def test_list_open_issues_busca_todas_as_paginas(monkeypatch):
+    seen = {}
+
+    def fake_run(args, cwd=None, timeout=300):
+        seen.update(args=args, cwd=cwd, timeout=timeout)
+        return 0, ""
+
+    monkeypatch.setattr(github_mod, "run_cmd", fake_run)
+    assert github_mod.list_open_issues("acme", "api") == (0, "")
+    args = seen["args"]
+    assert args[1:3] == ["api", "--paginate"]
+    assert "repos/acme/api/issues?state=open&per_page=100" in args
+    assert args[args.index("--jq") + 1] == github_mod._ISSUES_JQ
+    assert seen["cwd"] is None and seen["timeout"] == 60
+
+
+def test_parse_issues_descarta_pr_e_junta_paginas():
+    first_page = "\n".join([
+        _issue_line(8, "Atualizar dependências", labels=("chore",)),
+        _issue_line(9, "PR que o endpoint de issues também devolve", pr=True),
+    ])
+    second_page = "\n".join([
+        _issue_line(3, "Tela de perfil não salva a foto", body="Ao salvar...", assoc="NONE",
+                    labels=("bug", "ui")),
+        _issue_line(8, "Repetida na virada de página"),
+    ])
+    issues = github_mod.parse_issues(first_page + "\n\n" + second_page + "\n")
+    assert [issue["number"] for issue in issues] == [3, 8]
+    assert issues[0] == {
+        "number": 3, "title": "Tela de perfil não salva a foto", "body": "Ao salvar...",
+        "url": "https://github.com/Acme/Api/issues/3", "labels": ["bug", "ui"],
+        "author": "fulano", "author_association": "NONE", "trusted": False,
+    }
+    assert issues[1]["title"] == "Atualizar dependências"
+    assert issues[1]["labels"] == ["chore"] and issues[1]["trusted"] is True
+    assert github_mod.parse_issues("") == []
+
+
+@pytest.mark.parametrize("url", [
+    "javascript:alert(1)", "http://github.com/acme/api/issues/4",
+    "https://github.com.evil.example/x", None,
+])
+def test_parse_issues_url_fora_do_github_vira_vazia(url):
+    line = json.dumps({"number": 4, "title": "", "body": None, "html_url": url,
+                       "author_association": "MEMBER", "login": None,
+                       "labels": ["ok", 5, None], "pull_request": False})
+    [issue] = github_mod.parse_issues(line)
+    assert issue["url"] == ""
+    assert issue["title"] == "Issue #4" and issue["body"] == ""
+    assert issue["author"] == "" and issue["labels"] == ["ok"] and issue["trusted"] is True
+
+
+@pytest.mark.parametrize("out", [
+    "isto não é json",
+    json.dumps([1, 2]),
+    json.dumps({"title": "sem número"}),
+    json.dumps({"number": "3"}),
+    json.dumps({"number": True}),
+    json.dumps({"number": 0}),
+])
+def test_parse_issues_json_invalido_falha(out):
+    with pytest.raises(ValueError):
+        github_mod.parse_issues(out)
+
+
+def test_verificar_devolve_as_issues_abertas(client, gh):
+    gh.issue_responses["acme/api"] = (0, "\n".join([
+        _issue_line(5, "Adicionar busca por nome"),
+        _issue_line(6, "Um PR", pr=True),
+        _issue_line(3, "Tela de perfil não salva a foto"),
+    ]))
+    response = client.post("/api/repos/verify", json={"url": "https://github.com/acme/api"})
+    assert response.status_code == 200
+    issues = response.json()["issues"]
+    assert [(i["number"], i["title"]) for i in issues] == [
+        (3, "Tela de perfil não salva a foto"), (5, "Adicionar busca por nome")]
+    assert issues[0]["url"] == "https://github.com/Acme/Api/issues/3"
+    assert gh.issue_calls == ["acme/api"]
+    assert database.list_repos() == []
+
+
+def test_verificar_issues_desativadas_devolve_lista_vazia(client, gh):
+    gh.responses["acme/api"] = (0, json.dumps({"full_name": "Acme/Api", "has_issues": False,
+                                               "permissions": {"push": True}}))
+    gh.issue_responses["acme/api"] = (1, "não deveria ser chamado")
+    response = client.post("/api/repos/verify", json={"url": "https://github.com/acme/api"})
+    assert response.status_code == 200 and response.json()["issues"] == []
+    assert gh.issue_calls == []
+
+    gh.responses["acme/api"] = (0, OK_REPO)
+    gh.issue_responses["acme/api"] = (1, "gh: Issues are disabled for this repo (HTTP 410)")
+    response = client.post("/api/repos/verify", json={"url": "https://github.com/acme/api"})
+    assert response.status_code == 200 and response.json()["issues"] == []
+    assert gh.issue_calls == ["acme/api"]
+
+
+@pytest.mark.parametrize("response, status, fragment", [
+    ((1, "gh: Server Error (HTTP 500)"), 502, "recusou a consulta"),
+    ((4, "To get started with GitHub CLI, please run:  gh auth login"), 503, "não está autenticado"),
+    ((0, "isto não é json"), 502, "Resposta inesperada"),
+])
+def test_falha_ao_listar_issues_vira_erro_claro(client, gh, response, status, fragment):
+    gh.issue_responses["acme/api"] = response
+    verify = client.post("/api/repos/verify", json={"url": "https://github.com/acme/api"})
+    assert verify.status_code == status
+    assert fragment in verify.json()["detail"]
+
+    created = client.post("/api/repos", json={"url": "https://github.com/acme/api", **DEFAULTS,
+                                              "import_issues": [1]})
+    assert created.status_code == status
+    assert fragment in created.json()["detail"]
+    assert database.list_repos() == []
+
+
 # ── cadastro ──
 def test_cadastrar_usa_a_branch_padrao_e_a_url_canonica(client, gh):
     repo = _register(client, url="github.com/acme/api.git", base_branch="")
@@ -148,6 +283,7 @@ def test_cadastrar_usa_a_branch_padrao_e_a_url_canonica(client, gh):
     assert (repo["slug"], repo["full_name"]) == ("acme/api", "Acme/Api")
     assert (repo["model"], repo["effort"], repo["retry_max"]) == ("opus", "high", 4)
     assert repo["checkpoint_enabled"] is False and repo["lint_enabled"] is True
+    assert repo["imported_issues"] == 0
 
     listing = client.get("/api/repos").json()["repos"]
     assert [(r["id"], r["full_name"], r["task_count"]) for r in listing] == [
@@ -161,11 +297,12 @@ def test_cadastrar_com_branch_informada_mantem_a_branch(client, gh):
 def test_duplicado_com_outra_grafia_responde_409_sem_chamar_o_gh(client, gh):
     _register(client)
     gh.calls.clear()
+    gh.issue_calls.clear()
     for path in ("/api/repos", "/api/repos/verify"):
         response = client.post(path, json={"url": "github.com/ACME/api.git"})
         assert response.status_code == 409
         assert "Acme/Api" in response.json()["detail"]
-    assert gh.calls == []
+    assert gh.calls == [] and gh.issue_calls == []
     assert len(database.list_repos()) == 1
 
 
@@ -184,6 +321,127 @@ def test_cadastro_sem_permissao_responde_403_e_nada_e_gravado(client, gh):
     assert response.status_code == 403
     assert "permissão de escrita" in response.json()["detail"]
     assert client.get("/api/repos").json()["repos"] == []
+
+
+# ── cadastro com issues ──
+def test_cadastro_importa_as_marcadas_e_registra_as_desmarcadas(client, gh):
+    gh.issue_responses["acme/api"] = (0, "\n".join([
+        _issue_line(3, "Tela de perfil não salva a foto", body="Ao salvar a foto..."),
+        _issue_line(5, "Adicionar busca por nome", body="Busca"),
+        _issue_line(8, "Atualizar dependências", assoc="NONE", labels=("chore",)),
+    ]))
+    repo = _register(client, import_issues=[3, 8])
+    assert repo["imported_issues"] == 2
+    assert repo["task_count"] == 2
+
+    records = {r["issue_number"]: r for r in database.list_repo_issues(repo["id"])}
+    assert {n: r["state"] for n, r in records.items()} == {
+        3: "imported", 5: "ignored", 8: "imported"}
+    assert records[5]["run_id"] is None and records[5]["title"] == "Adicionar busca por nome"
+    assert records[3]["title"] == "Tela de perfil não salva a foto"
+    assert records[3]["url"] == "https://github.com/Acme/Api/issues/3"
+
+    for number in (3, 8):
+        run_id = records[number]["run_id"]
+        ctx = get_run(run_id)
+        assert ctx is not None and ctx.task is None and not ctx.active
+        assert (ctx.run.status, ctx.run.phase) == (RunStatus.IDLE, "backlog")
+        task_input = ctx.task_input
+        assert task_input.issue.number == number and task_input.needs_completion is True
+        assert task_input.repo_id == repo["id"]
+        assert task_input.repo_url == "https://github.com/Acme/Api"
+        assert (task_input.base_branch, task_input.model, task_input.effort) == (
+            "develop", "opus", "high")
+        assert task_input.settings == TaskSettings(checkpoint_enabled=False, lint_enabled=True,
+                                                   retry_max=4)
+        row = database.get_run(run_id)
+        assert (row["status"], row["phase"], row["repo_id"]) == ("idle", "backlog", repo["id"])
+        assert row["task_input"]["issue"]["number"] == number
+        assert row["task_input"]["needs_completion"] is True
+        assert (app_config.RUNS_DIR / run_id / "task_input.json").exists()
+
+    first = get_run(records[3]["run_id"]).task_input
+    assert (first.title, first.description) == (
+        "Tela de perfil não salva a foto", "Ao salvar a foto...")
+    assert first.issue.url == "https://github.com/Acme/Api/issues/3"
+    assert first.issue.labels == ["bug"] and first.issue.author == "fulano"
+    assert first.issue.trusted is True
+    last = get_run(records[8]["run_id"]).task_input
+    assert last.description == ""
+    assert last.issue.trusted is False and last.issue.author_association == "NONE"
+
+
+def test_cadastro_publica_run_updated_depois_do_commit(client, gh, monkeypatch):
+    gh.issue_responses["acme/api"] = (0, _issue_line(3, "Tela de perfil"))
+    published = []
+    original = global_bus.publish
+
+    def spy(event):
+        if event.get("type") == "run_updated":
+            # Outra conexão só enxerga o que já foi commitado.
+            other = sqlite3.connect(app_config.settings.db_path)
+            try:
+                row = other.execute("SELECT id FROM runs WHERE id = ?",
+                                    (event["run"]["task_id"],)).fetchone()
+            finally:
+                other.close()
+            published.append((event["run"], row is not None))
+        original(event)
+
+    monkeypatch.setattr(global_bus, "publish", spy)
+    repo = _register(client, import_issues=[3])
+
+    assert len(published) == 1
+    card, committed = published[0]
+    assert committed
+    assert card["issue"]["number"] == 3 and card["needs_completion"] is True
+    assert (card["repo_id"], card["status"], card["phase"]) == (repo["id"], "idle", "backlog")
+
+
+def test_numero_que_nao_esta_aberto_e_ignorado(client, gh):
+    gh.issue_responses["acme/api"] = (0, _issue_line(3, "Tela de perfil"))
+    repo = _register(client, import_issues=[3, 3, 99])
+    assert repo["imported_issues"] == 1
+    records = database.list_repo_issues(repo["id"])
+    assert [(r["issue_number"], r["state"]) for r in records] == [(3, "imported")]
+    assert len(database.list_runs(repo_id=repo["id"])) == 1
+
+
+def test_falha_do_github_no_cadastro_nao_grava_nada(client, gh):
+    gh.issue_responses["acme/api"] = (1, "gh: Server Error (HTTP 500)")
+    before = dict(RUNS)
+    response = client.post("/api/repos", json={"url": "https://github.com/acme/api", **DEFAULTS,
+                                               "import_issues": [3]})
+    assert response.status_code == 502
+    assert database.list_repos() == []
+    assert database.list_runs() == []
+    assert database._fetchall("SELECT * FROM repo_issues") == []
+    assert RUNS == before
+
+
+def test_falha_na_gravacao_desfaz_o_cadastro_inteiro(gh, monkeypatch):
+    gh.issue_responses["acme/api"] = (0, "\n".join([_issue_line(3, "A"), _issue_line(5, "B")]))
+    original = database._write_run
+    calls = []
+
+    def flaky(conn, run, task_input, phase=None):
+        calls.append(run.task_id)
+        if len(calls) == 2:
+            raise sqlite3.OperationalError("disco cheio")
+        return original(conn, run, task_input, phase)
+
+    monkeypatch.setattr(database, "_write_run", flaky)
+    req = RepoCreateRequest(url="https://github.com/acme/api", **DEFAULTS, import_issues=[3, 5])
+    with pytest.raises(sqlite3.OperationalError):
+        repos.register(req)
+
+    assert len(calls) == 2
+    assert database.list_repos() == []
+    assert database.list_runs() == []
+    assert database._fetchall("SELECT * FROM repo_issues") == []
+    assert RUNS == {}
+    for task_id in calls:
+        assert not (app_config.RUNS_DIR / task_id).exists()
 
 
 # ── edição ──
@@ -239,11 +497,24 @@ def test_remover_repositorio_com_tarefa_responde_409(client, gh):
     assert database.get_repo(repo["id"]) is None
 
 
+def test_remover_repo_limpa_os_registros_de_issue(client, gh):
+    gh.issue_responses["acme/api"] = (0, "\n".join([_issue_line(3, "A"), _issue_line(5, "B")]))
+    repo = _register(client, import_issues=[])
+    assert repo["imported_issues"] == 0
+    assert [r["state"] for r in database.list_repo_issues(repo["id"])] == ["ignored", "ignored"]
+
+    response = client.delete(f"/api/repos/{repo['id']}")
+    assert response.status_code == 200
+    assert database.list_repo_issues(repo["id"]) == []
+    assert database.get_repo(repo["id"]) is None
+
+
 # ── migração das runs antigas ──
 def test_migracao_vincula_runs_antigas_sem_chamar_o_github(monkeypatch):
     def offline(owner, name):
         raise AssertionError("a migração não pode consultar o GitHub")
     monkeypatch.setattr(github_mod, "repo_api", offline)
+    monkeypatch.setattr(github_mod, "list_open_issues", offline)
 
     antiga = _old_run("https://github.com/acme/api", base_branch="main")
     recente = _old_run("github.com/ACME/api.git", base_branch="develop", model="opus",
@@ -302,6 +573,8 @@ def test_migracao_tolera_banco_antigo(tmp_path):
                                       repo_url="https://github.com/acme/api",
                                       base_branch="develop").model_dump_json())
     task_input.pop("repo_id")          # registros antigos não tinham o campo
+    task_input.pop("issue")
+    task_input.pop("needs_completion")
     raw.execute(
         "INSERT INTO runs (id, title, status, phase, model, repo_url, base_branch, tokens, "
         "created_at, task_input_json, outputs_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
