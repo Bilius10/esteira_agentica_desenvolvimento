@@ -86,6 +86,8 @@
   .step-card-head { min-height: 56px; }
   .step-card-title { font-size: 14px; }
   .step-card-sub, .step-time { font-size: 12px; }
+  /* Linha ao vivo do agente: quebra em vez de cortar */
+  .step-live { font-size: 12px; white-space: normal; }
   .step-card-right { flex-wrap: wrap; justify-content: flex-end; max-width: 40%; }
   .type-badge { display: none; }
   .step-card-body { max-height: 60vh; }

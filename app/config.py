@@ -45,6 +45,9 @@ class Settings:
     retry_wait_s: float = float(os.environ.get("ESTEIRA_RETRY_WAIT_S", "60") or "60")
     # Retry: espera (s) entre tentativas por erro de rede em ops git/gh (curto).
     retry_git_wait_s: float = float(os.environ.get("ESTEIRA_RETRY_GIT_WAIT_S", "10") or "10")
+    # Agentes: segundos sem nenhum evento do CLI até avisar que o agente está sem atividade.
+    # O aviso só informa e nunca interrompe. 0 = sem aviso.
+    agent_idle_warn_s: float = float(os.environ.get("ESTEIRA_AGENT_IDLE_WARN_S", "180") or "180")
 
     # Intervalo (s) entre consultas ao PR: CI, reviews e comentários.
     ci_poll_interval: float = max(1.0, float(os.environ.get("ESTEIRA_CI_POLL", "10") or "10"))

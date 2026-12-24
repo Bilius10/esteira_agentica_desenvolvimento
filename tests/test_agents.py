@@ -1,6 +1,9 @@
 """Chamada ao CLI do Claude e leitura da resposta do modelo."""
 import asyncio
+import json
+import os
 import subprocess
+import sys
 
 import pytest
 
@@ -8,12 +11,14 @@ import app.config as app_config
 import app.pipeline.agents.base as base
 from app.models import RunStatus
 from app.pipeline import lifecycle
-from app.pipeline.agents import prompting
+from app.pipeline.agents import prompting, stream
 from app.pipeline.engine import PipelineEngine
+from app.pipeline.retry import is_quota_error
 from app.pipeline.steps import step06_coder
 from tests.conftest import coder_answer, make_ctx, planner_answer, reviewer_answer
 
 REAL_RUN_AGENT = base.run_agent_async
+REAL_PARTIAL_SUPPORTED = base._partial_messages_supported
 
 
 # ── linha de comando ──
@@ -37,6 +42,314 @@ def test_sem_workspace_o_agente_nao_roda_em_outra_pasta(tmp_path):
     for workspace in (None, tmp_path / "apagado"):
         with pytest.raises(RuntimeError, match="não existe mais"):
             asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=workspace))
+
+
+def test_build_args_usa_stream_json(monkeypatch):
+    monkeypatch.setattr(base, "claude_cli_path", lambda: "/opt/bin/claude")
+    args, env = base._build_agent_args("opus", "prompt", "high")
+    assert args[args.index("--output-format") + 1] == "stream-json"
+    assert "--verbose" in args and "json" not in args
+    assert "--include-partial-messages" not in args
+    assert args[args.index("--tools") + 1] == "Read,Grep,Glob"
+    assert "--restricted" in args and "--strict-mcp-config" in args
+    assert env["PATH"].endswith(":/opt/bin")
+
+    args, _ = base._build_agent_args("opus", "prompt", "high", partial=True)
+    assert "--include-partial-messages" in args
+    assert args[args.index("--system-prompt") + 1].startswith("prompt")
+
+
+def test_sondagem_de_mensagens_parciais_fica_em_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(base, "_PARTIAL_CACHE", {})
+    cli = tmp_path / "claude-help"
+    cli.write_text("#!/bin/sh\necho '  --include-partial-messages   Include partial chunks'\n")
+    cli.chmod(0o755)
+    assert asyncio.run(REAL_PARTIAL_SUPPORTED(str(cli))) is True
+    cli.write_text("#!/bin/sh\necho nada\n")
+    assert asyncio.run(REAL_PARTIAL_SUPPORTED(str(cli))) is True        # resultado em cache
+    assert asyncio.run(REAL_PARTIAL_SUPPORTED(str(tmp_path / "nao-existe"))) is False
+
+
+# ── stream-json com um processo falso ──
+FAKE_CLI = """
+import json, os, sys, time
+
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "argv.json"), "w") as f:
+    json.dump(sys.argv[1:], f)
+prompt = sys.stdin.read()
+with open(os.path.join(here, "stdin.txt"), "w") as f:
+    f.write(prompt)
+with open(os.path.join(here, "plan.json")) as f:
+    plan = json.load(f)
+for step in plan:
+    if "out" in step:
+        sys.stdout.write(step["out"])
+        sys.stdout.flush()
+    elif "err" in step:
+        sys.stderr.write(step["err"])
+        sys.stderr.flush()
+    elif "wait_file" in step:
+        while not os.path.exists(step["wait_file"]):
+            time.sleep(0.02)
+    elif "pid_file" in step:
+        with open(step["pid_file"], "w") as f:
+            f.write(str(os.getpid()))
+    elif "sleep" in step:
+        time.sleep(step["sleep"])
+    elif "exit" in step:
+        sys.exit(step["exit"])
+"""
+
+
+def fake_cli(monkeypatch, tmp_path, steps, partial=False):
+    """CLI falso: executa ``steps`` (saída, stderr, esperas) e devolve o workspace."""
+    cli = tmp_path / "claude"
+    cli.write_text(f"#!{sys.executable}\n{FAKE_CLI}", encoding="utf-8")
+    cli.chmod(0o755)
+    (tmp_path / "plan.json").write_text(json.dumps(steps), encoding="utf-8")
+    monkeypatch.setattr(base, "claude_cli_path", lambda: str(cli))
+
+    async def supported(claude):
+        return partial
+    monkeypatch.setattr(base, "_partial_messages_supported", supported)
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    return repo
+
+
+def out(event):
+    return {"out": json.dumps(event) + "\n"}
+
+
+def assistant(*blocks):
+    return out({"type": "assistant", "message": {"content": list(blocks)}})
+
+
+def tool(name, **params):
+    return {"type": "tool_use", "name": name, "input": params}
+
+
+def result_event(text="ok"):
+    return out({"type": "result", "subtype": "success", "result": text,
+                "usage": {"input_tokens": 10, "output_tokens": 20}})
+
+
+def text_delta(text):
+    return out({"type": "stream_event", "event": {
+        "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}})
+
+
+def kinds(activities, kind):
+    return [a for a in activities if a.kind == kind]
+
+
+def test_stream_completo(monkeypatch, tmp_path):
+    read_path = str((tmp_path / "repo" / "app" / "main.py"))
+    code = "SEGREDO_DO_CODIGO" + "x" * (70 * 1024)
+    answer = json.dumps({"files": [{"path": "app/a.py", "content": code},
+                                   {"path": "tests/test_a.py", "content": "y"}]})
+    repo = fake_cli(monkeypatch, tmp_path, [
+        out({"type": "system", "subtype": "init", "tools": ["Read", "Grep", "Glob"]}),
+        assistant(tool("Read", file_path=read_path),
+                  tool("Grep", pattern="def main", path="app"),
+                  tool("Glob", pattern="**/*.py")),
+        out({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}}),
+        {"out": "isto nao e json\n"},
+        out({"type": "desconhecido"}),
+        {"err": "e" * (300 * 1024)},
+        assistant({"type": "text", "text": answer}),
+        result_event(answer),
+    ])
+    seen = []
+    result = asyncio.run(REAL_RUN_AGENT("default", "s", "prompt do coder", workspace=repo,
+                                        on_activity=seen.append))
+
+    assert result.text == answer and result.total_tokens == 30
+    assert (tmp_path / "stdin.txt").read_text(encoding="utf-8") == "prompt do coder"
+    assert [a.value for a in kinds(seen, "read")] == [read_path]
+    assert [(a.tool, a.value, a.path) for a in kinds(seen, "search")] == [
+        ("Grep", "def main", "app"), ("Glob", "**/*.py", "")]
+    assert len(kinds(seen, "generating")) == 1
+    assert [a.value for a in kinds(seen, "file")] == ["app/a.py", "tests/test_a.py"]
+    assert len(kinds(seen, "event")) == 6            # a linha inválida não conta
+    assert not any("SEGREDO" in a.value for a in seen)
+    argv = json.loads((tmp_path / "argv.json").read_text(encoding="utf-8"))
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    assert "--include-partial-messages" not in argv
+
+
+def test_atividade_chega_antes_do_fim(monkeypatch, tmp_path):
+    repo = fake_cli(monkeypatch, tmp_path, [
+        out({"type": "system", "subtype": "init"}),
+        assistant(tool("Read", file_path="app/x.py")),
+        {"wait_file": "go"},
+        result_event("ok"),
+    ])
+
+    async def main():
+        got_read = asyncio.Event()
+
+        def on_activity(act):
+            if act.kind == "read":
+                got_read.set()
+        task = asyncio.create_task(REAL_RUN_AGENT("default", "s", "u", workspace=repo,
+                                                  on_activity=on_activity))
+        await asyncio.wait_for(got_read.wait(), timeout=10)
+        assert not task.done()
+        (repo / "go").touch()
+        result = await asyncio.wait_for(task, timeout=10)
+        assert result.text == "ok"
+    asyncio.run(main())
+
+
+def test_mensagens_parciais(monkeypatch, tmp_path):
+    full = '{"files": [{"path": "app/x.py", "content": "print(1)"}]}'
+    repo = fake_cli(monkeypatch, tmp_path, [
+        out({"type": "stream_event", "event": {
+            "type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}}),
+        text_delta('{"files": [{"path": "app/'),
+        text_delta('x.py", "content": "print(1)"}]}'),
+        out({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}}),
+        assistant({"type": "text", "text": full}),
+        result_event(full),
+    ], partial=True)
+    seen = []
+    result = asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=repo, on_activity=seen.append))
+    assert result.text == full
+    assert [a.value for a in kinds(seen, "file")] == ["app/x.py"]
+    assert len(kinds(seen, "generating")) == 1
+    assert not any("print(1)" in a.value for a in seen)
+    argv = json.loads((tmp_path / "argv.json").read_text(encoding="utf-8"))
+    assert "--include-partial-messages" in argv
+
+
+def test_rc_diferente_de_zero_mantem_a_mensagem_para_o_retry(monkeypatch, tmp_path):
+    repo = fake_cli(monkeypatch, tmp_path, [{"err": "Error: rate limit reached\n"}, {"exit": 2}])
+    with pytest.raises(RuntimeError) as err:
+        asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=repo))
+    assert str(err.value).startswith("CLI do Claude falhou (rc=2)")
+    assert "rate limit" in str(err.value) and is_quota_error(str(err.value))
+
+
+def test_rc_zero_sem_resultado_nao_e_json_valido(monkeypatch, tmp_path):
+    repo = fake_cli(monkeypatch, tmp_path, [out({"type": "system", "subtype": "init"})])
+    with pytest.raises(RuntimeError, match="não é JSON válido"):
+        asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=repo))
+
+
+def test_resultado_com_erro(monkeypatch, tmp_path):
+    repo = fake_cli(monkeypatch, tmp_path, [
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "boom"}),
+    ])
+    with pytest.raises(RuntimeError, match="retornou erro: boom"):
+        asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=repo))
+
+
+def test_cancelar_encerra_o_cli(monkeypatch, tmp_path):
+    repo = fake_cli(monkeypatch, tmp_path, [
+        out({"type": "system", "subtype": "init"}),
+        {"pid_file": "pid"},
+        {"sleep": 60},
+    ])
+    pid_file = repo / "pid"
+
+    async def main():
+        task = asyncio.create_task(REAL_RUN_AGENT("default", "s", "u", workspace=repo))
+        for _ in range(1000):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            await asyncio.sleep(0.01)
+        pid = int(pid_file.read_text())
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        for _ in range(250):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            await asyncio.sleep(0.02)
+        raise AssertionError("o CLI continuou rodando depois do cancelamento")
+    asyncio.run(main())
+
+
+def test_callback_com_erro_nao_derruba_o_agente(monkeypatch, tmp_path):
+    repo = fake_cli(monkeypatch, tmp_path, [
+        assistant(tool("Read", file_path="app/x.py")),
+        result_event("ok"),
+    ])
+
+    def boom(act):
+        raise ValueError("callback quebrado")
+    result = asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=repo, on_activity=boom))
+    assert result.text == "ok" and result.total_tokens == 30
+
+
+# ── parser do stream ──
+@pytest.mark.parametrize("raw", [b"", b"   \n", b"nao json", b"[1, 2]", b"\xff\xfe", "42", b'"texto"'])
+def test_parse_line_ignora_linhas_invalidas(raw):
+    assert stream.parse_line(raw) is None
+
+
+def test_parse_line_aceita_bytes_e_str():
+    assert stream.parse_line(b'{"type": "x"}\n') == {"type": "x"}
+    assert stream.parse_line('  {"type": "y"}  ') == {"type": "y"}
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "assistant"},
+    {"type": "assistant", "message": None},
+    {"type": "assistant", "message": {"content": "texto"}},
+    {"type": "assistant", "message": {"content": [
+        None, 1, {"type": "tool_use"}, {"type": "tool_use", "name": "Read", "input": "x"},
+        {"type": "tool_use", "name": "Read", "input": {"file_path": 3}},
+        {"type": "tool_use", "name": "Grep", "input": {"path": "app"}},
+        {"type": "text", "text": None}, {"type": "text", "text": "   "}]}},
+    {"type": "stream_event"},
+    {"type": "stream_event", "event": []},
+    {"type": "stream_event", "event": {"type": "content_block_delta", "delta": None}},
+    {"type": "stream_event", "event": {"type": "content_block_delta",
+                                       "delta": {"type": "text_delta", "text": 5}}},
+    {"type": "stream_event", "event": {"type": "content_block_delta",
+                                       "delta": {"type": "input_json_delta", "partial_json": "{"}}},
+    {"type": "stream_event", "event": {"type": "content_block_start", "content_block": None}},
+    {"type": "system", "subtype": "init"},
+    {"type": "user", "message": {"content": [{"type": "tool_result"}]}},
+    {"type": "desconhecido"},
+    {"type": 7},
+])
+def test_feed_tolera_campos_ausentes_e_tipos_errados(event):
+    parser = stream.StreamParser()
+    assert [a.kind for a in parser.feed(event)] == ["event"]
+    assert parser.result is None
+
+
+def test_feed_ignora_o_que_nao_e_dict():
+    assert stream.StreamParser().feed(["x"]) == []
+
+
+def test_texto_curto_vira_mensagem_resumida():
+    parser = stream.StreamParser()
+    acts = parser.feed({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "Vou   ler\n o projeto"}]}})
+    assert [(a.kind, a.value) for a in acts] == [("event", ""), ("text", "Vou ler o projeto")]
+    long = parser.feed({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "palavra " * 45}]}})[1]
+    assert long.kind == "text" and len(long.value) == 161 and long.value.endswith("…")
+
+
+def test_json_sem_type_vira_resultado():
+    parser = stream.StreamParser()
+    parser.feed({"subtype": "success", "result": "x"})
+    assert parser.result == {"subtype": "success", "result": "x"}
+
+
+def test_caminhos_com_escape_e_repetidos_saem_uma_vez():
+    parser = stream.StreamParser()
+    text = '```json\n{"files": [{"path": "app/caf\\u00e9.py"}, {"path": "app/caf\\u00e9.py"}]}\n```'
+    acts = parser.feed({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+    assert [(a.kind, a.value) for a in acts] == [("event", ""), ("generating", ""), ("file", "app/café.py")]
 
 
 # ── JSON da resposta ──

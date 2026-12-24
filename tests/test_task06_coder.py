@@ -1,9 +1,15 @@
-"""Task-06 (Coder): contrato, gravação segura e diff."""
+"""Task-06 (Coder): contrato, gravação segura, diff e acompanhamento ao vivo."""
 import asyncio
 
 import pytest
 
-from app.models import LogLevel, StepStatus
+import app.config as app_config
+import app.pipeline.agents.base as base
+from app import database
+from app.models import LogLevel, RunStatus, StepStatus
+from app.pipeline import lifecycle
+from app.pipeline.agents.prompting import ActivityReporter
+from app.pipeline.agents.stream import Activity
 from app.pipeline.engine import PipelineEngine
 from tests.conftest import coder_answer, git, make_ctx
 
@@ -15,6 +21,26 @@ def run(ctx):
 
 def with_files(*files):
     return {**coder_answer(""), "files": list(files)}
+
+
+async def until(condition, message="condição não atingida", timeout=5.0):
+    for _ in range(int(timeout / 0.01)):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(message)
+
+
+def is_coder(system):
+    return "você é o **coder**" in system.lower()
+
+
+def summary_of(logs):
+    return [line for line in logs if line.msg.startswith("Resumo:")]
+
+
+def saved_logs(ctx, step_id="s7"):
+    return [log for log in database.get_run_full(ctx.run.task_id)["logs"] if log["step_id"] == step_id]
 
 
 def test_coder_output_contract():
@@ -78,3 +104,194 @@ def test_segunda_tentativa_recebe_erros_e_codigo_entregue(agents, monkeypatch):
 def ctx_origin(ctx):
     from app import config
     return config.WORKSPACES_DIR.parent / "origin.git"
+
+
+# ── acompanhamento ao vivo ──
+def test_coder_registra_atividade_escapada(agents):
+    agents.activity["coder"] = lambda workspace: [
+        Activity("read", f"{workspace}/app/__init__.py"),
+        Activity("search", "<script>x</script>", tool="Grep"),
+        Activity("text", "Vou conferir o módulo de auth"),
+        Activity("generating"),
+        Activity("file", "app/auth.py"),
+    ]
+    ctx = run(make_ctx())
+    step = ctx.run.step("s7")
+    text = "\n".join(line.msg for line in step.logs)
+
+    assert ctx.run.status == RunStatus.DONE
+    assert 'Lendo <span class="file">app/__init__.py</span>' in text
+    assert str(ctx.workspace) not in text
+    assert "&lt;script&gt;" in text and "<script>" not in text
+    assert "Agente: Vou conferir o módulo de auth" in text
+    assert "Leitura concluída — gerando o código (1 leituras, 1 buscas)" in text
+    assert 'Gerado: <span class="file">app/auth.py</span>' in text
+    (summary,) = summary_of(step.logs)
+    assert summary.level == LogLevel.OK
+    for part in ("1 leituras (0 repetidas)", "1 buscas", "300 tokens", "2 arquivo(s) entregue(s)"):
+        assert part in summary.msg
+    assert "agent_live" not in step.extra
+    assert agents.activity_calls == ["coder"]                 # Analyst, Planner e Reviewer sem callback
+
+
+def test_leituras_repetidas_sao_agrupadas(agents):
+    agents.activity["coder"] = [Activity("read", f"app/m{i % 40}.py") for i in range(300)]
+    ctx = run(make_ctx())
+    logs = ctx.run.step("s7").logs
+    assert len(logs) < 80
+    assert sum(line.msg.startswith("Lendo ") for line in logs) == 8   # 40 arquivos, 5 por linha
+    (summary,) = summary_of(logs)
+    assert "300 leituras (260 repetidas)" in summary.msg
+
+
+def test_registros_alem_do_teto_vao_para_o_resumo():
+    ctx = make_ctx()
+
+    async def main():
+        reporter = ActivityReporter(ctx, "s7", idle_warn_s=0, max_lines=3)
+        reporter.start()
+        for i in range(10):
+            reporter.on_activity(Activity("search", f"termo{i}", tool="Grep"))
+        reporter.finish("erro")
+        reporter.finish("ok", 1)                                   # idempotente
+    asyncio.run(main())
+
+    logs = ctx.run.step("s7").logs
+    assert sum(line.msg.startswith("Buscando") for line in logs) == 3
+    assert sum("Muitas atividades" in line.msg for line in logs) == 1
+    (summary,) = summary_of(logs)
+    assert summary.level == LogLevel.ERR
+    for part in ("10 buscas", "— tokens", "nenhum arquivo entregue", "7 registros agrupados"):
+        assert part in summary.msg
+
+
+def test_estado_ao_vivo_com_throttling(monkeypatch):
+    ctx = make_ctx()
+    pushes = []
+    emit_step = ctx.emit_step
+
+    def spy(step):
+        if step.id == "s7" and "agent_live" in step.extra:
+            pushes.append(dict(step.extra["agent_live"]))
+        emit_step(step)
+    monkeypatch.setattr(ctx, "emit_step", spy)
+    now = [1000.0]
+
+    async def main():
+        reporter = ActivityReporter(ctx, "s7", idle_warn_s=0, clock=lambda: now[0])
+        reporter.start()
+        for _ in range(100):
+            reporter.on_activity(Activity("event"))
+        assert len(pushes) <= 2
+        before = len(pushes)
+        reporter.on_activity(Activity("generating"))
+        assert len(pushes) == before + 1 and pushes[-1]["phase"] == "generating"
+        assert ctx.run.step("s7").extra["agent_live"]["phase"] == "generating"
+        now[0] += 5
+        reporter.on_activity(Activity("event"))
+        assert len(pushes) == before + 2 and pushes[-1]["last_activity_at"] == 1005.0
+        reporter.finish("ok", 1)
+    asyncio.run(main())
+    assert "agent_live" not in ctx.run.step("s7").extra
+
+
+def test_atividade_depois_do_aviso_retoma():
+    ctx = make_ctx()
+    now = [0.0]
+
+    async def main():
+        reporter = ActivityReporter(ctx, "s7", idle_warn_s=10, clock=lambda: now[0])
+        reporter.start()
+        now[0] = 11
+        reporter._check_idle()
+        reporter._check_idle()
+        assert reporter.idle and ctx.run.step("s7").extra["agent_live"]["idle"] is True
+        reporter.on_activity(Activity("event"))
+        assert not reporter.idle and ctx.run.step("s7").extra["agent_live"]["idle"] is False
+        reporter.finish("ok", 1)
+    asyncio.run(main())
+    msgs = [line.msg for line in ctx.run.step("s7").logs]
+    assert sum("Sem atividade do agente há 11s" in m for m in msgs) == 1
+    assert "Atividade retomada" in msgs
+
+
+def test_aviso_de_inatividade_so_informa(monkeypatch):
+    monkeypatch.setattr(app_config.settings, "agent_idle_warn_s", 0.05)
+    original = base.run_agent_async
+    state = {}
+
+    async def coder_parado(*args, **kwargs):
+        if is_coder(args[1]):
+            await state["release"].wait()
+        return await original(*args, **kwargs)
+    monkeypatch.setattr(base, "run_agent_async", coder_parado)
+
+    async def main():
+        state["release"] = asyncio.Event()
+        ctx = make_ctx()
+        step = ctx.run.step("s7")
+        lifecycle.start(ctx)
+        await until(lambda: any("Sem atividade" in line.msg for line in step.logs), "sem aviso")
+        assert step.status == StepStatus.RUNNING
+        assert step.extra["agent_live"]["idle"] is True
+        await asyncio.sleep(0.7)                                   # outra volta do vigia
+        warns = [line for line in step.logs if "Sem atividade" in line.msg]
+        assert len(warns) == 1 and warns[0].level == LogLevel.WARN
+        assert "a execução continua" in warns[0].msg
+        assert step.status == StepStatus.RUNNING and not ctx.task.done()
+        state["release"].set()
+        await ctx.task
+        assert ctx.run.status == RunStatus.DONE
+        assert "agent_live" not in step.extra
+    asyncio.run(main())
+
+
+def test_interromper_preserva_logs_e_resumo(monkeypatch):
+    original = base.run_agent_async
+    state = {}
+
+    async def coder_lento(*args, **kwargs):
+        if is_coder(args[1]):
+            on_activity = kwargs["on_activity"]
+            on_activity(Activity("read", "app/__init__.py"))
+            on_activity(Activity("search", "verify_token", tool="Grep"))
+            await state["never"].wait()
+        return await original(*args, **kwargs)
+    monkeypatch.setattr(base, "run_agent_async", coder_lento)
+
+    async def main():
+        state["never"] = asyncio.Event()
+        ctx = make_ctx()
+        step = ctx.run.step("s7")
+        lifecycle.start(ctx)
+        await until(lambda: any(line.msg.startswith("Buscando") for line in step.logs))
+        assert ctx.request_stop()
+        await ctx.task
+        return ctx
+    ctx = asyncio.run(main())
+
+    step = ctx.run.step("s7")
+    assert ctx.failed_step().id == "s7"
+    for msgs in ([line.msg for line in step.logs], [log["msg"] for log in saved_logs(ctx)]):
+        assert 'Lendo <span class="file">app/__init__.py</span>' in msgs
+        assert any(m.startswith("Buscando (Grep)") for m in msgs)
+        assert any(m.startswith("Resumo:") and "nenhum arquivo entregue" in m for m in msgs)
+    (summary,) = summary_of(step.logs)
+    assert summary.level == LogLevel.WARN
+    assert any(log["msg"].startswith("Resumo:") and log["level"] == "WARN" for log in saved_logs(ctx))
+    assert "agent_live" not in step.extra
+
+
+def test_relancamento_pelo_reviewer_mantem_logs(agents):
+    agents.sequence("reviewer", {"complete": False, "gaps": ["falta validar expiração"]}, {"complete": True})
+    ctx = run(make_ctx())
+    msgs = [line.msg for line in ctx.run.step("s7").logs]
+
+    assert ctx.run.status == RunStatus.DONE
+    assert sum(m.startswith("Agente iniciado") for m in msgs) == 2
+    assert sum(m.startswith("Resumo:") for m in msgs) == 2
+    assert "──── Nova execução do Coder (#2, tentativa 2) ────" in msgs
+    assert msgs.index("──── Nova execução do Coder (#2, tentativa 2) ────") > msgs.index(
+        next(m for m in msgs if m.startswith("Resumo:")))
+    assert [log["msg"] for log in saved_logs(ctx)] == msgs
+    assert ctx.run.step("s7").extra.get("executions") == 2

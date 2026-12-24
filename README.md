@@ -141,6 +141,7 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 | `ESTEIRA_MAX_CONCURRENT_RUNS` | `3` | Runs executando ao mesmo tempo (`0` = sem limite). |
 | `ESTEIRA_RUN_RETENTION_DAYS` | `30` | Dias para manter tarefas encerradas, com arquivos e imagem Docker (`0` = para sempre). A limpeza roda ao subir o servidor e uma vez por dia. |
 | `ESTEIRA_DB_PATH` | `data/esteira.db` | Caminho do banco SQLite. |
+| `ESTEIRA_AGENT_IDLE_WARN_S` | `180` | Segundos sem atividade do agente até a etapa mostrar 'sem atividade'. Só avisa e não interrompe (`0` = sem aviso). |
 
 **Retry:**
 
@@ -149,6 +150,12 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 | `ESTEIRA_MAX_RETRIES` | `3` | Máximo de tentativas em erros transientes (LLM e git). |
 | `ESTEIRA_RETRY_WAIT_S` | `60` | Espera (s) entre tentativas por quota/rate-limit do LLM. |
 | `ESTEIRA_RETRY_GIT_WAIT_S` | `10` | Espera (s) entre tentativas por erro de rede (git/gh). |
+
+**Acompanhamento do Coder:** na etapa **Implementação (Coder)**, o card mostra ao vivo o
+tempo em execução, o tempo desde a última atividade e o estado (`lendo o projeto`,
+`gerando o código` ou `sem atividade`). Os logs registram os arquivos lidos, as buscas, os
+arquivos já gerados e um resumo no fim. **Tentar de novo** (e o relançamento pelo Reviewer)
+mantém os logs das execuções anteriores, separados por uma linha `Nova execução do Coder`.
 
 ---
 

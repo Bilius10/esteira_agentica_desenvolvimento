@@ -12,7 +12,7 @@ from app.events import global_bus
 from app.models import RunStatus, StepStatus
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS
-from tests.conftest import make_ctx, pr_info
+from tests.conftest import coder_answer, make_ctx, pr_info
 
 
 async def until(condition, message="condição não atingida"):
@@ -195,6 +195,30 @@ def test_retry_so_vale_para_run_em_erro():
     asyncio.run(main())
 
 
+def test_tentar_de_novo_preserva_os_logs_do_coder(agents):
+    agents.sequence("coder", RuntimeError("caiu"), coder_answer)
+
+    async def main():
+        ctx = make_ctx()
+        lifecycle.start(ctx)
+        await ctx.task
+        assert ctx.failed_step().id == "s7"
+        lifecycle.retry(ctx)
+        await ctx.task
+        return ctx
+    ctx = asyncio.run(main())
+
+    assert ctx.run.status == RunStatus.DONE
+    memory = [line.msg for line in ctx.run.step("s7").logs]
+    saved = [log["msg"] for log in database.get_run_full(ctx.run.task_id)["logs"] if log["step_id"] == "s7"]
+    for msgs in (memory, saved):
+        failure = next(i for i, m in enumerate(msgs) if "Falha no Coder (caiu)" in m)
+        separator = next(i for i, m in enumerate(msgs) if "Nova execução do Coder" in m)
+        assert failure < separator
+    assert "──── Nova execução do Coder (#2, tentativa 1) ────" in memory
+    assert saved == memory
+
+
 # ── reinício do servidor ──
 def test_tarefa_do_backlog_sobrevive_ao_reinicio():
     async def main():
@@ -276,6 +300,20 @@ def test_etapa_refeita_descarta_os_logs_antigos_no_banco():
     row = database.get_run_full(ctx.run.task_id)
     assert row["logs"] == []
     assert row["steps"][0]["extra"] == {} and row["steps"][0]["status"] == "pending"
+
+
+def test_reset_step_com_keep_logs_mantem_o_banco():
+    ctx = make_ctx()
+    ctx.log("s7", "INFO", "execução anterior")
+    ctx.set_extra("s7", {"executions": 1, "x": 1})
+    ctx.reset_step("s7", keep_logs=True)
+    row = database.get_run_full(ctx.run.task_id)
+    assert [log["msg"] for log in row["logs"] if log["step_id"] == "s7"] == ["execução anterior"]
+    saved = next(s for s in row["steps"] if s["step_id"] == "s7")
+    assert saved["extra"] == {"executions": 1} and saved["status"] == "pending"
+    step = ctx.run.step("s7")
+    assert [line.msg for line in step.logs] == ["execução anterior"]
+    assert step.extra == {"executions": 1} and step.status == StepStatus.PENDING
 
 
 # ── excluir e retenção ──

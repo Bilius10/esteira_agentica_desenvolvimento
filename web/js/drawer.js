@@ -12,6 +12,10 @@ const STATUS_ICON = { pending: '\u2015', waiting: '\u23F8', done: '\u2713', erro
 const STATUS_LABEL = { idle: 'não iniciada', running: 'em execução', waiting: 'aguardando aprovação', done: 'concluída', error: 'erro' };
 const TYPE_LABEL = { agent: 'Agente', ui: 'UI', process: 'Processo' };
 
+/* Estado do agente na linha ao vivo do card (step.extra.agent_live). */
+const LIVE_STATE = { reading: 'lendo o projeto', generating: 'gerando o código' };
+const IDLE_STATE = 'sem atividade';
+
 const KANBAN_PHASES = [
   { title: 'Backlog', steps: ['s1'] },
   { title: 'Ambiente', steps: ['s6', 's6b'] },
@@ -338,6 +342,7 @@ function renderStep(step) {
       <div class="step-card-info">
         <div class="step-card-title ${status === 'pending' ? 'pending' : ''}">${escapeHtml(step.title)}</div>
         <div class="step-card-sub">${escapeHtml(step.desc || '')}</div>
+        ${liveLine(step, status)}
       </div>
       <div class="step-card-right">
         ${extra.checkpoint ? '<button type="button" class="btn-plan" data-open-plan>Abrir plano</button>' : ''}
@@ -365,6 +370,40 @@ function stepTime(step) {
   return Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
 }
 
+/* ── Linha ao vivo do agente (step.extra.agent_live) ── */
+/** Estado calculado no navegador: vira "sem atividade" sem esperar o servidor. */
+function liveState(live) {
+  const quiet = Date.now() / 1000 - (live.last_activity_at || 0);
+  if (live.idle || (live.idle_warn_s > 0 && quiet >= live.idle_warn_s)) return IDLE_STATE;
+  return LIVE_STATE[live.phase] || 'em execução';
+}
+
+function liveTimes(live) {
+  return `em execução ${formatElapsed(live.started_at)} · última atividade há ${formatElapsed(live.last_activity_at)}`;
+}
+
+/** Só o estado é anunciado pelo leitor de tela; os segundos mudam sem anúncio. */
+function liveLine(step, status) {
+  const live = step.extra.agent_live;
+  if (status !== 'running' || !live) return '';
+  const state = liveState(live);
+  return `<div class="step-live ${state === IDLE_STATE ? 'idle' : ''}" role="status">`
+    + `<span class="step-live-times" aria-live="off">${escapeHtml(liveTimes(live))}</span> · `
+    + `<span class="step-live-state" aria-live="polite">${escapeHtml(state)}</span></div>`;
+}
+
+function updateLiveLine(step) {
+  const box = $(`.step-card[data-step="${step.id}"] .step-live`);
+  if (!box) return;
+  const live = step.extra.agent_live;
+  box.querySelector('.step-live-times').textContent = liveTimes(live);
+  const state = liveState(live);
+  const stateEl = box.querySelector('.step-live-state');
+  if (stateEl.textContent === state) return;
+  stateEl.textContent = state;
+  box.classList.toggle('idle', state === IDLE_STATE);
+}
+
 function onStepsClick(e) {
   if (e.target.closest('[data-open-plan]')) {
     showPlan();
@@ -386,6 +425,7 @@ function tick() {
     if (step.status !== 'running' && step.status !== 'waiting') continue;
     const el = $(`.step-card[data-step="${step.id}"] .step-time`);
     if (el) el.textContent = stepTime(step);
+    if (step.status === 'running' && step.extra && step.extra.agent_live) updateLiveLine(step);
   }
 }
 
