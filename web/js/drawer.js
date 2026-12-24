@@ -194,6 +194,18 @@ function runIncomplete() {
   return Boolean(_run.needs_completion ?? _run.outputs['task_input.json']?.needs_completion);
 }
 
+/** Issue de origem fechada depois do merge (só quando confirmado) ou o aviso de falha. */
+function issueCloseHtml() {
+  const info = _run.outputs['issue_close.json'] || {};
+  const closed = _run.issue_closed ?? Boolean(info.closed || info.already_closed);
+  const error = _run.issue_close_error ?? info.error ?? '';
+  if (closed) return '<span class="issue-close-status ok">Issue fechada no GitHub</span>';
+  if (error) {
+    return `<span class="issue-close-status warn" role="status">Não foi possível fechar a issue: ${escapeHtml(String(error))}</span>`;
+  }
+  return '';
+}
+
 /* ── Cabeçalho e ações ── */
 function runStatus() {
   if (_run.queued) return ['idle', 'na fila, aguardando vaga'];
@@ -211,6 +223,7 @@ function renderHeader() {
       <span id="detailElapsed">${runElapsed()}</span>
       <span>${escapeHtml(repoShortName(_run.repo_url))}</span>
       ${issueBadgesHtml(runIssue())}
+      ${issueCloseHtml()}
     </div>`;
 }
 

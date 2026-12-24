@@ -164,6 +164,7 @@ def test_init_db_em_banco_antigo_acrescenta_repo_issues_sem_perder_dados(tmp_pat
     assert row["title"] == "Antiga"
     [listed] = database.list_runs()
     assert listed["issue"] is None and listed["needs_completion"] is False
+    assert listed["issue_closed"] is False
 
 
 def test_save_and_get_run():
@@ -478,6 +479,37 @@ def test_list_runs_expoe_issue_e_needs_completion():
     assert imported["issue"]["url"] == "https://github.com/Acme/Api/issues/12"
     assert imported["issue"]["labels"] == ["bug"]
     assert "issue_json" not in imported
+
+
+# ── fechamento da issue de origem ──
+def test_list_runs_expoe_issue_closed():
+    cases = {
+        "fechada": ({"issue_close.json": {"closed": True}}, True),
+        "ja-fechada": ({"issue_close.json": {"already_closed": True}}, True),
+        "falhou": ({"issue_close.json": {"closed": False, "error": "x"}}, False),
+        "sem-artefato": ({}, False),
+    }
+    for task_id, (outputs, _) in cases.items():
+        database.save_run(_make_run(task_id=task_id, status=RunStatus.DONE, phase="concluida"))
+        database.update_run_outputs(task_id, outputs)
+
+    rows = {r["id"]: r["issue_closed"] for r in database.list_runs()}
+    assert rows == {task_id: expected for task_id, (_, expected) in cases.items()}
+    assert all(type(value) is bool for value in rows.values())
+
+
+def test_issue_close_fields():
+    off = {"issue_closed": False, "issue_close_error": ""}
+    assert database.issue_close_fields(None) == off
+    assert database.issue_close_fields({}) == off
+    assert database.issue_close_fields({"issue_close.json": "inválido"}) == off
+    assert database.issue_close_fields({"issue_close.json": {"closed": True}}) == {
+        "issue_closed": True, "issue_close_error": ""}
+    assert database.issue_close_fields({"issue_close.json": {"already_closed": True}}) == {
+        "issue_closed": True, "issue_close_error": ""}
+    assert database.issue_close_fields(
+        {"issue_close.json": {"closed": False, "error": "HTTP 502"}}) == {
+        "issue_closed": False, "issue_close_error": "HTTP 502"}
 
 
 # ── busca de issues novas ──

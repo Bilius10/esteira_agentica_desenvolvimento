@@ -304,6 +304,7 @@ body {
 }
 .card-substep-label.attention { color: var(--yellow); }
 .card-substep-label.error { color: var(--warn); }
+.card-substep-label.ok { color: var(--accent2); }
 
 .card-footer {
   display: flex;

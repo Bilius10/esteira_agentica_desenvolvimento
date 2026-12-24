@@ -231,6 +231,7 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
     task_input = row.get("task_input") or {}
     row["issue"] = task_input.get("issue")
     row["needs_completion"] = bool(task_input.get("needs_completion"))
+    row.update(database.issue_close_fields(row.get("outputs")))
     return JSONResponse(row)
 
 

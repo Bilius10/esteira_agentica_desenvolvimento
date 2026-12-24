@@ -228,6 +228,7 @@ class RunContext:
             "failed_step": failed.title if failed else "",
             "issue": issue.model_dump() if issue else None,
             "needs_completion": self.task_input.needs_completion,
+            **database.issue_close_fields(r.outputs),
         }
 
     def failed_step(self) -> Optional[StepState]:

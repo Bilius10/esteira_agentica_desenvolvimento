@@ -1,4 +1,5 @@
-"""Operações GitHub via gh CLI: consultar repositórios e issues, abrir PR, ler CI, reviews e comentários."""
+"""Operações GitHub via gh CLI: consultar repositórios e issues, abrir PR, ler CI, reviews e
+comentários e fechar a issue de origem depois do merge."""
 from __future__ import annotations
 
 import asyncio
@@ -170,6 +171,41 @@ def pr_number_from_url(url: str) -> int:
 def merge_pr(repo: Path, pr_number: int) -> tuple[bool, str]:
     """Mescla o PR via gh (merge commit). Retorna (ok, saída/erro)."""
     code, out = _gh(repo, "pr", "merge", str(pr_number), "--merge")
+    return code == 0, out.strip()
+
+
+# ──────────────────────────── issue de origem ────────────────────────────
+def default_branch(repo: Path) -> Optional[str]:
+    """Nome da branch padrão do repositório no GitHub. None se a consulta falhar."""
+    code, out = _gh(repo, "repo", "view", "--json", "defaultBranchRef",
+                    "--jq", ".defaultBranchRef.name")
+    name = (out or "").strip()
+    if code != 0 or not name:
+        return None
+    return name
+
+
+def issue_state(repo: Path, number: int) -> Optional[str]:
+    """Estado da issue no GitHub (``OPEN`` ou ``CLOSED``). None se a consulta falhar."""
+    code, out = _gh(repo, "issue", "view", str(number), "--json", "state")
+    if code != 0:
+        return None
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    state = data.get("state") if isinstance(data, dict) else None
+    if not isinstance(state, str) or not state.strip():
+        return None
+    return state.strip().upper()
+
+
+def close_issue(repo: Path, number: int, comment: str = "") -> tuple[bool, str]:
+    """Fecha a issue, com um comentário quando ``comment`` não é vazio. Retorna (ok, saída)."""
+    args = ["issue", "close", str(number)]
+    if comment:
+        args += ["--comment", comment]
+    code, out = _gh(repo, *args)
     return code == 0, out.strip()
 
 

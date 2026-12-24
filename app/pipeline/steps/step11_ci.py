@@ -7,10 +7,18 @@ vaga de execução:
   (GOTO s2), que atualiza a análise anterior em vez de recomeçar. Vale também para pedidos
   feitos com a run parada ou com o CI vermelho.
 * **CI vermelho** sem pedido → a run para com erro.
-* **APPROVED** ou **MERGED** → segue para a Concluída.
+* **APPROVED** ou **MERGED** → segue para a Concluída. O MERGED grava a marca
+  ``_pr_merged``, que sobrevive a um restart e evita um merge repetido.
 * **CLOSED** sem merge → a run para com erro e mantém o workspace.
 
 A **Concluída** (s13) encerra a entrega; com ``ESTEIRA_AUTO_MERGE=1`` mescla o PR.
+
+Quando a tarefa veio de uma issue do GitHub (``TaskInput.issue``), a Concluída fecha a
+issue de origem com um comentário citando o PR, **só com o merge confirmado**: o merge
+feito pelo usuário e visto pela Validação, ou o auto-merge bem-sucedido. Nunca com o PR só
+aprovado (sem merge), com o PR fechado sem merge ou com erro. O resultado fica em
+``issue_close.json``. Uma falha do gh vira aviso e a tarefa conclui mesmo assim; o
+estado da issue é consultado antes, para não comentar de novo nem fechar duas vezes.
 """
 from __future__ import annotations
 
@@ -18,6 +26,7 @@ import asyncio
 import json
 from typing import Optional
 
+from app import database
 from app.config import settings
 from app.models import CiResult, LogLevel, StepStatus
 from app.pipeline import pr_feedback
@@ -31,6 +40,9 @@ FAILURES_TO_WARN = 3
 
 # Etapas refeitas quando o PR pede ajuste (clone e Docker são reaproveitados).
 REWORK_STEPS = ["s2", "s3", "s4", "s5", "s7", "s8", "s9", "s10", "s11", "s12"]
+
+# Marca gravada em ``run.outputs`` quando o merge do PR foi confirmado.
+PR_MERGED_MARK = "_pr_merged"
 
 
 def _fail(ctx: RunContext, message: str) -> str:
@@ -129,6 +141,7 @@ async def _react(ctx: RunContext, pr: dict, info: Optional[dict]) -> Optional[st
         return None
     if info["state"] == "MERGED":
         ctx.log("s12", LogLevel.OK, "PR mesclado.")
+        ctx.set_output(PR_MERGED_MARK, True)
         ctx.set_status("s12", StepStatus.DONE)
         return CONTINUE
     if info["state"] == "CLOSED":
@@ -192,20 +205,89 @@ async def validar_pr(ctx: RunContext) -> Optional[str]:
     return await _wait_review(ctx, pr)
 
 
+# ──────────────────────────── issue de origem ────────────────────────────
+def _close_comment(pr: dict) -> str:
+    return f"Fechada pela esteira: PR #{pr.get('pr_number', 0)} mesclado ({pr.get('pr_url', '')})."
+
+
+async def close_source_issue(ctx: RunContext, pr: dict) -> Optional[dict]:
+    """Fecha a issue de origem depois do merge confirmado. Idempotente.
+
+    Tarefa manual: devolve None sem chamar o gh. Artefato anterior com o fechamento
+    confirmado: devolve o artefato sem chamar o gh. Fora isso, consulta o estado da issue
+    (já fechada = nada é comentado) e fecha com um comentário citando o PR. Depois de uma
+    tentativa que falhou, fecha sem comentário, para não comentar duas vezes. Uma falha só
+    gera aviso; o resultado fica sempre em ``issue_close.json``.
+    """
+    issue = ctx.task_input.issue
+    if issue is None:
+        return None
+    number = issue.number
+    previous = ctx.run.outputs.get(database.ISSUE_CLOSE_OUTPUT)
+    previous = previous if isinstance(previous, dict) else {}
+    if previous.get("closed") or previous.get("already_closed"):
+        ctx.log("s13", LogLevel.INFO, f"Issue #{number} já registrada como fechada")
+        return previous
+
+    result = {
+        "task_id": ctx.run.task_id, "issue_number": number,
+        "pr_url": pr.get("pr_url", ""), "pr_number": pr.get("pr_number", 0),
+        "closed": False, "already_closed": False, "error": "",
+        "attempted": bool(previous.get("attempted")),
+    }
+    workspace = ctx.workspace
+    if workspace is None:
+        result["error"] = "o repositório clonado desta tarefa não existe mais"
+        ctx.log("s13", LogLevel.WARN, f"Não foi possível fechar a issue #{number}: {result['error']}")
+    else:
+        state = await offload(github.issue_state, workspace, number)
+        if state is None:
+            result["error"] = "não foi possível consultar a issue no GitHub"
+            ctx.log("s13", LogLevel.WARN, f"Não foi possível fechar a issue #{number}: {result['error']}")
+        elif state == "CLOSED":
+            result["already_closed"] = True
+            ctx.log("s13", LogLevel.INFO, f"A issue #{number} já estava fechada no GitHub")
+        else:
+            failed_before = bool(previous.get("attempted") and previous.get("error"))
+            comment = "" if failed_before else _close_comment(pr)
+            suffix = f' --comment "{comment}"' if comment else ""
+            ctx.log("s13", LogLevel.INFO, f"$ gh issue close {number}{suffix}")
+            result["attempted"] = True
+            ok, out = await offload(github.close_issue, workspace, number, comment)
+            if ok:
+                result["closed"] = True
+                ctx.log("s13", LogLevel.OK, f"Issue #{number} fechada no GitHub")
+            else:
+                result["error"] = (out or "").strip()[:200] or "o gh não informou o motivo"
+                ctx.log("s13", LogLevel.WARN, f"Não foi possível fechar a issue #{number}: {result['error']}")
+
+    ctx.save_output(database.ISSUE_CLOSE_OUTPUT, result)
+    ctx.emit_run()
+    return result
+
+
 @register("s13")
 async def concluir(ctx: RunContext) -> Optional[str]:
     pr = ctx.run.outputs.get("pr_result.json")
     ctx.set_status("s13", StepStatus.RUNNING)
+    merged = bool(ctx.run.outputs.get(PR_MERGED_MARK))
 
-    if pr and settings.auto_merge and ctx.workspace is not None:
+    if pr and settings.auto_merge and merged:
+        ctx.log("s13", LogLevel.INFO, "PR já mesclado no GitHub")
+    elif pr and settings.auto_merge and ctx.workspace is not None:
         ctx.log("s13", LogLevel.INFO, f"$ gh pr merge {pr['pr_number']} --merge")
         ok, out = await offload(github.merge_pr, ctx.workspace, pr["pr_number"])
         if ok:
             ctx.log("s13", LogLevel.OK, "PR mesclado.")
+            merged = True
+            ctx.set_output(PR_MERGED_MARK, True)
         else:
             ctx.log("s13", LogLevel.WARN, f"Merge não realizado: {out[:200]}")
     elif pr:
         ctx.log("s13", LogLevel.INFO, f"PR: {pr.get('pr_url', '')}")
+
+    if pr and merged:
+        await close_source_issue(ctx, pr)
 
     ctx.log("s13", LogLevel.OK, "Entrega concluída.")
     ctx.set_status("s13", StepStatus.DONE)
