@@ -16,9 +16,10 @@ A saída do CLI é lida em tempo real (``--output-format stream-json --verbose``
 (``app/pipeline/llm/activity.py``), a mesma usada pelo loop do harness.
 
 A chamada devolve um ``AgentResult`` com o texto final e os tokens (os de entrada incluem
-os lidos do cache); as falhas saem como subclasses de ``ProviderError``
+os lidos e os gravados no cache); as falhas saem como subclasses de ``ProviderError``
 (``classify_cli_error``), com os tokens gastos (``add_usage``). A correção de formato do CLI
-é uma chamada nova, feita por ``call_agent`` (``handles_format_correction = False``).
+é uma chamada nova, feita por ``call_agent`` (``handles_format_correction = False``), e quem
+repete as falhas repetíveis também é ``call_agent`` (``handles_retries = False``).
 """
 from __future__ import annotations
 
@@ -347,12 +348,15 @@ def _result_from_stream(result: Optional[dict], stderr_head: str, stdout_head: s
     nesse caso o evento final só tem a última. As falhas saem tipadas (``classify_cli_error``)
     e levam os tokens gastos (``add_usage``).
 
-    A entrada soma os tokens normais e os lidos do cache (``cache_read_input_tokens``). Os de
-    gravação no cache (``cache_creation_input_tokens``) ficam de fora.
+    A entrada soma os tokens normais (``input_tokens``), os lidos do cache
+    (``cache_read_input_tokens``) e os gravados no cache (``cache_creation_input_tokens``),
+    também nos caminhos de erro.
     """
     usage = result.get("usage") if isinstance(result, dict) else None
     usage = usage if isinstance(usage, dict) else {}
-    input_tokens = _int(usage.get("input_tokens")) + _int(usage.get("cache_read_input_tokens"))
+    input_tokens = (_int(usage.get("input_tokens"))
+                    + _int(usage.get("cache_read_input_tokens"))
+                    + _int(usage.get("cache_creation_input_tokens")))
     output_tokens = _int(usage.get("output_tokens"))
     if returncode != 0:
         # Sem stderr, o texto do evento final costuma explicar a falha (ex.: quota): a
@@ -506,6 +510,9 @@ class ClaudeCliProvider(Provider):
     # Cada chamada do CLI é uma sessão nova: a correção de formato é uma chamada nova,
     # feita por call_agent (com a resposta anterior e o erro no prompt).
     handles_format_correction = False
+    # No CLI, quem repete as falhas repetíveis é call_agent (retry_agent_call em volta de
+    # provider.run): cada tentativa é uma sessão nova do CLI.
+    handles_retries = False
 
     async def run(self, request: AgentRequest,
                   on_activity: Optional[ActivityCallback] = None) -> AgentResult:

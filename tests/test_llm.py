@@ -265,6 +265,42 @@ def test_call_agent_repete_limite_temporario_e_registra_aviso(monkeypatch, tmp_p
     assert "(tentativa 1/3)" in warns[0].msg
 
 
+def test_claude_cli_continua_com_o_retry_do_call_agent(monkeypatch, tmp_path):
+    assert claude_cli.ClaudeCliProvider.handles_retries is False
+    assert llm_base.Provider.handles_retries is False
+    monkeypatch.setattr(app_config.settings, "retry_wait_s", 0)
+    monkeypatch.setattr(app_config.settings, "max_retries", 3)
+    outcomes = [RateLimitError("limite").add_usage(1, 1), llm_base.AgentResult('{"a": 1}', 4, 5)]
+    requests = []
+
+    async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity):
+        requests.append(user_message)
+        item = outcomes.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+    monkeypatch.setattr(claude_cli, "run_agent_async", fake_run)
+    provider = claude_cli.ClaudeCliProvider()
+    runs = []
+    original = provider.run
+
+    async def counted(request, on_activity=None):
+        runs.append(request)
+        return await original(request, on_activity)
+    monkeypatch.setattr(provider, "run", counted)
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", provider)
+    ctx = make_ctx()
+    ctx.workspace = tmp_path
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p")) == {"a": 1}
+    assert len(runs) == 2 and requests == ["p", "p"]
+    assert all(request.on_retry is None for request in runs)
+    warns = [line for line in ctx.run.step("s7").logs
+             if line.msg.startswith("Limite temporário ou falha passageira do provedor")]
+    assert len(warns) == 1 and warns[0].level == LogLevel.WARN
+    assert "(tentativa 1/3)" in warns[0].msg
+    assert ctx.run.tokens == 11
+
+
 # ── compatibilidade ──
 def test_reexportacoes_mantem_a_identidade():
     assert stream.Activity is llm_base.Activity
@@ -381,26 +417,32 @@ def test_erro_de_provedor_no_validador_sobe_sem_correcao(monkeypatch, tmp_path):
 
 
 # ── tokens ──
-def test_tokens_lidos_do_cache_contam_na_entrada():
+def test_tokens_de_cache_contam_na_entrada():
     result = claude_cli._result_from_stream(
         {"type": "result", "subtype": "success", "result": "x",
          "usage": {"input_tokens": 3, "cache_read_input_tokens": 40,
                    "cache_creation_input_tokens": 500, "output_tokens": 7}}, "", "", 0)
-    assert (result.input_tokens, result.output_tokens) == (43, 7)
+    assert (result.input_tokens, result.output_tokens) == (543, 7)
+    real = claude_cli._result_from_stream(
+        {"type": "result", "subtype": "success", "result": "x",
+         "usage": {"input_tokens": 2, "cache_creation_input_tokens": 2336,
+                   "cache_read_input_tokens": 649, "output_tokens": 5}}, "", "", 0)
+    assert real.input_tokens == 2987 and real.output_tokens == 5
 
 
 def test_erro_do_cli_leva_os_tokens_gastos():
-    usage = {"input_tokens": 2, "cache_read_input_tokens": 3, "output_tokens": 4}
+    usage = {"input_tokens": 2, "cache_read_input_tokens": 3,
+             "cache_creation_input_tokens": 10, "output_tokens": 4}
     with pytest.raises(NoCreditError) as err:
         claude_cli._result_from_stream(
             {"type": "result", "is_error": True, "result": "Credit balance is too low",
              "usage": usage}, "", "", 0)
-    assert (err.value.input_tokens, err.value.output_tokens) == (5, 4)
+    assert (err.value.input_tokens, err.value.output_tokens) == (15, 4)
     assert str(err.value) == "CLI do Claude retornou erro: Credit balance is too low"
     with pytest.raises(RateLimitError) as err:
         claude_cli._result_from_stream({"type": "result", "result": "rate limit", "usage": usage},
                                        "", "", 1)
-    assert (err.value.input_tokens, err.value.output_tokens) == (5, 4)
+    assert (err.value.input_tokens, err.value.output_tokens) == (15, 4)
 
 
 def test_tokens_de_uma_chamada_que_falhou_no_meio_sao_somados(monkeypatch, tmp_path):
@@ -440,6 +482,16 @@ def test_pedido_com_checagem_de_formato_continua_igual(tmp_path):
                                     on_format_correction=lambda n, error: None)
     assert checked == plain
     assert "format_check" not in repr(checked) and "on_format_correction" not in repr(checked)
+
+
+def test_pedido_com_on_retry_continua_igual(tmp_path):
+    plain = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                  workspace=tmp_path)
+    with_retry = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                       workspace=tmp_path, on_retry=lambda a, m, w: None)
+    assert with_retry == plain
+    assert "on_retry" not in repr(with_retry)
+    assert plain.on_retry is None
 
 
 def test_claude_cli_nao_corrige_na_mesma_conversa():

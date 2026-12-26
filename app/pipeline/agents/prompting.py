@@ -472,6 +472,12 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     chamada); senão (Claude por CLI), é uma chamada nova com o prompt original, a resposta
     anterior e o erro. Cada correção vai para o log da etapa como aviso, com escape.
 
+    Retry: quando o provedor declara ``handles_retries``, a repetição acontece por chamada ao
+    modelo, dentro do provedor, com a mesma política (``max_retries``, ``retry_wait_s`` e
+    ``retry_after``) e o mesmo aviso no log (por ``request.on_retry``); aqui não há outra
+    repetição, para as tentativas não se multiplicarem. Sem ``handles_retries`` (Claude por
+    CLI), ``provider.run`` inteiro é repetido por ``retry_agent_call``.
+
     Tokens: soma os de todas as chamadas, inclusive correções, tentativas repetidas pelo
     retry e chamadas que falharam no meio (``ProviderError.input_tokens``/``output_tokens``).
 
@@ -480,6 +486,7 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     """
     provider = registry.get_provider(registry.DEFAULT_CONNECTION)
     on_activity = activity.on_activity if activity is not None else None
+    handles_retries = bool(getattr(provider, "handles_retries", False))
 
     def account(input_tokens: int, output_tokens: int) -> None:
         total = max(0, int(input_tokens or 0)) + max(0, int(output_tokens or 0))
@@ -505,6 +512,11 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
                 f"Resposta fora do formato — pedindo correção ao agente "
                 f"({n}/{harness_loop.MAX_FORMAT_CORRECTIONS}): {esc(error)}")
 
+    def log_retry(a: int, m: int, w: float) -> None:
+        ctx.log(step_id, LogLevel.WARN,
+                f"Limite temporário ou falha passageira do provedor — aguardando {w:.0f}s "
+                f"(tentativa {a}/{m})")
+
     async def attempt(req: AgentRequest) -> AgentResult:
         try:
             result = await provider.run(req, on_activity=on_activity)
@@ -515,14 +527,15 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
         return result
 
     async def call(req: AgentRequest) -> AgentResult:
+        if handles_retries:
+            # O provedor repete sozinho só a chamada que falhou e leva os tokens das
+            # tentativas no resultado ou no erro: uma única contagem por provider.run.
+            return await attempt(req)
         return await retry_agent_call(
             lambda: attempt(req),
             max_attempts=settings.max_retries,
             wait_s=settings.retry_wait_s,
-            on_retry=lambda a, m, w: ctx.log(
-                step_id, LogLevel.WARN,
-                f"Limite temporário ou falha passageira do provedor — aguardando {w:.0f}s "
-                f"(tentativa {a}/{m})"),
+            on_retry=log_retry,
         )
 
     request = AgentRequest(
@@ -532,16 +545,20 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
         effort=ctx.task_input.effort,
         workspace=ctx.workspace,
     )
+    retry_fields = {"on_retry": log_retry} if handles_retries else {}
 
     if getattr(provider, "handles_format_correction", False):
         # Correção na mesma conversa, dentro da chamada do provedor.
         result = await call(dataclasses.replace(
-            request, format_check=check, on_format_correction=on_correction))
+            request, format_check=check, on_format_correction=on_correction, **retry_fields))
         try:
             return check(result.text)
         except FormatRejected as err:
             raise FormatNotDeliveredError(
                 harness_loop.format_not_delivered_message(str(err))) from err
+
+    if retry_fields:
+        request = dataclasses.replace(request, **retry_fields)
 
     # Correção com chamada nova (Claude por CLI).
     current = request

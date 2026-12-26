@@ -74,16 +74,21 @@ class StopReason(str, Enum):
 
 @dataclass(frozen=True)
 class Usage:
-    """Tokens de uma chamada. ``cache_read_tokens`` são os de entrada lidos do cache."""
+    """Tokens de uma chamada.
+
+    ``cache_read_tokens`` são os de entrada lidos do cache e ``cache_write_tokens`` os de
+    entrada gravados no cache. Os dois fazem parte da entrada (``input_total``).
+    """
 
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
     @property
     def input_total(self) -> int:
-        """Entrada total: a normal mais a lida do cache."""
-        return self.input_tokens + self.cache_read_tokens
+        """Entrada total: a normal mais a lida do cache mais a gravada no cache."""
+        return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
 
 
 @dataclass(frozen=True)
@@ -180,16 +185,22 @@ class ModelClient(ABC):
 
     @abstractmethod
     def stream(self, *, instructions: str, history: Sequence[Message],
-               tools: Sequence[ToolSpec], model: str,
-               effort: str) -> AsyncIterator[ModelEvent]:
+               tools: Sequence[ToolSpec], model: str, effort: str,
+               allow_tools: bool) -> AsyncIterator[ModelEvent]:
         """Uma chamada ao modelo, devolvida como stream de eventos neutros.
 
         Contrato:
 
-        * ``instructions`` são as instruções do agente, ``history`` as mensagens da conversa
+        * ``instructions`` são as instruções do agente e ``history`` as mensagens da conversa
           (que o cliente traduz para o formato do provedor, devolvendo o ``raw`` de cada
-          ``AssistantMessage`` sem alteração) e ``tools`` as ferramentas oferecidas (vazio =
-          nenhuma);
+          ``AssistantMessage`` sem alteração);
+        * ``tools`` é a lista de ferramentas da conversa. Ela é a MESMA em todas as chamadas
+          e nunca é esvaziada no meio: mudar a lista invalida o cache do provedor e o
+          raciocínio preservado das respostas anteriores;
+        * ``allow_tools=False`` quer dizer "não usar ferramentas nesta chamada". Cada cliente
+          traduz isso para o jeito do seu provedor (por exemplo, ``tool_choice``) sem tirar
+          as ferramentas da lista. Se o modelo ainda assim pedir uma ferramenta, o cliente
+          entrega o ``ToolCall`` normalmente e o loop decide o erro;
         * emite zero ou mais ``TextDelta``/``ToolCall`` e exatamente um ``StreamEnd`` no fim;
         * falhas saem como subclasses de ``ProviderError``, de preferência com
           ``add_usage`` do que já foi gasto na chamada;
@@ -220,6 +231,10 @@ class AgentRequest:
     usados pelos provedores que fazem a correção de formato na mesma conversa
     (``Provider.handles_format_correction``): o primeiro recusa a resposta com
     ``FormatRejected`` e o segundo é avisado de cada correção com (número, erro).
+
+    ``on_retry`` (opcional, fora da comparação e do repr) é avisado de cada nova tentativa
+    com (tentativa, máximo, espera em s) pelos provedores que repetem a chamada ao modelo por
+    conta própria (``Provider.handles_retries``).
     """
 
     model: str
@@ -230,6 +245,8 @@ class AgentRequest:
     format_check: Optional[FormatCheck] = field(default=None, compare=False, repr=False)
     on_format_correction: Optional[Callable[[int, str], None]] = field(
         default=None, compare=False, repr=False)
+    on_retry: Optional[Callable[[int, int, float], None]] = field(
+        default=None, compare=False, repr=False)
 
 
 class Provider(ABC):
@@ -238,10 +255,16 @@ class Provider(ABC):
     ``handles_format_correction`` diz quem faz a correção de formato. Quando ``True``, o
     provedor recebe ``request.format_check`` e faz as correções na mesma conversa. Quando
     ``False`` (o padrão), quem faz é ``call_agent``, com chamadas novas.
+
+    ``handles_retries`` diz quem repete as falhas repetíveis. Quando ``True``, o provedor
+    repete por conta própria, dentro de ``run``, só a chamada ao modelo que falhou com erro
+    repetível, e avisa ``request.on_retry``; nesse caso ``call_agent`` não envolve ``run`` em
+    ``retry_agent_call``. Quando ``False`` (o padrão), quem repete é ``call_agent``.
     """
 
     kind: str
     handles_format_correction: bool = False
+    handles_retries: bool = False
 
     @abstractmethod
     async def run(self, request: AgentRequest,
@@ -258,5 +281,8 @@ class Provider(ABC):
           (``app/pipeline/llm/errors.py``), de preferência com ``add_usage`` dos tokens já
           gastos;
         * com ``handles_format_correction``, as correções de formato pedidas por
-          ``request.format_check`` acontecem dentro desta chamada.
+          ``request.format_check`` acontecem dentro desta chamada;
+        * com ``handles_retries``, as novas tentativas da chamada ao modelo que falhou com erro
+          repetível acontecem dentro desta chamada, com aviso em ``request.on_retry``, e os
+          tokens das tentativas que falharam vão no resultado ou no erro final.
         """
