@@ -5,6 +5,9 @@ as tarefas e migração inicial.
 * A chave só entra: vai para o keystore (``app/processes/keystore.py``) e nunca volta nas
   respostas, que trazem só ``has_key`` e os 4 últimos caracteres (``public``). Editar sem
   chave (ou com chave em branco) mantém a atual.
+* A chave com espaço, caractere de controle ou caractere fora do ASCII imprimível é recusada
+  com 422 em todos os tipos, no cadastro e na edição, antes de gravar qualquer coisa. A
+  mensagem nunca repete a chave.
 * O resultado do último teste é limpo quando uma chave nova é gravada ou o endereço muda
   (a conexão nova ainda não foi testada); mudar só o nome mantém o resultado.
 * O teste rápido (``test``) chama ``Provider.test_connection`` com tempo limite e traduz as
@@ -38,6 +41,7 @@ from app.pipeline.llm.errors import (
     RateLimitError,
     TransientError,
 )
+from app.pipeline.llm.transport import is_valid_secret
 from app.processes import keystore
 
 logger = logging.getLogger("esteira")
@@ -54,6 +58,9 @@ _NOT_FOUND = "Conexão não encontrada."
 _NOT_FOUND_CHOOSE = "Conexão não encontrada: escolha uma conexão da lista."
 _KEY_NOT_SAVED = "Não foi possível gravar a chave da conexão."
 _KEY_NOT_DELETED = "Não foi possível apagar a chave da conexão; a conexão foi mantida."
+_KEY_NOT_READ = "não foi possível ler a chave da conexão"
+_KEY_INVALID = ("A chave tem caracteres inválidos (espaço, quebra de linha, acento ou caractere "
+                "de controle). Cole a chave de novo, sem espaços.")
 _EMPTY_SNAPSHOT = {"connection_name": "", "connection_kind": ""}
 
 
@@ -165,6 +172,16 @@ def _secret(value: Optional[SecretStr]) -> str:
     return value.get_secret_value().strip() if value is not None else ""
 
 
+def _check_key(key: str) -> None:
+    """422 se a chave (já sem os espaços das pontas) tem caractere inválido.
+
+    A string vazia passa: ela continua significando "sem chave" ou "manter a atual". A
+    mensagem nunca leva a chave nem um pedaço dela.
+    """
+    if key and not is_valid_secret(key):
+        raise ConnectionsError(422, _KEY_INVALID)
+
+
 def _save_key(connection_id: str, key: str) -> None:
     try:
         keystore.save(connection_id, key)
@@ -174,12 +191,16 @@ def _save_key(connection_id: str, key: str) -> None:
 
 # ──────────────────────────── cadastro e edição ────────────────────────────
 def create(req: ConnectionCreateRequest) -> dict:
-    """Cadastra a conexão e, se veio chave, grava no keystore. Devolve ``public``."""
+    """Cadastra a conexão e, se veio chave, grava no keystore. Devolve ``public``.
+
+    A chave com caractere inválido é recusada (422) antes de criar a conexão: nada é gravado.
+    """
     kind = (req.kind or "").strip()
     meta = _kind_meta(kind)
     name = _clean_name(req.name)
     base_url = _clean_base_url(meta, req.base_url)
     key = _secret(req.api_key)
+    _check_key(key)
     connection_id = str(uuid.uuid4())
     database.create_connection({"id": connection_id, "kind": kind, "name": name,
                                 "base_url": base_url})
@@ -197,7 +218,8 @@ def update(connection_id: str, req: ConnectionUpdateRequest) -> dict:
 
     Uma chave nova (não vazia) ou um endereço diferente do atual ainda não foram testados:
     nesses casos o resultado do último teste (``last_test_*``) é limpo. Mudar só o nome, ou
-    mandar o mesmo endereço sem chave nova, mantém o resultado.
+    mandar o mesmo endereço sem chave nova, mantém o resultado. A chave com caractere inválido
+    é recusada (422) antes de gravar: a chave, o nome e o resultado do teste atuais ficam.
     """
     row = _get_row(connection_id)
     meta = registry.CONNECTION_KINDS.get(row["kind"]) or {
@@ -208,6 +230,7 @@ def update(connection_id: str, req: ConnectionUpdateRequest) -> dict:
     if req.base_url is not None:
         data["base_url"] = _clean_base_url(meta, req.base_url)
     key = _secret(req.api_key)
+    _check_key(key)
     reset = bool(key) or ("base_url" in data and data["base_url"] != (row.get("base_url") or ""))
     if key:
         _save_key(connection_id, key)
@@ -250,6 +273,25 @@ def _config(row: dict) -> ConnectionConfig:
     """Configuração entregue ao provedor, com a chave lida do keystore."""
     return ConnectionConfig(kind=row["kind"], base_url=row.get("base_url") or "",
                             api_key=keystore.load(row["id"]))
+
+
+def connection_config(connection_id: Optional[str]) -> Optional[ConnectionConfig]:
+    """Configuração da conexão de uma tarefa, com a chave lida do keystore.
+
+    Usada pela execução das tarefas para levar a conexão até ``Provider.run``. Sem id, com id
+    fora do formato uuid ou com conexão inexistente, devolve ``None``. Sem chave cadastrada,
+    ``api_key`` fica ``None``. Uma falha ao ler a chave vira ``AuthError``. A chave nunca vai
+    para log nem para mensagem.
+    """
+    if not connection_id or not _valid_uuid(connection_id):
+        return None
+    row = database.get_connection(connection_id)
+    if row is None:
+        return None
+    try:
+        return _config(row)
+    except keystore.KeyStoreError:
+        raise AuthError(_KEY_NOT_READ) from None
 
 
 def reason_for(exc: BaseException) -> str:

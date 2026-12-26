@@ -2,12 +2,13 @@
 
 ``CONNECTION_KINDS`` lista os tipos de conexão previstos, com o rótulo e se usam endereço.
 Só os que têm provedor em ``_PROVIDERS`` podem ser cadastrados (``available_kinds`` e
-``is_available``); por ora o único é ``claude_cli``, que também é o padrão. Um tipo
+``is_available``); os disponíveis são ``claude_cli`` (o padrão) e ``anthropic_api``. Um tipo
 desconhecido em ``get_provider`` gera um erro definitivo (não repetido pelo retry) com a lista
 dos tipos disponíveis.
 """
 from __future__ import annotations
 
+from app.pipeline.llm.anthropic_api import AnthropicApiProvider
 from app.pipeline.llm.base import Provider
 from app.pipeline.llm.claude_cli import ClaudeCliProvider
 from app.pipeline.llm.errors import PermanentError
@@ -25,7 +26,10 @@ CONNECTION_KINDS: dict[str, dict] = {
 }
 
 # Tipo de conexão -> provedor. Fica no nível do módulo para os testes trocarem a instância.
-_PROVIDERS: dict[str, Provider] = {"claude_cli": ClaudeCliProvider()}
+_PROVIDERS: dict[str, Provider] = {
+    "claude_cli": ClaudeCliProvider(),
+    "anthropic_api": AnthropicApiProvider(),
+}
 
 
 def get_provider(kind: str = DEFAULT_CONNECTION) -> Provider:
