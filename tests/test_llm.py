@@ -2,6 +2,7 @@
 reexportações de compatibilidade e bases cognitivas neutras. Nada aqui chama o CLI real."""
 import asyncio
 import re
+from pathlib import Path
 
 import pytest
 
@@ -12,11 +13,16 @@ from app.pipeline.agents import prompting, stream
 from app.pipeline.llm import base as llm_base
 from app.pipeline.llm import claude_cli, registry
 from app.pipeline.llm.errors import (
+    AgentStuckError,
     AuthError,
+    ContextFullError,
+    FormatNotDeliveredError,
+    IncompleteResponseError,
     NoCreditError,
     PermanentError,
     ProviderError,
     RateLimitError,
+    RefusalError,
     TransientError,
 )
 from app.pipeline.retry import retry_agent_call
@@ -260,6 +266,42 @@ def test_call_agent_repete_limite_temporario_e_registra_aviso(monkeypatch, tmp_p
     assert "(tentativa 1/3)" in warns[0].msg
 
 
+def test_claude_cli_continua_com_o_retry_do_call_agent(monkeypatch, tmp_path):
+    assert claude_cli.ClaudeCliProvider.handles_retries is False
+    assert llm_base.Provider.handles_retries is False
+    monkeypatch.setattr(app_config.settings, "retry_wait_s", 0)
+    monkeypatch.setattr(app_config.settings, "max_retries", 3)
+    outcomes = [RateLimitError("limite").add_usage(1, 1), llm_base.AgentResult('{"a": 1}', 4, 5)]
+    requests = []
+
+    async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity):
+        requests.append(user_message)
+        item = outcomes.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+    monkeypatch.setattr(claude_cli, "run_agent_async", fake_run)
+    provider = claude_cli.ClaudeCliProvider()
+    runs = []
+    original = provider.run
+
+    async def counted(request, on_activity=None):
+        runs.append(request)
+        return await original(request, on_activity)
+    monkeypatch.setattr(provider, "run", counted)
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", provider)
+    ctx = make_ctx()
+    ctx.workspace = tmp_path
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p")) == {"a": 1}
+    assert len(runs) == 2 and requests == ["p", "p"]
+    assert all(request.on_retry is None for request in runs)
+    warns = [line for line in ctx.run.step("s7").logs
+             if line.msg.startswith("Limite temporário ou falha passageira do provedor")]
+    assert len(warns) == 1 and warns[0].level == LogLevel.WARN
+    assert "(tentativa 1/3)" in warns[0].msg
+    assert ctx.run.tokens == 11
+
+
 # ── compatibilidade ──
 def test_reexportacoes_mantem_a_identidade():
     assert stream.Activity is llm_base.Activity
@@ -275,3 +317,187 @@ def test_bases_cognitivas_nao_citam_ferramentas_do_claude(agent):
     text = (app_config.AGENTS_DIR / agent / "CLAUDE.md").read_text(encoding="utf-8")
     assert not re.search(r"\b(Read|Grep|Glob)\b", text)
     assert "ler arquivo" in text or "leitura de arquivo" in text
+
+
+# ── correção de formato no call_agent ──
+def _ctx(tmp_path):
+    ctx = make_ctx()
+    ctx.workspace = tmp_path
+    return ctx
+
+
+def _corrections(ctx, step_id="s7"):
+    return [line for line in ctx.run.step(step_id).logs
+            if line.msg.startswith("Resposta fora do formato")]
+
+
+def _cli_answers(monkeypatch, *texts):
+    """Claude por CLI no registro, com ``run_agent_async`` dublado: um texto por chamada."""
+    queue = list(texts)
+    seen = []
+
+    async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity):
+        seen.append(user_message)
+        text = queue.pop(0) if len(queue) > 1 else queue[0]
+        return llm_base.AgentResult(text, 4, 5)
+    monkeypatch.setattr(claude_cli, "run_agent_async", fake_run)
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", claude_cli.ClaudeCliProvider())
+    return seen
+
+
+def test_claude_cli_corrige_o_formato_numa_chamada_nova(monkeypatch, tmp_path):
+    seen = _cli_answers(monkeypatch, "sem json", '{"a": 1}')
+    ctx = _ctx(tmp_path)
+    data = asyncio.run(prompting.call_agent(ctx, "s7", "coder", "prompt original"))
+    assert data == {"a": 1}
+    assert len(seen) == 2 and seen[0] == "prompt original"
+    second = seen[1]
+    assert second.startswith("prompt original")
+    assert "sem json" in second
+    assert "a resposta não veio no formato JSON esperado" in second
+    assert "Correção de formato (tentativa 1 de 2)" in second
+    (warn,) = _corrections(ctx)
+    assert warn.level == LogLevel.WARN and "(1/2)" in warn.msg
+    assert ctx.run.tokens == 18
+
+
+def test_validador_da_etapa_pede_correcao(monkeypatch, tmp_path):
+    recorder = Recorder(text='{"a": 1}')
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", recorder)
+    seen = []
+
+    def validate(data):
+        seen.append(data)
+        if len(seen) == 1:
+            raise ValueError("faltou o campo b")
+        return data
+    ctx = _ctx(tmp_path)
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p", validate=validate)) == {"a": 1}
+    assert len(recorder.requests) == 2
+    assert "faltou o campo b" in recorder.requests[1].user_message
+    assert recorder.requests[1].format_check is None
+    assert len(_corrections(ctx)) == 1
+
+
+def test_formato_nao_entregue_sugere_outro_modelo_e_soma_os_tokens(monkeypatch, tmp_path):
+    recorder = Recorder(text="sem json")
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", recorder)
+    ctx = _ctx(tmp_path)
+    with pytest.raises(FormatNotDeliveredError) as err:
+        asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p"))
+    assert "outro modelo" in str(err.value) and not err.value.retryable
+    assert len(recorder.requests) == 3
+    assert len(_corrections(ctx)) == 2
+    assert ctx.run.tokens == 9
+
+
+def test_erro_de_validacao_aparece_escapado_no_log(monkeypatch, tmp_path):
+    recorder = Recorder(text='{"a": 1}')
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", recorder)
+
+    def validate(data):
+        raise ValueError("campo <b>x</b> inválido")
+    ctx = _ctx(tmp_path)
+    with pytest.raises(FormatNotDeliveredError):
+        asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p", validate=validate))
+    msgs = [line.msg for line in _corrections(ctx)]
+    assert len(msgs) == 2
+    assert all("&lt;b&gt;x&lt;/b&gt;" in m and "<b>" not in m for m in msgs)
+
+
+def test_erro_de_provedor_no_validador_sobe_sem_correcao(monkeypatch, tmp_path):
+    recorder = Recorder(text='{"a": 1}')
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", recorder)
+
+    def validate(data):
+        raise AuthError("login ausente")
+    ctx = _ctx(tmp_path)
+    with pytest.raises(AuthError):
+        asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p", validate=validate))
+    assert len(recorder.requests) == 1 and _corrections(ctx) == []
+
+
+# ── tokens ──
+def test_tokens_de_cache_contam_na_entrada():
+    result = claude_cli._result_from_stream(
+        {"type": "result", "subtype": "success", "result": "x",
+         "usage": {"input_tokens": 3, "cache_read_input_tokens": 40,
+                   "cache_creation_input_tokens": 500, "output_tokens": 7}}, "", "", 0)
+    assert (result.input_tokens, result.output_tokens) == (543, 7)
+    real = claude_cli._result_from_stream(
+        {"type": "result", "subtype": "success", "result": "x",
+         "usage": {"input_tokens": 2, "cache_creation_input_tokens": 2336,
+                   "cache_read_input_tokens": 649, "output_tokens": 5}}, "", "", 0)
+    assert real.input_tokens == 2987 and real.output_tokens == 5
+
+
+def test_erro_do_cli_leva_os_tokens_gastos():
+    usage = {"input_tokens": 2, "cache_read_input_tokens": 3,
+             "cache_creation_input_tokens": 10, "output_tokens": 4}
+    with pytest.raises(NoCreditError) as err:
+        claude_cli._result_from_stream(
+            {"type": "result", "is_error": True, "result": "Credit balance is too low",
+             "usage": usage}, "", "", 0)
+    assert (err.value.input_tokens, err.value.output_tokens) == (15, 4)
+    assert str(err.value) == "CLI do Claude retornou erro: Credit balance is too low"
+    with pytest.raises(RateLimitError) as err:
+        claude_cli._result_from_stream({"type": "result", "result": "rate limit", "usage": usage},
+                                       "", "", 1)
+    assert (err.value.input_tokens, err.value.output_tokens) == (15, 4)
+
+
+def test_tokens_de_uma_chamada_que_falhou_no_meio_sao_somados(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_config.settings, "retry_wait_s", 0)
+    monkeypatch.setattr(app_config.settings, "max_retries", 3)
+    recorder = Recorder(text='{"a": 1}', errors=[RateLimitError("x").add_usage(5, 6)])
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", recorder)
+    ctx = _ctx(tmp_path)
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p")) == {"a": 1}
+    assert ctx.run.tokens == 14
+
+
+def test_add_usage_acumula_e_devolve_o_proprio_erro():
+    err = TransientError("x")
+    assert (err.input_tokens, err.output_tokens) == (0, 0)
+    assert err.add_usage(1, 2) is err
+    err.add_usage(3, -5)
+    assert (err.input_tokens, err.output_tokens) == (4, 2)
+    assert (ProviderError.input_tokens, ProviderError.output_tokens) == (0, 0)
+    limited = RateLimitError("y", retry_after=3).add_usage(1, 1)
+    assert limited.retry_after == 3 and limited.input_tokens == 1
+
+
+@pytest.mark.parametrize("kind", [ContextFullError, FormatNotDeliveredError, AgentStuckError,
+                                  RefusalError, IncompleteResponseError])
+def test_erros_novos_sao_definitivos(kind):
+    err = kind("msg")
+    assert isinstance(err, PermanentError) and isinstance(err, ProviderError)
+    assert err.retryable is False and str(err) == "msg"
+
+
+def test_pedido_com_checagem_de_formato_continua_igual(tmp_path):
+    plain = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                  workspace=tmp_path)
+    checked = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                    workspace=tmp_path, format_check=lambda text: text,
+                                    on_format_correction=lambda n, error: None)
+    assert checked == plain
+    assert "format_check" not in repr(checked) and "on_format_correction" not in repr(checked)
+
+
+def test_pedido_com_on_retry_continua_igual():
+    # Caminho fixo: o da fixture tmp_path leva o nome do teste (com "on_retry") e sujaria o repr.
+    workspace = Path("/repo")
+    plain = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                  workspace=workspace)
+    with_retry = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                       workspace=workspace, on_retry=lambda a, m, w: None)
+    assert with_retry == plain
+    assert repr(with_retry) == repr(plain)
+    assert "on_retry" not in repr(with_retry)
+    assert plain.on_retry is None
+
+
+def test_claude_cli_nao_corrige_na_mesma_conversa():
+    assert claude_cli.ClaudeCliProvider.handles_format_correction is False
+    assert llm_base.Provider.handles_format_correction is False

@@ -103,6 +103,9 @@ async def _ask_coder(ctx: RunContext, plan: dict, detected: dict,
         + " [\"pytest\", \"-q\"]) ou null quando não se aplicar. Os comandos rodam na raiz"
         + " do repositório, dentro da imagem Docker do projeto.",
         activity=activity,
+        # Os arquivos são validados antes de qualquer gravação: o que for recusado volta ao
+        # modelo para correção.
+        validate=lambda d: _parse_files(ctx.workspace, d.get("files", [])),
     )
 
 
@@ -210,7 +213,7 @@ async def codar(ctx: RunContext) -> Optional[str]:
         activity.finish("ok", len(files))
     except Exception as exc:
         activity.finish("erro")
-        ctx.log("s7", LogLevel.ERR, f"Falha no Coder ({exc}) — implementação não gerada")
+        ctx.log("s7", LogLevel.ERR, f"Falha no Coder ({esc(exc)}) — implementação não gerada")
         ctx.set_status("s7", StepStatus.ERROR)
         return STOP
     finally:
