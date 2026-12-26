@@ -101,6 +101,42 @@ def test_segunda_tentativa_recebe_erros_e_codigo_entregue(agents, monkeypatch):
     assert "versão 1" not in git(ctx_origin(ctx), "show", f"{ctx.branch_name}:app/auth.py")
 
 
+def test_ajuste_sem_arquivos_testa_de_novo_o_codigo_entregue(agents, monkeypatch):
+    """O gap era do comando de teste: o Coder só corrige o comando e a entrega segue."""
+    import app.processes.docker_ops as docker
+    seen = []
+
+    def container(tag, cmd, mount, timeout=0):
+        if cmd[0] != "pytest":
+            return 0, ""
+        seen.append(cmd)
+        return (4, "pytest: error: unrecognized arguments: --cov") if "--cov" in cmd else (0, "2 passed in 0.1s")
+
+    monkeypatch.setattr(docker, "run_in_container", container)
+    first = coder_answer("")
+    agents.sequence("coder", {**first, "pr_description": "o PR inteiro", "toolchain": {"test": ["pytest", "-q", "--cov"]}},
+                    {"files": [], "pr_description": "nada a mudar", "toolchain": {"test": ["pytest", "-q"]}})
+    agents.sequence("reviewer", {"complete": False, "gaps": ["nenhum teste rodou"]}, {"complete": True})
+    ctx = run(make_ctx())
+    assert seen == [["pytest", "-q", "--cov"], ["pytest", "-q"]]
+    assert ctx.run.status == RunStatus.DONE
+    assert ctx.run.outputs["coder_output.json"]["pr_description"] == "o PR inteiro"
+    assert "verify_token" in git(ctx_origin(ctx), "show", f"{ctx.branch_name}:app/auth.py")
+
+
+def test_ajuste_sem_arquivos_nao_aprova_sozinho(agents):
+    """Responder sem arquivos não pula a revisão: se o gap continua, a tarefa não é entregue."""
+    agents.sequence("coder", coder_answer(""), with_files())
+    agents.sequence("reviewer", {"complete": False, "gaps": ["falta X"]}, {"complete": False, "gaps": ["falta X"]})
+    ctx = run(make_ctx())
+    assert ctx.failed_step().id == "s9"
+
+
+def test_primeira_entrega_sem_arquivos_continua_sendo_erro(agents):
+    agents.sequence("coder", with_files())
+    assert run(make_ctx()).failed_step().id == "s7"
+
+
 def ctx_origin(ctx):
     from app import config
     return config.WORKSPACES_DIR.parent / "origin.git"

@@ -15,6 +15,17 @@ from typing import Optional
 # Chaves de comando (valores são argv: list[str]) + "name".
 _CMD_KEYS = ("build", "test", "format", "lint")
 
+# Onde um projeto Python declara o que instala.
+_PYTHON_DEPS = ("requirements*.txt", "requirements/*.txt", "pyproject.toml", "setup.py", "setup.cfg",
+                "tox.ini", "Pipfile", "Dockerfile")
+
+
+def _uses_pytest_cov(repo: Path) -> bool:
+    """O projeto declara o pytest-cov? Sem o plugin, ``pytest --cov`` nem começa."""
+    return any(
+        re.search(r"pytest[-_]cov", path.read_text(encoding="utf-8", errors="replace"), re.IGNORECASE)
+        for pattern in _PYTHON_DEPS for path in repo.glob(pattern) if path.is_file())
+
 
 def _find_in_subdir(repo: Path) -> Optional[dict]:
     """Procura build files em subdiretórios de primeiro nível."""
@@ -68,7 +79,7 @@ def detect(repo: Path) -> Optional[dict]:
         return {
             "name": "python",
             "build": ["python", "-m", "compileall", "-q", "."],
-            "test": ["pytest", "-q", "--cov"],
+            "test": ["pytest", "-q", *(["--cov"] if _uses_pytest_cov(repo) else [])],
             "format": ["black"],
             "lint": ["ruff", "check", "--fix"],
         }

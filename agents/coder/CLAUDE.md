@@ -80,4 +80,7 @@ completo:
 }
 ```
 
+Em um ajuste, se o código já está certo e o problema é só o comando de teste, responda com
+`"files": []` e o comando corrigido em `toolchain`. Não invente mudança no código.
+
 Em `toolchain`, cada comando é uma lista de argumentos, ou `null` quando não se aplica.

@@ -149,6 +149,17 @@ def test_deteccao_da_toolchain(tmp_path, files, name, test):
     assert (found["name"], found["test"]) == (name, test)
 
 
+@pytest.mark.parametrize("file, content, test", [
+    ("requirements.txt", "pytest\n", ["pytest", "-q"]),
+    ("requirements.txt", "pytest\npytest-cov\n", ["pytest", "-q", "--cov"]),
+    ("pyproject.toml", 'dev = ["pytest_cov"]\n', ["pytest", "-q", "--cov"]),
+])
+def test_cobertura_so_com_o_plugin_no_projeto(tmp_path, file, content, test):
+    (tmp_path / "pytest.ini").touch()
+    (tmp_path / file).write_text(content)
+    assert toolchain.detect(tmp_path)["test"] == test
+
+
 def test_comando_em_texto_respeita_aspas():
     chosen = toolchain.choose(None, {"test": 'pytest -k "a or b"', "lint": "echo 'aberta"})
     assert chosen["test"] == ["pytest", "-k", "a or b"]

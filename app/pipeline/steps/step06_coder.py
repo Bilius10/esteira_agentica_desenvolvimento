@@ -105,11 +105,20 @@ async def _ask_coder(ctx: RunContext, plan: dict, detected: dict,
         activity=activity,
         # Os arquivos são validados antes de qualquer gravação: o que for recusado volta ao
         # modelo para correção.
-        validate=lambda d: _parse_files(ctx.workspace, d.get("files", [])),
+        validate=lambda d: _nothing_to_change(ctx, d) or _parse_files(ctx.workspace, d.get("files", [])),
     )
 
 
 # ──────────────────────────── gravação ────────────────────────────
+def _nothing_to_change(ctx: RunContext, data: dict) -> bool:
+    """O Coder revisou a própria entrega e concluiu que o código já está certo.
+
+    Só vale em uma correção: o gap pode ser do comando de teste, e não do código. Quem decide
+    se está completo continua sendo a nova rodada de testes e o Reviewer.
+    """
+    return bool(ctx.delta and data.get("files") == [] and ctx.run.outputs.get("coder_output.json"))
+
+
 def _parse_files(repo: Path, raw_files: list) -> list[CodeFile]:
     """Valida todos os arquivos antes de gravar o primeiro.
 
@@ -172,7 +181,8 @@ async def codar(ctx: RunContext) -> Optional[str]:
     try:
         activity.start()
         data = await _ask_coder(ctx, plan, detected or {}, activity)
-        files = _parse_files(ctx.workspace, data.get("files", []))
+        unchanged = _nothing_to_change(ctx, data)
+        files = [] if unchanged else _parse_files(ctx.workspace, data.get("files", []))
         for file in files:
             shrunk = _shrunk(ctx.workspace, file)
             verb = "Escrevendo testes em" if file.is_test else "Gravando"
@@ -185,7 +195,10 @@ async def codar(ctx: RunContext) -> Optional[str]:
         # Conclusões: vêm antes do resumo, que é sempre a última linha do agente.
         for path in refused:
             ctx.log("s7", LogLevel.WARN, f"{esc(path)} está no .gitignore e não irá para o PR")
-        if not diff.strip():
+        if unchanged:
+            ctx.log("s7", LogLevel.WARN, "O Coder concluiu que o código já está certo — "
+                                         "os testes e a revisão rodam de novo sobre ele")
+        elif not diff.strip():
             ctx.log("s7", LogLevel.WARN, "O Coder devolveu os arquivos sem nenhuma alteração")
         ctx.emit_diff(diff)
 
@@ -195,11 +208,12 @@ async def codar(ctx: RunContext) -> Optional[str]:
                     f"Toolchain decidida: {esc(tc.get('name', '—'))} — testes: "
                     f"{file_span(' '.join(tc.get('test') or []) or '—')}")
 
+        previous = ctx.run.outputs["coder_output.json"].get("pr_description") if unchanged else ""
         out = CoderOutput(
             task_id=ctx.run.task_id,
             files_changed=[f.path for f in files if not f.is_test],
             tests_written=[f.path for f in files if f.is_test],
-            pr_description=data.get("pr_description") or plan.get("pr_description", ""),
+            pr_description=previous or data.get("pr_description") or plan.get("pr_description", ""),
             attempt=ctx.attempt,
             toolchain=tc,
             cognitive_base=cognitive_base_path(AGENT),
