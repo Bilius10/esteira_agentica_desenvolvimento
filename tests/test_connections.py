@@ -1,0 +1,333 @@
+"""Conexões de LLM: API REST, teste rápido, modelos, remoção, vazamento da chave e migração."""
+import asyncio
+import logging
+import uuid
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+import app.config as app_config
+import app.pipeline.llm.registry as llm_registry
+from app import database
+from app.main import app
+from app.pipeline.llm.base import ConnectionTestResult
+from app.pipeline.llm.claude_cli import ClaudeCliProvider
+from app.pipeline.llm.errors import AuthError, NoCreditError, RateLimitError, TransientError
+from app.processes import connections
+from tests.conftest import ViaRunAgent, make_ctx
+
+KEY = "sk-teste-SEGREDO-ABCD1234"
+SECRET = "SEGREDO"
+NEW_RUN = {"title": "Tarefa que usa", "description": "x", "repo_url": "github.com/a/b"}
+REPO = {"slug": "acme/api", "full_name": "Acme/Api", "url": "https://github.com/Acme/Api"}
+
+
+@pytest.fixture
+def client():
+    return TestClient(app)              # sem "with": o startup do servidor não roda
+
+
+def _keys_dir():
+    return Path(app_config.settings.keys_dir).expanduser()
+
+
+def _key_files():
+    folder = _keys_dir()
+    return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+def _create(client, **fields):
+    body = {"kind": "claude_cli", "name": "Claude local", **fields}
+    response = client.post("/api/connections", json=body)
+    assert response.status_code == 201, response.text
+    assert SECRET not in response.text
+    return response.json()
+
+
+def _provider():
+    return llm_registry._PROVIDERS["claude_cli"]
+
+
+# ── tipos e cadastro ──
+def test_kinds_lista_so_os_tipos_com_provedor(client):
+    response = client.get("/api/connections/kinds")
+    assert response.status_code == 200
+    assert response.json() == {"kinds": [
+        {"kind": "claude_cli", "label": "Claude (CLI)", "uses_base_url": False}]}
+
+
+def test_criar_com_chave_devolve_so_o_sufixo(client):
+    created = _create(client, api_key=KEY)
+    assert created["has_key"] is True and created["key_suffix"] == "1234"
+    assert (created["kind"], created["kind_label"]) == ("claude_cli", "Claude (CLI)")
+    assert created["name"] == "Claude local" and created["base_url"] == ""
+    assert created["last_test"] == {"at": None, "ok": None, "message": ""}
+    assert "api_key" not in created
+    assert (_keys_dir() / created["id"]).read_text(encoding="utf-8") == KEY
+    assert database.get_connection(created["id"])["name"] == "Claude local"
+
+
+def test_criar_sem_chave(client):
+    created = _create(client, name="  Sem chave  ", api_key="   ")
+    assert created["name"] == "Sem chave"
+    assert created["has_key"] is False and created["key_suffix"] == ""
+    assert _key_files() == []
+
+
+@pytest.mark.parametrize("body, fragment", [
+    ({"kind": "openai_api", "name": "OpenAI"}, "ainda não está disponível"),
+    ({"kind": "ollama", "name": "Local", "base_url": "http://localhost:11434"},
+     "ainda não está disponível"),
+    ({"kind": "xpto", "name": "X"}, "Tipo de conexão desconhecido"),
+    ({"kind": "claude_cli", "name": "   "}, "Informe o nome"),
+    ({"kind": "claude_cli", "name": "C", "base_url": "http://x"}, "não usa endereço"),
+])
+def test_criar_recusa_com_mensagem_em_portugues(client, body, fragment):
+    response = client.post("/api/connections", json={**body, "api_key": KEY})
+    assert response.status_code == 422
+    assert fragment in response.json()["detail"]
+    assert SECRET not in response.text
+    assert database.count_connections() == 0
+    assert _key_files() == []
+
+
+def test_corpo_invalido_nao_devolve_a_chave(client):
+    bodies = (
+        {"kind": "claude_cli", "api_key": KEY},
+        {"kind": "claude_cli", "name": "", "api_key": KEY},
+        {"kind": "claude_cli", "name": "x", "api_key": {"valor": KEY}},
+        {"kind": 5, "name": [KEY], "api_key": KEY},
+    )
+    for body in bodies:
+        response = client.post("/api/connections", json=body)
+        assert response.status_code == 422
+        assert SECRET not in response.text
+    created = _create(client)
+    response = client.put(f"/api/connections/{created['id']}", json={"name": 5, "api_key": [KEY]})
+    assert response.status_code == 422 and SECRET not in response.text
+    assert database.count_connections() == 1 and _key_files() == []
+
+
+# ── edição, leitura e 404 ──
+def test_editar_mantem_ou_troca_a_chave(client):
+    created = _create(client, api_key=KEY)
+    cid = created["id"]
+    renamed = client.put(f"/api/connections/{cid}", json={"name": "Novo nome"})
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Novo nome" and renamed.json()["key_suffix"] == "1234"
+    assert renamed.json()["updated_at"]
+    blank = client.put(f"/api/connections/{cid}", json={"api_key": "   "})
+    assert blank.json()["key_suffix"] == "1234" and blank.json()["name"] == "Novo nome"
+    changed = client.put(f"/api/connections/{cid}", json={"api_key": "sk-outra-9876"})
+    assert changed.json()["key_suffix"] == "9876" and "sk-outra" not in changed.text
+    assert (_keys_dir() / cid).read_text(encoding="utf-8") == "sk-outra-9876"
+
+    no_name = client.put(f"/api/connections/{cid}", json={"name": "  "})
+    assert no_name.status_code == 422 and "Informe o nome" in no_name.json()["detail"]
+    with_url = client.put(f"/api/connections/{cid}", json={"base_url": "http://x"})
+    assert with_url.status_code == 422 and "não usa endereço" in with_url.json()["detail"]
+    assert database.get_connection(cid)["name"] == "Novo nome"
+
+
+def test_listar_ler_e_ids_invalidos(client):
+    beta = _create(client, name="Beta")
+    _create(client, name="alfa")
+    listing = client.get("/api/connections").json()["connections"]
+    assert [c["name"] for c in listing] == ["alfa", "Beta"]
+    assert client.get(f"/api/connections/{beta['id']}").json()["name"] == "Beta"
+
+    for bad in ("nao-e-uuid", str(uuid.uuid4()), "{" + beta["id"] + "}"):
+        for response in (client.get(f"/api/connections/{bad}"),
+                         client.put(f"/api/connections/{bad}", json={"name": "x"}),
+                         client.delete(f"/api/connections/{bad}"),
+                         client.post(f"/api/connections/{bad}/test"),
+                         client.get(f"/api/connections/{bad}/models")):
+            assert response.status_code == 404
+            assert response.json()["detail"] == "Conexão não encontrada."
+
+
+# ── teste rápido ──
+def test_testar_grava_o_resultado(client, monkeypatch):
+    cid = _create(client)["id"]
+    ok = client.post(f"/api/connections/{cid}/test").json()
+    assert ok["ok"] is True and ok["message"] == ""
+    assert ok["connection"]["last_test"]["ok"] is True and ok["connection"]["last_test"]["at"]
+
+    reason = "CLI do Claude sem login. Rode claude login (ou defina ANTHROPIC_API_KEY)."
+    monkeypatch.setattr(ViaRunAgent, "test_result", ConnectionTestResult(False, reason))
+    failed = client.post(f"/api/connections/{cid}/test").json()
+    assert failed["ok"] is False and failed["message"] == reason
+    assert failed["connection"]["last_test"] == {
+        "at": failed["connection"]["last_test"]["at"], "ok": False, "message": reason}
+    saved = database.get_connection(cid)
+    assert saved["last_test_ok"] is False and saved["last_test_message"] == reason
+
+
+@pytest.mark.parametrize("error, reason", [
+    (AuthError("401"), "Chave inválida ou sem login."),
+    (NoCreditError("x"), "Conta sem saldo."),
+    (TransientError("x"), "Servidor fora do ar ou sem resposta."),
+    (RateLimitError("x"), "Servidor fora do ar ou sem resposta."),
+    (ValueError("x"), "Falha ao testar a conexão."),
+])
+def test_testar_traduz_as_falhas_do_provedor(client, monkeypatch, error, reason):
+    cid = _create(client)["id"]
+
+    async def failing(config):
+        raise error
+    monkeypatch.setattr(_provider(), "test_connection", failing)
+    result = client.post(f"/api/connections/{cid}/test").json()
+    assert (result["ok"], result["message"]) == (False, reason)
+    assert database.get_connection(cid)["last_test_message"] == reason
+
+
+def test_testar_com_tempo_esgotado(client, monkeypatch):
+    cid = _create(client)["id"]
+
+    async def slow(config):
+        await asyncio.sleep(5)
+    monkeypatch.setattr(_provider(), "test_connection", slow)
+    monkeypatch.setattr(connections, "_TEST_TIMEOUT_S", 0.05)
+    result = client.post(f"/api/connections/{cid}/test").json()
+    assert (result["ok"], result["message"]) == (False, "Servidor fora do ar ou sem resposta.")
+
+
+def test_testar_esconde_a_chave_que_aparecer_na_mensagem(client, monkeypatch):
+    cid = _create(client, api_key=KEY)["id"]
+    seen = []
+
+    async def echo(config):
+        seen.append(config)
+        return ConnectionTestResult(False, f"chave {config.api_key} recusada")
+    monkeypatch.setattr(_provider(), "test_connection", echo)
+    response = client.post(f"/api/connections/{cid}/test")
+    assert SECRET not in response.text
+    assert response.json()["message"] == "chave **** recusada"
+    assert seen[0].api_key == KEY and KEY not in repr(seen[0])
+    assert SECRET not in database.get_connection(cid)["last_test_message"]
+
+
+# ── modelos ──
+def test_modelos_do_claude_cli(client, monkeypatch):
+    cid = _create(client)["id"]
+    monkeypatch.setitem(llm_registry._PROVIDERS, "claude_cli", ClaudeCliProvider())
+    result = client.get(f"/api/connections/{cid}/models").json()
+    assert [m["name"] for m in result["models"]] == ["default", "opus", "sonnet", "haiku"]
+    assert result["models"][0] == {"name": "default", "context_window": None,
+                                   "max_output_tokens": None}
+    assert result["free_text"] is False
+
+
+def test_modelos_vazios_liberam_texto_livre_e_falha_responde_502(client, monkeypatch):
+    cid = _create(client)["id"]
+    assert client.get(f"/api/connections/{cid}/models").json() == {"models": [], "free_text": True}
+
+    async def failing(config):
+        raise AuthError("401")
+    monkeypatch.setattr(_provider(), "list_models", failing)
+    response = client.get(f"/api/connections/{cid}/models")
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Chave inválida ou sem login."
+
+
+# ── remoção ──
+def test_remover_recusa_em_uso_e_apaga_so_a_chave_dela(client):
+    cid = _create(client, api_key=KEY)["id"]
+    neighbor = _keys_dir() / str(uuid.uuid4())
+    neighbor.write_text("chave de outra instalação", encoding="utf-8")
+
+    run_id = client.post("/api/runs", json={**NEW_RUN, "connection_id": cid}).json()["task_id"]
+    busy = client.delete(f"/api/connections/{cid}")
+    assert busy.status_code == 409
+    assert "'Tarefa que usa'" in busy.json()["detail"] and run_id in busy.json()["detail"]
+
+    database.update_run_status(run_id, "done")       # tarefa concluída não bloqueia
+    repo = database.create_repo({**REPO, "connection_id": cid})
+    busy = client.delete(f"/api/connections/{cid}")
+    assert busy.status_code == 409
+    assert "Acme/Api" in busy.json()["detail"] and "Tarefa que usa" not in busy.json()["detail"]
+
+    database.update_repo_defaults(repo["id"], {"connection_id": None})
+    removed = client.delete(f"/api/connections/{cid}")
+    assert removed.status_code == 200 and removed.json() == {"ok": True}
+    assert database.get_connection(cid) is None
+    assert not (_keys_dir() / cid).exists()
+    assert neighbor.read_text(encoding="utf-8") == "chave de outra instalação"
+    assert client.delete(f"/api/connections/{cid}").status_code == 404
+
+
+# ── a chave não vaza ──
+def test_a_chave_nao_aparece_em_respostas_logs_banco_nem_artefatos(client, caplog):
+    caplog.set_level(logging.DEBUG)
+    cid = _create(client, api_key=KEY)["id"]
+    run_id = client.post("/api/runs", json={**NEW_RUN, "connection_id": cid}).json()["task_id"]
+    database.create_repo({**REPO, "connection_id": cid})
+    responses = [
+        client.get("/api/connections"),
+        client.get(f"/api/connections/{cid}"),
+        client.get("/api/connections/kinds"),
+        client.get("/api/health"),
+        client.get("/api/runs"),
+        client.get(f"/api/runs/{run_id}"),
+        client.post(f"/api/connections/{cid}/test"),
+        client.get(f"/api/connections/{cid}/models"),
+        client.put(f"/api/connections/{cid}", json={"name": "Outro nome"}),
+    ]
+    for response in responses:
+        assert response.status_code == 200, response.text
+        assert SECRET not in response.text
+    assert SECRET not in caplog.text
+
+    db_path = Path(app_config.settings.db_path)
+    for path in [db_path, *db_path.parent.glob(db_path.name + "-*")]:
+        assert SECRET.encode() not in path.read_bytes()
+    artifacts = [p for p in app_config.RUNS_DIR.rglob("*") if p.is_file()]
+    assert artifacts
+    for path in artifacts:
+        assert SECRET.encode() not in path.read_bytes()
+
+
+# ── migração inicial ──
+def _strip_connection(run_id):
+    conn = database._get_conn()
+    with database._lock, conn:
+        conn.execute(
+            "UPDATE runs SET task_input_json = json_remove(task_input_json, '$.connection_id', "
+            "'$.connection_name', '$.connection_kind') WHERE id = ?", (run_id,))
+
+
+def test_migracao_em_instalacao_nova_nao_cria_conexao():
+    assert connections.migrate_initial() is None
+    assert database.count_connections() == 0
+
+
+def test_migracao_cria_uma_conexao_e_vincula_tudo():
+    idle = make_ctx(connection=False).run.task_id
+    done = make_ctx(connection=False).run.task_id
+    for run_id in (idle, done):
+        _strip_connection(run_id)
+    database.update_run_status(done, "done")
+    repo = database.create_repo(REPO)
+
+    created = connections.migrate_initial()
+    assert (created["name"], created["kind"]) == ("Claude (CLI)", "claude_cli")
+    assert database.count_connections() == 1
+    for run_id in (idle, done):
+        task_input = database.get_run(run_id)["task_input"]
+        assert (task_input["connection_id"], task_input["connection_name"],
+                task_input["connection_kind"]) == (created["id"], "Claude (CLI)", "claude_cli")
+    assert database.get_repo(repo["id"])["connection_id"] == created["id"]
+
+    assert connections.migrate_initial() is None
+    assert database.count_connections() == 1
+    later = make_ctx(connection=False).run.task_id
+    assert connections.migrate_initial() is None
+    assert database.get_run(later)["task_input"]["connection_id"] is None
+
+
+def test_migracao_so_com_repositorio_tambem_cria():
+    repo = database.create_repo(REPO)
+    created = connections.migrate_initial()
+    assert created is not None and database.count_connections() == 1
+    assert database.get_repo(repo["id"])["connection_id"] == created["id"]

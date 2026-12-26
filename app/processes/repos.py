@@ -9,8 +9,10 @@ A consulta ao GitHub passa por ``github.repo_api`` e ``github.list_open_issues``
 eventos (emite os eventos do quadro). A migração nunca fala com o GitHub.
 
 ``issue_task_input`` monta a tarefa do backlog a partir de uma issue com os padrões
-gravados no repositório; ela também é usada pela busca de issues novas
-(``app/processes/issue_sync.py``), para o cadastro e a busca criarem a tarefa do mesmo jeito.
+gravados no repositório, inclusive a conexão padrão de LLM; ela também é usada pela busca
+de issues novas (``app/processes/issue_sync.py``), para o cadastro e a busca criarem a
+tarefa do mesmo jeito. O repositório só aceita uma conexão que existe, e ``bind_task``
+passa a conexão padrão dele para as tarefas que não escolheram uma.
 """
 from __future__ import annotations
 
@@ -32,7 +34,7 @@ from app.models import (
     TaskSettings,
 )
 from app.pipeline.engine import RunContext, publish_run
-from app.processes import github
+from app.processes import connections, github
 
 logger = logging.getLogger("esteira")
 
@@ -218,14 +220,28 @@ def verify_url(url: str) -> dict:
 
 
 # ──────────────────────────── cadastro e edição ────────────────────────────
-def issue_task_input(issue: dict, repo: dict, repo_id: int) -> TaskInput:
+def _normalize_connection_id(value: Optional[str]) -> Optional[str]:
+    """Id de conexão sem espaços; vazio vira ``None``."""
+    return (value or "").strip() or None
+
+
+def issue_task_input(issue: dict, repo: dict, repo_id: int,
+                     connection: Optional[dict] = None) -> TaskInput:
     """Tarefa do backlog criada a partir de uma issue, com os padrões do repositório.
 
     ``repo`` tem o formato da linha de ``database.get_repo``: ``url``, ``base_branch``,
-    ``model``, ``effort``, ``checkpoint_enabled``, ``lint_enabled``, ``retry_max`` e
-    ``cognitive_base_url``. A tarefa nasce incompleta (``needs_completion``), com a
-    ``IssueInfo`` completa, e nunca inicia sozinha.
+    ``model``, ``effort``, ``checkpoint_enabled``, ``lint_enabled``, ``retry_max``,
+    ``cognitive_base_url`` e ``connection_id``. A tarefa nasce incompleta
+    (``needs_completion``), com a ``IssueInfo`` completa, e nunca inicia sozinha.
+
+    A conexão padrão do repositório vai para a tarefa, com a cópia do nome e do tipo.
+    ``connection`` é essa cópia já lida (``connections.snapshot``); sem ela, a cópia é lida
+    aqui. O cadastro passa a cópia pronta porque monta as tarefas dentro da transação do
+    banco, onde não pode consultá-lo.
     """
+    connection_id = _normalize_connection_id(repo.get("connection_id"))
+    if connection is None:
+        connection = connections.snapshot(connection_id, strict=False)
     return TaskInput(
         title=issue["title"],
         description=issue["body"],
@@ -249,6 +265,9 @@ def issue_task_input(issue: dict, repo: dict, repo_id: int) -> TaskInput:
             trusted=issue["trusted"],
         ),
         needs_completion=True,
+        connection_id=connection_id,
+        connection_name=connection.get("connection_name", ""),
+        connection_kind=connection.get("connection_kind", ""),
     )
 
 
@@ -281,7 +300,13 @@ def register_records(req: RepoCreateRequest) -> tuple[dict, list[RunContext]]:
     ``RepoError`` antes de qualquer gravação, e a gravação é uma transação só: nada fica
     pela metade. Os contextos devolvidos ainda não estão na memória nem no quadro: quem
     chama os publica com ``publish_imported`` (no laço de eventos, por causa do SSE).
+
+    A conexão padrão (``req.connection_id``; vazio = sem padrão) precisa existir: senão
+    responde 422 antes de consultar o GitHub. As tarefas importadas herdam essa conexão.
     """
+    connection_id = _normalize_connection_id(req.connection_id)
+    if connection_id is not None:
+        connections.validate_id(connection_id)
     info = verify_url(req.url)
     issues = info.pop("issues")
     selected, ignored = _split_issues(issues, req)
@@ -297,13 +322,16 @@ def register_records(req: RepoCreateRequest) -> tuple[dict, list[RunContext]]:
         "retry_max": req.retry_max,
         "cognitive_base_url": req.cognitive_base_url.strip(),
         "sync_issues": req.sync_issues,
+        "connection_id": connection_id,
     }
+    # Lida antes da transação: build_runs roda com o lock do banco e não pode consultá-lo.
+    connection = connections.snapshot(connection_id, strict=False)
     ctxs: list[RunContext] = []
 
     def build_runs(repo_id: int) -> list[tuple[Any, TaskInput]]:
         ctxs.clear()
         for issue in selected:
-            ctxs.append(RunContext(issue_task_input(issue, {**repo_data}, repo_id)))
+            ctxs.append(RunContext(issue_task_input(issue, {**repo_data}, repo_id, connection)))
         return [(ctx.run, ctx.task_input) for ctx in ctxs]
 
     try:
@@ -344,7 +372,8 @@ def update_defaults(repo_id: int, req: RepoUpdateRequest) -> dict:
     """Altera os padrões das tarefas novas do repositório (as já criadas não mudam).
 
     Sem ``sync_issues`` no corpo (None), a opção "Continuar trazendo issues novas"
-    mantém o valor atual.
+    mantém o valor atual. Sem ``connection_id`` (None), a conexão padrão também se mantém;
+    ``''`` remove o padrão e qualquer outro valor precisa ser uma conexão existente (422).
     """
     if database.get_repo(repo_id) is None:
         raise RepoError(404, "Repositório não encontrado.")
@@ -354,6 +383,13 @@ def update_defaults(repo_id: int, req: RepoUpdateRequest) -> dict:
     data = req.model_dump()
     if data.get("sync_issues") is None:
         data.pop("sync_issues", None)
+    if data.get("connection_id") is None:
+        data.pop("connection_id", None)
+    else:
+        connection_id = _normalize_connection_id(data["connection_id"])
+        if connection_id is not None:
+            connections.validate_id(connection_id)
+        data["connection_id"] = connection_id
     data["base_branch"] = base_branch
     data["cognitive_base_url"] = req.cognitive_base_url.strip()
     updated = database.update_repo_defaults(repo_id, data)
@@ -381,24 +417,41 @@ def remove(repo_id: int) -> None:
 
 
 # ──────────────────────────── vínculo das tarefas ────────────────────────────
-def bind_task(req: TaskInputRequest) -> TaskInputRequest:
-    """Liga a tarefa a um repositório cadastrado.
+def bind_task(req: TaskInputRequest,
+              current_connection_id: Optional[str] = None) -> TaskInputRequest:
+    """Liga a tarefa a um repositório cadastrado e resolve a conexão de LLM dela.
 
     Com ``repo_id``, o repositório precisa existir e a URL passa a ser a canônica dele.
     Sem ``repo_id``, vincula pela URL quando ela é de um repositório cadastrado; caso
     contrário a tarefa segue sem vínculo (compatibilidade com o fluxo só por URL).
+
+    Conexão: sem ``connection_id`` no corpo (None ou vazio), vale ``current_connection_id``
+    (a conexão atual da tarefa, num PUT) e, na falta dela, a conexão padrão do repositório
+    vinculado. O id final precisa ser de uma conexão existente (422).
     """
+    repo: Optional[dict] = None
     if req.repo_id is not None:
         repo = database.get_repo(req.repo_id)
         if repo is None:
             raise RepoError(422, "Repositório não cadastrado: escolha um repositório da lista.")
-        return req.model_copy(update={"repo_url": repo["url"]})
-    try:
-        ref = parse_repo_url(req.repo_url)
-    except RepoError:
-        return req
-    repo = database.get_repo_by_slug(ref.slug)
-    return req.model_copy(update={"repo_id": repo["id"]}) if repo else req
+        req = req.model_copy(update={"repo_url": repo["url"]})
+    else:
+        try:
+            ref: Optional[RepoRef] = parse_repo_url(req.repo_url)
+        except RepoError:
+            ref = None
+        if ref is not None:
+            repo = database.get_repo_by_slug(ref.slug)
+            if repo:
+                req = req.model_copy(update={"repo_id": repo["id"]})
+
+    connection_id = _normalize_connection_id(req.connection_id)
+    if connection_id is None:
+        connection_id = _normalize_connection_id(current_connection_id) or (
+            _normalize_connection_id(repo.get("connection_id")) if repo else None)
+    if connection_id is not None:
+        connections.validate_id(connection_id)
+    return req.model_copy(update={"connection_id": connection_id})
 
 
 # ──────────────────────────── migração das runs antigas ────────────────────────────

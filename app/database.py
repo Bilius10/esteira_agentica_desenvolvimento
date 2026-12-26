@@ -1,10 +1,11 @@
-"""Persistência SQLite dos repositórios cadastrados, das issues importadas e das runs.
+"""Persistência SQLite dos repositórios cadastrados, das issues importadas, das conexões de LLM
+e das runs.
 
 Camada de dados do multi-run: guarda repositórios (``repos``), as issues do GitHub
-vistas no cadastro e nas buscas (``repo_issues``), runs, steps e logs em um banco SQLite
-usando apenas ``sqlite3`` da stdlib, sem ORM. Há uma única conexão compartilhada
-(``check_same_thread=False``), protegida por um ``Lock`` para uso seguro pelas threads
-do engine. As escritas usam ``with conn:`` (commit/rollback).
+vistas no cadastro e nas buscas (``repo_issues``), as conexões de LLM (``connections``),
+runs, steps e logs em um banco SQLite usando apenas ``sqlite3`` da stdlib, sem ORM. Há uma
+única conexão compartilhada (``check_same_thread=False``), protegida por um ``Lock`` para uso
+seguro pelas threads do engine. As escritas usam ``with conn:`` (commit/rollback).
 
 Enums são gravados como string (``.value``) e campos JSON são desserializados
 na leitura. Os upserts usam ``INSERT ... ON CONFLICT DO UPDATE`` — nunca
@@ -23,6 +24,14 @@ trazendo issues novas", desligada por padrão: DEFAULT 0 nos repositórios já c
 ``repos.last_sync_at`` e ``repos.last_sync_error`` (hora e erro da última busca) e
 ``repo_issues.seen_hash`` (hash do título e do corpo da issue na última vez que a
 esteira a viu; NULL nos registros antigos, que a primeira busca só preenche).
+
+Conexões de LLM: a tabela ``connections`` (``CREATE TABLE IF NOT EXISTS``) guarda tipo,
+nome, endereço, datas e o resultado do último teste. Ela não tem coluna de chave: as chaves
+ficam no keystore (``app/processes/keystore.py``). A conexão padrão de cada repositório fica
+em ``repos.connection_id``, criada pela migração aditiva. A conexão de cada tarefa fica no
+``task_input_json`` (``connection_id`` e a cópia ``connection_name``/``connection_kind``),
+consultada com ``json_extract``. ``migrate_initial_connection`` cria, uma única vez, a conexão
+inicial das instalações antigas e vincula a ela as tarefas e os repositórios existentes.
 """
 from __future__ import annotations
 
@@ -64,6 +73,7 @@ _REPO_DEFAULTS: dict[str, Any] = {
     "retry_max": 3,
     "cognitive_base_url": "",
     "sync_issues": False,
+    "connection_id": None,
 }
 _REPO_BOOL_FIELDS = ("checkpoint_enabled", "lint_enabled", "sync_issues")
 
@@ -142,6 +152,19 @@ CREATE TABLE IF NOT EXISTS repo_issues (
     UNIQUE (repo_id, issue_number)
 );
 
+-- Conexões de LLM. Sem coluna de chave: as chaves ficam no keystore, fora do banco.
+CREATE TABLE IF NOT EXISTS connections (
+    id                TEXT PRIMARY KEY,
+    kind              TEXT NOT NULL,
+    name              TEXT NOT NULL,
+    base_url          TEXT NOT NULL DEFAULT '',
+    created_at        REAL NOT NULL,
+    updated_at        REAL,
+    last_test_at      REAL,
+    last_test_ok      INTEGER,
+    last_test_message TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
 CREATE INDEX IF NOT EXISTS idx_runs_phase ON runs(phase);
 CREATE INDEX IF NOT EXISTS idx_steps_run ON steps(run_id);
@@ -166,9 +189,10 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     ``db_path`` tem precedência sobre ``settings.db_path``; ``':memory:'`` é
     aceito (útil em testes). O diretório pai é criado quando necessário e uma
     conexão já aberta é fechada antes, permitindo reinicializar o banco.
-    Bancos antigos ganham a coluna ``runs.repo_id``, a tabela ``repo_issues`` e as
+    Bancos antigos ganham a coluna ``runs.repo_id``, a tabela ``repo_issues``, as
     colunas da busca de issues (``repos.sync_issues``, ``repos.last_sync_at``,
-    ``repos.last_sync_error`` e ``repo_issues.seen_hash``) sem perder dados.
+    ``repos.last_sync_error`` e ``repo_issues.seen_hash``), a tabela ``connections`` e a
+    coluna ``repos.connection_id`` sem perder dados.
     """
     global _conn
     path = db_path or settings.db_path
@@ -191,6 +215,9 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
             _ensure_column(conn, "repos", "last_sync_at", "REAL")
             _ensure_column(conn, "repos", "last_sync_error", "TEXT NOT NULL DEFAULT ''")
             _ensure_column(conn, "repo_issues", "seen_hash", "TEXT")
+            # Conexão padrão do repositório (NULL nos repositórios já cadastrados).
+            _ensure_column(conn, "repos", "connection_id", "TEXT REFERENCES connections(id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_repos_connection ON repos(connection_id)")
         _conn = conn
     return conn
 
@@ -604,7 +631,8 @@ def create_repo_with_issues(
     ``seen_hash`` do título e da descrição); as issues de ``ignored`` ficam registradas
     como ``ignored`` (sem hash). Qualquer exceção (inclusive slug repetido ou a mesma
     issue duas vezes, ``sqlite3.IntegrityError``) desfaz tudo. Devolve o repositório
-    gravado, lido depois do commit.
+    gravado, lido depois do commit. ``build_runs`` roda com o lock do banco: ele não pode
+    consultar o banco.
     """
     conn = _get_conn()
     now = time.time()
@@ -774,3 +802,141 @@ def link_run_repo(run_id: str, repo_id: int) -> bool:
             "UPDATE runs SET repo_id = ? WHERE id = ? AND repo_id IS NULL", (repo_id, run_id)
         )
         return cursor.rowcount == 1
+
+
+# ──────────────────────────── conexões de LLM ────────────────────────────
+_CONNECTION_SELECT = (
+    "SELECT id, kind, name, base_url, created_at, updated_at, last_test_at, last_test_ok, "
+    "last_test_message FROM connections"
+)
+# connection_id gravado no task_input da run; NULL quando o JSON é inválido ou não tem o campo.
+_RUN_CONNECTION = (
+    "CASE WHEN json_valid(task_input_json) "
+    "THEN json_extract(task_input_json, '$.connection_id') END"
+)
+
+
+def _connection_row_to_dict(row: sqlite3.Row) -> dict:
+    """Linha de ``connections`` como dict, com ``last_test_ok`` como ``bool`` ou ``None``."""
+    data = dict(row)
+    ok = data.get("last_test_ok")
+    data["last_test_ok"] = None if ok is None else bool(ok)
+    data["last_test_message"] = data.get("last_test_message") or ""
+    return data
+
+
+def _insert_connection(conn: sqlite3.Connection, connection_id: str, kind: str, name: str,
+                       base_url: str, now: float) -> None:
+    """INSERT da conexão na transação de quem chama."""
+    conn.execute(
+        "INSERT INTO connections (id, kind, name, base_url, created_at) VALUES (?, ?, ?, ?, ?)",
+        (connection_id, kind, name, base_url or "", now),
+    )
+
+
+def create_connection(data: dict) -> dict:
+    """Grava uma conexão (``id``, ``kind``, ``name`` e ``base_url``) e devolve o registro."""
+    conn = _get_conn()
+    with _lock, conn:
+        _insert_connection(conn, data["id"], data["kind"], data["name"],
+                           data.get("base_url", ""), time.time())
+    return get_connection(data["id"])
+
+
+def get_connection(connection_id: str) -> dict | None:
+    """Conexão pelo id, ou ``None``."""
+    rows = _fetchall(f"{_CONNECTION_SELECT} WHERE id = ?", (connection_id,))
+    return _connection_row_to_dict(rows[0]) if rows else None
+
+
+def list_connections() -> list[dict]:
+    """Conexões em ordem alfabética do nome."""
+    rows = _fetchall(f"{_CONNECTION_SELECT} ORDER BY name COLLATE NOCASE, created_at")
+    return [_connection_row_to_dict(r) for r in rows]
+
+
+def update_connection(connection_id: str, data: dict) -> dict | None:
+    """Atualiza só ``name`` e ``base_url`` (o tipo nunca muda) e grava ``updated_at``.
+
+    Devolve o registro atualizado, ou ``None`` se o id não existir.
+    """
+    fields = [key for key in ("name", "base_url") if key in data]
+    sets = [f"{key} = ?" for key in fields] + ["updated_at = ?"]
+    params = [data[key] for key in fields] + [time.time(), connection_id]
+    conn = _get_conn()
+    with _lock, conn:
+        cursor = conn.execute(f"UPDATE connections SET {', '.join(sets)} WHERE id = ?", params)
+        changed = cursor.rowcount
+    return get_connection(connection_id) if changed else None
+
+
+def set_connection_test(connection_id: str, at: float, ok: bool, message: str) -> None:
+    """Grava a hora, o resultado e o motivo do último teste da conexão."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute(
+            "UPDATE connections SET last_test_at = ?, last_test_ok = ?, last_test_message = ? "
+            "WHERE id = ?",
+            (at, 1 if ok else 0, message or "", connection_id),
+        )
+
+
+def delete_connection(connection_id: str) -> None:
+    """Apaga a conexão (quem chama confere antes se ela está em uso)."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute("DELETE FROM connections WHERE id = ?", (connection_id,))
+
+
+def count_connections() -> int:
+    """Quantas conexões estão cadastradas."""
+    return _fetchall("SELECT COUNT(*) FROM connections")[0][0]
+
+
+def connection_usage(connection_id: str) -> dict:
+    """Quem usa a conexão: ``{'runs': [{id, title}], 'repos': [{id, full_name}]}``.
+
+    Só contam as runs não concluídas (``status != 'done'``) com ``connection_id`` no
+    ``task_input_json`` e os repositórios com a conexão padrão.
+    """
+    runs = _fetchall(
+        f"SELECT id, title FROM runs WHERE status != ? AND {_RUN_CONNECTION} = ? "
+        "ORDER BY created_at, rowid",
+        (RunStatus.DONE.value, connection_id),
+    )
+    repos = _fetchall(
+        "SELECT id, full_name FROM repos WHERE connection_id = ? "
+        "ORDER BY full_name COLLATE NOCASE, id",
+        (connection_id,),
+    )
+    return {"runs": [dict(r) for r in runs], "repos": [dict(r) for r in repos]}
+
+
+def migrate_initial_connection(connection_id: str, name: str, kind: str) -> dict | None:
+    """Cria a conexão inicial de uma instalação antiga e vincula tudo a ela. Idempotente.
+
+    Numa única transação, sob o lock: devolve ``None`` se já existir alguma conexão ou se
+    não houver nenhuma run nem repositório (instalação nova). Senão, grava a conexão, copia
+    ``connection_id``, ``connection_name`` e ``connection_kind`` para o ``task_input_json`` das
+    runs que ainda não têm conexão e a torna padrão dos repositórios sem conexão. Devolve a
+    conexão criada.
+    """
+    conn = _get_conn()
+    with _lock, conn:
+        if conn.execute("SELECT 1 FROM connections LIMIT 1").fetchone():
+            return None
+        has_runs = conn.execute("SELECT 1 FROM runs LIMIT 1").fetchone()
+        has_repos = conn.execute("SELECT 1 FROM repos LIMIT 1").fetchone()
+        if not has_runs and not has_repos:
+            return None
+        _insert_connection(conn, connection_id, kind, name, "", time.time())
+        conn.execute(
+            "UPDATE runs SET task_input_json = json_set(task_input_json, "
+            "'$.connection_id', ?, '$.connection_name', ?, '$.connection_kind', ?) "
+            f"WHERE task_input_json IS NOT NULL AND json_valid(task_input_json) "
+            f"AND {_RUN_CONNECTION} IS NULL",
+            (connection_id, name, kind),
+        )
+        conn.execute("UPDATE repos SET connection_id = ? WHERE connection_id IS NULL",
+                     (connection_id,))
+    return get_connection(connection_id)

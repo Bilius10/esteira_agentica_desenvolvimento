@@ -20,6 +20,11 @@ os lidos e os gravados no cache); as falhas saem como subclasses de ``ProviderEr
 (``classify_cli_error``), com os tokens gastos (``add_usage``). A correção de formato do CLI
 é uma chamada nova, feita por ``call_agent`` (``handles_format_correction = False``), e quem
 repete as falhas repetíveis também é ``call_agent`` (``handles_retries = False``).
+
+Teste da conexão (``test_connection``): nunca chama ``claude -p`` e não gasta tokens. Confere
+o binário com ``claude --version`` (com tempo limite, ``_TEST_TIMEOUT_S``) e o login por
+heurística (``ANTHROPIC_API_KEY`` no ambiente ou um dos arquivos de ``_LOGIN_MARKERS``). A
+lista de modelos (``list_models``) é fixa: default, opus, sonnet e haiku.
 """
 from __future__ import annotations
 
@@ -41,7 +46,16 @@ from app.pipeline.llm.activity import (
     looks_like_answer,
     short,
 )
-from app.pipeline.llm.base import Activity, ActivityCallback, AgentRequest, AgentResult, Provider
+from app.pipeline.llm.base import (
+    Activity,
+    ActivityCallback,
+    AgentRequest,
+    AgentResult,
+    ConnectionConfig,
+    ConnectionTestResult,
+    ModelInfo,
+    Provider,
+)
 from app.pipeline.llm.errors import (
     AuthError,
     NoCreditError,
@@ -502,6 +516,82 @@ async def run_agent_async(
     )
 
 
+# ──────────────────────────── teste da conexão e modelos ────────────────────────────
+# Só a consulta curta do teste (``claude --version``) tem limite de tempo, como a sondagem
+# do ``--help``. Os dois valores ficam no nível do módulo para os testes trocarem.
+_TEST_TIMEOUT_S = 10
+# Arquivos que o ``claude login`` costuma deixar na pasta do usuário.
+_LOGIN_MARKERS: tuple[Path, ...] = (
+    Path.home() / ".claude" / ".credentials.json",
+    Path.home() / ".claude.json",
+)
+# Aliases aceitos pelo CLI: "default" usa o modelo padrão da conta.
+_CLI_MODELS = ("default", "opus", "sonnet", "haiku")
+
+_NOT_INSTALLED = "CLI do Claude não instalado. Instale-o e rode claude login."
+_NO_ANSWER = "O CLI do Claude não respondeu a tempo."
+_NO_LOGIN = "CLI do Claude sem login. Rode claude login (ou defina ANTHROPIC_API_KEY)."
+
+
+def _cli_failed(code: Any) -> ConnectionTestResult:
+    return ConnectionTestResult(False, f"O CLI do Claude não funcionou (código {code}).")
+
+
+def _has_login() -> bool:
+    """Heurística de login: ``ANTHROPIC_API_KEY`` preenchida ou um marcador do login."""
+    if os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        return True
+    return any(Path(marker).exists() for marker in _LOGIN_MARKERS)
+
+
+async def _check_version(claude: str) -> Optional[ConnectionTestResult]:
+    """Roda ``claude --version``; devolve a falha ou ``None`` quando o binário respondeu."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            claude, "--version",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=_cli_env(claude),
+        )
+    except Exception:
+        return _cli_failed(127)
+    try:
+        await asyncio.wait_for(proc.communicate(), timeout=_TEST_TIMEOUT_S)
+    except asyncio.CancelledError:
+        await _stop_process(proc)
+        raise
+    except asyncio.TimeoutError:
+        await _stop_process(proc)
+        return ConnectionTestResult(False, _NO_ANSWER)
+    except Exception:
+        await _stop_process(proc)
+        return _cli_failed(proc.returncode if proc.returncode is not None else "desconhecido")
+    if proc.returncode != 0:
+        return _cli_failed(proc.returncode)
+    return None
+
+
+async def check_cli_connection() -> ConnectionTestResult:
+    """Teste rápido do CLI do Claude, sem gastar tokens (nunca chama ``claude -p``).
+
+    1. o binário precisa existir (``claude_cli_path``);
+    2. ``claude --version`` precisa responder com código 0 dentro de ``_TEST_TIMEOUT_S``;
+    3. login por heurística: o CLI não oferece um comando conhecido que confira a
+       autenticação sem gastar tokens. Vale como autenticado se ``ANTHROPIC_API_KEY`` estiver
+       preenchida no ambiente ou se existir algum arquivo de ``_LOGIN_MARKERS``.
+    """
+    claude = claude_cli_path()
+    if not claude:
+        return ConnectionTestResult(False, _NOT_INSTALLED)
+    failure = await _check_version(claude)
+    if failure is not None:
+        return failure
+    if not _has_login():
+        return ConnectionTestResult(False, _NO_LOGIN)
+    return ConnectionTestResult(True, "")
+
+
 # ──────────────────────────── provedor ────────────────────────────
 class ClaudeCliProvider(Provider):
     """Provedor que roda cada agente numa sessão nova do CLI do Claude."""
@@ -520,3 +610,11 @@ class ClaudeCliProvider(Provider):
             request.model, request.system_prompt, request.user_message,
             request.effort, request.workspace, on_activity,
         )
+
+    async def test_connection(self, config: ConnectionConfig) -> ConnectionTestResult:
+        """Confere o binário e o login (heurística), sem gastar tokens."""
+        return await check_cli_connection()
+
+    async def list_models(self, config: ConnectionConfig) -> list[ModelInfo]:
+        """Lista fixa dos aliases do CLI."""
+        return [ModelInfo(name) for name in _CLI_MODELS]

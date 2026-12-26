@@ -8,6 +8,9 @@ from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -18,6 +21,8 @@ from app import database
 from app.config import WEB_DIR, ensure_dirs, settings
 from app.events import EventBus, global_bus
 from app.models import (
+    ConnectionCreateRequest,
+    ConnectionUpdateRequest,
     RepoCreateRequest,
     RepoUpdateRequest,
     RepoVerifyRequest,
@@ -26,21 +31,31 @@ from app.models import (
 )
 from app.pipeline import lifecycle, steps  # noqa: F401  (steps registra os handlers)
 from app.pipeline.engine import RUNS, RunContext, create_run, get_run, init_semaphore
-from app.pipeline.llm.claude_cli import claude_cli_path
-from app.processes import attachments, issue_sync, repos
+from app.processes import attachments, connections, issue_sync, repos
 from app.processes.runner import offload
+
+_CONNECTIONS_PATH = "/api/connections"
 
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
-    """Prepara o banco e as runs, mantém os laços periódicos e os encerra com o servidor."""
+    """Prepara o banco e as runs, mantém os laços periódicos e os encerra com o servidor.
+
+    Ordem: banco, vínculo das runs antigas aos repositórios, conexão inicial (instalação
+    antiga sem conexão) e só então a restauração das runs, que já voltam com a conexão.
+    """
     ensure_dirs()
     database.init_db()
+    log = logging.getLogger("esteira")
     try:
         repos.migrate_runs()
     except Exception:
         # Uma migração com problema não pode impedir o servidor de subir.
-        logging.getLogger("esteira").exception("falha na migração de repositórios")
+        log.exception("falha na migração de repositórios")
+    try:
+        connections.migrate_initial()
+    except Exception:
+        log.exception("falha na migração da conexão inicial")
     init_semaphore()
     lifecycle.restore_runs()
     loops = [asyncio.create_task(lifecycle.retention_loop()),
@@ -87,6 +102,22 @@ async def _on_repo_error(_: Request, exc: repos.RepoError) -> JSONResponse:
     return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
 
 
+@app.exception_handler(connections.ConnectionsError)
+async def _on_connections_error(_: Request, exc: connections.ConnectionsError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
+
+
+@app.exception_handler(RequestValidationError)
+async def _on_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Erros de validação do corpo. Nas rotas de conexão, sem ``input`` e ``ctx``: eles
+    repetiriam o corpo enviado, que pode trazer a chave."""
+    if request.url.path.startswith(_CONNECTIONS_PATH):
+        errors = [{key: value for key, value in dict(error).items() if key not in ("input", "ctx")}
+                  for error in exc.errors()]
+        return JSONResponse({"detail": jsonable_encoder(errors)}, status_code=422)
+    return await request_validation_exception_handler(request, exc)
+
+
 def _live_run(task_id: str) -> RunContext:
     """Run que ainda aceita ações; 404 se não existe ou já foi concluída."""
     ctx = get_run(task_id)
@@ -116,9 +147,10 @@ def _event_stream(bus: EventBus, request: Request, last_id: int) -> EventSourceR
 # ──────────────────────────── quadro ────────────────────────────
 @app.get("/api/health")
 async def health() -> dict:
+    """Situação do servidor. Não chama o CLI: ``has_connection`` diz se há alguma conexão."""
     return {
         "ok": True,
-        "claude_cli": claude_cli_path() is not None,
+        "has_connection": database.count_connections() > 0,
         "max_concurrent_runs": settings.max_concurrent_runs,
         "active_runs": sum(ctx.active for ctx in RUNS.values()),
         "attachments": {
@@ -165,6 +197,53 @@ async def runs_summary_endpoint() -> JSONResponse:
 @app.get("/api/board/events")
 async def board_events(request: Request, last_id: int = 0) -> EventSourceResponse:
     return _event_stream(global_bus, request, last_id)
+
+
+# ─── conexões de LLM ───
+# /kinds vem antes de /{connection_id}, para não ser tomado por um id.
+@app.get("/api/connections/kinds")
+async def connection_kinds_endpoint() -> JSONResponse:
+    """Tipos de conexão que podem ser cadastrados nesta versão."""
+    return JSONResponse({"kinds": connections.available_kinds()})
+
+
+@app.get("/api/connections")
+async def list_connections_endpoint() -> JSONResponse:
+    return JSONResponse({"connections": await offload(connections.list_all)})
+
+
+@app.post("/api/connections")
+async def create_connection_endpoint(body: ConnectionCreateRequest) -> JSONResponse:
+    """Cadastra a conexão. A chave só entra: a resposta traz só ``has_key`` e o sufixo."""
+    return JSONResponse(await offload(connections.create, body), status_code=201)
+
+
+@app.get("/api/connections/{connection_id}")
+async def get_connection_endpoint(connection_id: str) -> JSONResponse:
+    return JSONResponse(await offload(connections.get, connection_id))
+
+
+@app.put("/api/connections/{connection_id}")
+async def update_connection_endpoint(connection_id: str,
+                                     body: ConnectionUpdateRequest) -> JSONResponse:
+    return JSONResponse(await offload(connections.update, connection_id, body))
+
+
+@app.delete("/api/connections/{connection_id}")
+async def delete_connection_endpoint(connection_id: str) -> JSONResponse:
+    await offload(connections.remove, connection_id)
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/connections/{connection_id}/test")
+async def check_connection_endpoint(connection_id: str) -> JSONResponse:
+    """Teste rápido da conexão: ``{ok, message, connection}``."""
+    return JSONResponse(await connections.test(connection_id))
+
+
+@app.get("/api/connections/{connection_id}/models")
+async def connection_models_endpoint(connection_id: str) -> JSONResponse:
+    return JSONResponse(await connections.models(connection_id))
 
 
 # ─── repositórios ───
@@ -223,7 +302,8 @@ async def delete_repo_endpoint(repo_id: int) -> JSONResponse:
 @app.post("/api/runs")
 async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
     req = repos.bind_task(req)
-    task_input = TaskInput(**req.model_dump())
+    # O nome e o tipo da conexão vêm do servidor: o corpo não consegue forjar a cópia.
+    task_input = TaskInput(**req.model_dump(), **connections.snapshot(req.connection_id))
     create_run(task_input)
     return JSONResponse({"task_id": task_input.task_id})
 
@@ -247,7 +327,8 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
 @app.put("/api/runs/{task_id}")
 async def update_run_endpoint(task_id: str, req: TaskInputRequest) -> JSONResponse:
     ctx = _live_run(task_id)  # antes do vínculo: run inexistente continua sendo 404
-    req = repos.bind_task(req)
+    # Sem connection_id no corpo, a tarefa mantém a conexão atual.
+    req = repos.bind_task(req, current_connection_id=ctx.task_input.connection_id)
     lifecycle.update(ctx, req)
     return JSONResponse({"ok": True, "task_id": task_id})
 
@@ -285,7 +366,8 @@ async def delete_attachment_endpoint(task_id: str, name: str) -> JSONResponse:
 
 @app.post("/api/runs/{task_id}/start")
 async def start_run_endpoint(task_id: str) -> JSONResponse:
-    lifecycle.start(_live_run(task_id))
+    """Inicia a tarefa depois do teste rápido da conexão (409 com o motivo se falhar)."""
+    await lifecycle.start_checked(_live_run(task_id))
     return JSONResponse({"ok": True})
 
 

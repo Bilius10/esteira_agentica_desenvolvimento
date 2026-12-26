@@ -1,6 +1,7 @@
 """Repositórios cadastrados: normalização, verificação (gh dublado), issues, API, conflitos e migração."""
 import json
 import sqlite3
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,6 +15,7 @@ from app.models import RepoCreateRequest, RunStatus, TaskInput, TaskSettings
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS, create_run, get_run
 from app.processes import repos
+from tests.conftest import default_connection
 
 OK_REPO = json.dumps({"full_name": "Acme/Api", "default_branch": "develop",
                       "permissions": {"push": True}})
@@ -704,3 +706,65 @@ def test_issue_task_input_usa_os_padroes_do_repositorio():
                                                retry_max=5)
     assert task_input.needs_completion is True and task_input.user_edited is False
     assert task_input.issue.number == 4 and task_input.issue.trusted is False
+
+
+# ── conexão padrão do repositório ──
+def test_cadastro_com_conexao_grava_no_repositorio(client, gh):
+    conn = default_connection()
+    repo = _register(client, connection_id=conn["id"])
+    assert repo["connection_id"] == conn["id"]
+    assert database.get_repo(repo["id"])["connection_id"] == conn["id"]
+    assert client.get("/api/repos").json()["repos"][0]["connection_id"] == conn["id"]
+
+
+def test_cadastro_com_conexao_inexistente_responde_422_sem_gravar(client, gh):
+    response = client.post("/api/repos", json={"url": "https://github.com/acme/api", **DEFAULTS,
+                                               "connection_id": str(uuid.uuid4())})
+    assert response.status_code == 422
+    assert "Conexão não encontrada" in response.json()["detail"]
+    assert database.list_repos() == []
+    assert gh.calls == []
+
+
+def test_editar_padroes_mantem_troca_e_remove_a_conexao(client, gh):
+    conn = default_connection()
+    other = database.create_connection({"id": str(uuid.uuid4()), "kind": "claude_cli",
+                                        "name": "Outra"})
+    repo = _register(client, connection_id=conn["id"])
+    body = {"base_branch": "develop"}
+    kept = client.put(f"/api/repos/{repo['id']}", json=body)
+    assert kept.status_code == 200 and kept.json()["connection_id"] == conn["id"]
+    changed = client.put(f"/api/repos/{repo['id']}", json={**body, "connection_id": other["id"]})
+    assert changed.status_code == 200 and changed.json()["connection_id"] == other["id"]
+    bad = client.put(f"/api/repos/{repo['id']}", json={**body, "connection_id": str(uuid.uuid4())})
+    assert bad.status_code == 422 and "Conexão não encontrada" in bad.json()["detail"]
+    assert database.get_repo(repo["id"])["connection_id"] == other["id"]
+    removed = client.put(f"/api/repos/{repo['id']}", json={**body, "connection_id": ""})
+    assert removed.status_code == 200 and removed.json()["connection_id"] is None
+
+
+def test_issue_task_input_copia_a_conexao_do_repositorio():
+    conn = default_connection()
+    repo = database.create_repo({"slug": "acme/api", "full_name": "Acme/Api",
+                                 "url": "https://github.com/Acme/Api", "connection_id": conn["id"]})
+    [issue] = github_mod.parse_issues(_issue_line(4, "Exportar CSV", body="Gerar"))
+    task_input = repos.issue_task_input(issue, repo, repo["id"])
+    assert (task_input.connection_id, task_input.connection_name, task_input.connection_kind) == (
+        conn["id"], "Claude (CLI)", "claude_cli")
+
+    loose = database.create_repo({"slug": "acme/web", "full_name": "Acme/Web",
+                                  "url": "https://github.com/Acme/Web"})
+    task_input = repos.issue_task_input(issue, loose, loose["id"])
+    assert (task_input.connection_id, task_input.connection_name, task_input.connection_kind) == (
+        None, "", "")
+
+
+def test_tarefas_importadas_no_cadastro_herdam_a_conexao(client, gh):
+    gh.issue_responses["acme/api"] = (0, _issue_line(3, "Tela de perfil"))
+    conn = default_connection()
+    repo = _register(client, import_issues=[3], offered_issues=[3], connection_id=conn["id"])
+    [record] = database.list_repo_issues(repo["id"])
+    task_input = get_run(record["run_id"]).task_input
+    assert (task_input.connection_id, task_input.connection_name, task_input.connection_kind) == (
+        conn["id"], "Claude (CLI)", "claude_cli")
+    assert database.get_run(record["run_id"])["task_input"]["connection_name"] == "Claude (CLI)"

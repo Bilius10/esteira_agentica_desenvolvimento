@@ -1,6 +1,8 @@
 """Contrato comum de provedor de LLM: erros tipados, retry por tipo, registro, fachada,
-reexportações de compatibilidade e bases cognitivas neutras. Nada aqui chama o CLI real."""
+reexportações de compatibilidade, bases cognitivas neutras, teste da conexão e lista de
+modelos. Nada aqui chama o CLI real."""
 import asyncio
+import os
 import re
 from pathlib import Path
 
@@ -175,6 +177,17 @@ def test_registro_com_tipo_desconhecido_para_com_erro_claro(kind):
         registry.get_provider(kind)
     assert "Disponíveis: claude_cli" in str(err.value)
     assert not err.value.retryable
+
+
+def test_registro_lista_so_os_tipos_com_provedor():
+    assert set(registry.CONNECTION_KINDS) == {"claude_cli", "codex_cli", "anthropic_api",
+                                              "openai_api", "gemini_api", "ollama"}
+    assert registry.CONNECTION_KINDS["ollama"] == {"label": "Ollama", "uses_base_url": True}
+    assert registry.available_kinds() == [
+        {"kind": "claude_cli", "label": "Claude (CLI)", "uses_base_url": False}]
+    assert registry.is_available("claude_cli") and registry.is_available(" claude_cli ")
+    assert not registry.is_available("openai_api") and not registry.is_available("xpto")
+    assert not registry.is_available("") and not registry.is_available(None)
 
 
 def test_provedor_do_claude_repassa_o_pedido(monkeypatch, tmp_path):
@@ -501,3 +514,103 @@ def test_pedido_com_on_retry_continua_igual():
 def test_claude_cli_nao_corrige_na_mesma_conversa():
     assert claude_cli.ClaudeCliProvider.handles_format_correction is False
     assert llm_base.Provider.handles_format_correction is False
+
+
+# ── conexões: operações padrão do Provider ──
+def test_provedor_sem_operacoes_novas_usa_os_padroes():
+    config = llm_base.ConnectionConfig("gravador", api_key="sk-segredo")
+    assert asyncio.run(Recorder().test_connection(config)) == llm_base.ConnectionTestResult(True, "")
+    assert asyncio.run(Recorder().list_models(config)) == []
+    assert "sk-segredo" not in repr(config)
+    assert config == llm_base.ConnectionConfig("gravador")
+
+
+# ── teste da conexão do claude_cli (sem gastar tokens) ──
+def _fake_cli(tmp_path, body):
+    """Script que faz as vezes do CLI: registra os argv recebidos e roda ``body``."""
+    log = tmp_path / "argv.log"
+    script = tmp_path / "claude"
+    script.write_text("#!/bin/sh\n" + f'echo "$@" >> "{log}"\n' + body + "\n", encoding="utf-8")
+    script.chmod(0o755)
+    return script, log
+
+
+def _test_cli(monkeypatch, script, markers):
+    monkeypatch.setattr(claude_cli, "claude_cli_path", lambda: str(script))
+    monkeypatch.setattr(claude_cli, "_LOGIN_MARKERS", tuple(markers))
+    config = llm_base.ConnectionConfig("claude_cli")
+    return asyncio.run(claude_cli.ClaudeCliProvider().test_connection(config))
+
+
+def _assert_never_prompted(log):
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert lines and all(line == "--version" for line in lines)
+    assert not any("-p" in line.split() for line in lines)
+
+
+def test_claude_cli_nao_instalado(monkeypatch):
+    monkeypatch.setattr(claude_cli, "claude_cli_path", lambda: None)
+    result = asyncio.run(claude_cli.ClaudeCliProvider().test_connection(
+        llm_base.ConnectionConfig("claude_cli")))
+    assert result.ok is False and "CLI do Claude não instalado" in result.message
+
+
+@pytest.mark.skipif(os.name == "nt", reason="script de shell")
+def test_claude_cli_sem_login_e_com_login(monkeypatch, tmp_path):
+    script, log = _fake_cli(tmp_path, 'echo "2.1.0 (Claude Code)"')
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    missing = tmp_path / "nao-existe.json"
+    result = _test_cli(monkeypatch, script, [missing])
+    assert result.ok is False and "sem login" in result.message
+
+    marker = tmp_path / ".credentials.json"
+    marker.write_text("{}", encoding="utf-8")
+    assert _test_cli(monkeypatch, script, [missing, marker]) == llm_base.ConnectionTestResult(True, "")
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-x")
+    assert _test_cli(monkeypatch, script, [missing]).ok is True
+    _assert_never_prompted(log)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="script de shell")
+def test_claude_cli_com_codigo_de_erro(monkeypatch, tmp_path):
+    script, log = _fake_cli(tmp_path, "exit 1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-x")
+    result = _test_cli(monkeypatch, script, [])
+    assert result.ok is False and "código 1" in result.message
+    _assert_never_prompted(log)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="script de shell")
+def test_claude_cli_que_nao_responde_a_tempo(monkeypatch, tmp_path):
+    script, log = _fake_cli(tmp_path, "exec sleep 30")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-x")
+    monkeypatch.setattr(claude_cli, "_TEST_TIMEOUT_S", 0.3)
+    result = _test_cli(monkeypatch, script, [])
+    assert result.ok is False and "não respondeu a tempo" in result.message
+    _assert_never_prompted(log)
+
+
+def test_claude_cli_lista_modelos_fixos():
+    models = asyncio.run(claude_cli.ClaudeCliProvider().list_models(
+        llm_base.ConnectionConfig("claude_cli")))
+    assert [m.name for m in models] == ["default", "opus", "sonnet", "haiku"]
+    assert all(m.context_window is None and m.max_output_tokens is None for m in models)
+
+
+# ── call_agent escolhe o provedor pelo tipo da conexão ──
+def test_call_agent_usa_o_provedor_do_tipo_da_conexao(monkeypatch, tmp_path):
+    gravador = Recorder(text='{"a": 1}')
+    padrao = Recorder(text='{"b": 2}')
+    monkeypatch.setitem(registry._PROVIDERS, "gravador", gravador)
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", padrao)
+    ctx = _ctx(tmp_path)
+    ctx.task_input = ctx.task_input.model_copy(update={"connection_kind": "gravador"})
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p")) == {"a": 1}
+    assert len(gravador.requests) == 1 and padrao.requests == []
+
+    old = make_ctx(connection=False)
+    old.workspace = tmp_path
+    assert old.task_input.connection_kind == ""
+    assert asyncio.run(prompting.call_agent(old, "s7", "coder", "p")) == {"b": 2}
+    assert len(padrao.requests) == 1 and len(gravador.requests) == 1

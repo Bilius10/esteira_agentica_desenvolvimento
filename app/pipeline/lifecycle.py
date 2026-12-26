@@ -1,4 +1,9 @@
-"""Ciclo de vida das runs: iniciar, tentar de novo, editar, restaurar após reinício e excluir."""
+"""Ciclo de vida das runs: iniciar, tentar de novo, editar, restaurar após reinício e excluir.
+
+Para iniciar, a tarefa precisa de uma conexão de LLM que exista. Pela API, o início passa
+por ``start_checked``, que também faz o teste rápido da conexão (e se protege do duplo
+clique) antes de lançar a run; ``start`` confere só a existência da conexão.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -11,13 +16,19 @@ from app import config, database
 from app.events import global_bus, now_ts
 from app.models import LogLevel, LogLine, RunStatus, StepStatus, TaskInput, TaskInputRequest
 from app.pipeline.engine import RUNS, WAIT_MARKS, PipelineEngine, RunContext
-from app.processes import attachments, git_ops, storage
+from app.processes import attachments, connections, git_ops, storage
 from app.processes.runner import offload
 
 logger = logging.getLogger("esteira")
 
 _ACTIVE = (StepStatus.RUNNING, StepStatus.WAITING)
 _SETTLED = (StepStatus.DONE, StepStatus.SKIPPED)
+
+_NO_CONNECTION = "Escolha uma conexão de LLM para esta tarefa antes de iniciar."
+_CONNECTION_GONE = "A conexão desta tarefa não existe mais: escolha outra antes de iniciar."
+
+# Tarefas com o teste da conexão em andamento (proteção contra o duplo clique em Iniciar).
+_STARTING: set[str] = set()
 
 
 class RunConflict(Exception):
@@ -30,8 +41,8 @@ def _launch(ctx: RunContext, start_at: Optional[str] = None) -> None:
     ctx.task = asyncio.create_task(PipelineEngine().run(ctx, start_at))
 
 
-def start(ctx: RunContext) -> None:
-    """Inicia uma run do backlog. A tarefa importada de uma issue precisa estar completa."""
+def _ensure_startable(ctx: RunContext) -> None:
+    """A run precisa estar no backlog e, se veio de uma issue, completa."""
     if ctx.active or ctx.run.status != RunStatus.IDLE:
         raise RunConflict("esta tarefa já foi iniciada")
     if ctx.task_input.needs_completion:
@@ -39,11 +50,56 @@ def start(ctx: RunContext) -> None:
             "Complete os dados desta tarefa antes de iniciar: ela veio de uma issue "
             "e a descrição ainda não foi revisada."
         )
+
+
+def _ensure_connection(ctx: RunContext) -> None:
+    """A tarefa precisa ter uma conexão de LLM, e ela precisa existir."""
+    connection_id = ctx.task_input.connection_id
+    if not connection_id:
+        raise RunConflict(_NO_CONNECTION)
+    if database.get_connection(connection_id) is None:
+        raise RunConflict(_CONNECTION_GONE)
+
+
+def start(ctx: RunContext) -> None:
+    """Inicia uma run do backlog. A tarefa importada de uma issue precisa estar completa e
+    a tarefa precisa ter uma conexão de LLM existente (sem teste: ver ``start_checked``)."""
+    _ensure_startable(ctx)
+    _ensure_connection(ctx)
     _launch(ctx)
 
 
+async def start_checked(ctx: RunContext) -> None:
+    """Inicia a run depois do teste rápido da conexão (o caminho usado pela API).
+
+    Confere a situação da run e a conexão, testa a conexão (um segundo pedido durante o
+    teste recebe ``RunConflict``) e só então chama ``start``, que confere tudo de novo. Se
+    o teste falhar, lança ``RunConflict`` com o motivo e a tarefa continua no backlog.
+    """
+    _ensure_startable(ctx)
+    _ensure_connection(ctx)
+    task_id = ctx.run.task_id
+    if task_id in _STARTING:
+        raise RunConflict("esta tarefa já está sendo iniciada")
+    _STARTING.add(task_id)
+    try:
+        result = await connections.test(ctx.task_input.connection_id)
+    except connections.ConnectionsError:
+        raise RunConflict(_CONNECTION_GONE) from None
+    finally:
+        _STARTING.discard(task_id)
+    if not result["ok"]:
+        name = (result.get("connection") or {}).get("name") or ctx.task_input.connection_name
+        raise RunConflict(f"A conexão {name} não passou no teste: {result['message']}")
+    start(ctx)
+
+
 def retry(ctx: RunContext) -> str:
-    """Retoma a run a partir da etapa em que ela parou."""
+    """Retoma a run a partir da etapa em que ela parou.
+
+    O retry reaproveita o ``task_input`` da run: não testa a conexão de novo nem troca a
+    conexão ou o modelo (o mesmo vale para as rodadas de ajuste do PR).
+    """
     failed = ctx.failed_step()
     if ctx.active or ctx.run.status != RunStatus.ERROR or failed is None:
         raise RunConflict("esta tarefa não está parada em um erro")
@@ -71,6 +127,22 @@ def _save_input(ctx: RunContext, new_input: TaskInput) -> None:
     ctx.emit_run()
 
 
+def _connection_copy(ctx: RunContext, connection_id: Optional[str]) -> dict:
+    """Cópia do nome e do tipo da conexão para a tarefa editada.
+
+    Uma conexão nova precisa existir (``ConnectionsError`` 422). Mantendo a conexão atual,
+    se ela não existir mais, a cópia antiga é preservada.
+    """
+    current = ctx.task_input
+    if connection_id != current.connection_id:
+        return connections.snapshot(connection_id)
+    copy = connections.snapshot(connection_id, strict=False)
+    if connection_id and not copy["connection_kind"]:
+        return {"connection_name": current.connection_name,
+                "connection_kind": current.connection_kind}
+    return copy
+
+
 def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
     """Edita os dados de entrada de uma run que nunca foi iniciada.
 
@@ -88,6 +160,9 @@ def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
     nunca mais sobrescreve o texto dela. Salvar também apaga o aviso de "issue alterada
     no GitHub" (``issue.changed``), porque o usuário revisou a tarefa com o aviso à
     vista; o aviso de "issue fechada" (``issue.closed``) continua.
+
+    Sem ``connection_id`` no corpo, a conexão atual da tarefa se mantém. A cópia do nome e
+    do tipo da conexão é gravada junto (``connections.snapshot``).
     """
     _ensure_editable(ctx)
     issue = ctx.task_input.issue
@@ -97,12 +172,18 @@ def update(ctx: RunContext, req: TaskInputRequest) -> TaskInput:
         )
 
     data = req.model_dump()
+    data.pop("connection_name", None)
+    data.pop("connection_kind", None)
     if not data["agent_prompts"]:
         data["agent_prompts"] = dict(ctx.task_input.agent_prompts)
     if not data["attachments"]:
         data["attachments"] = list(ctx.task_input.attachments)
+    if not data.get("connection_id"):
+        data["connection_id"] = ctx.task_input.connection_id
+    copy = _connection_copy(ctx, data["connection_id"])
     new_input = TaskInput(
         **data,
+        **copy,
         task_id=ctx.run.task_id,
         issue=issue.model_copy(update={"changed": False}) if issue else None,
         needs_completion=issue is not None and not data["description"].strip(),
@@ -206,6 +287,10 @@ def _restore(row: dict[str, Any]) -> RunContext:
     ``TaskInput`` aceita) e continua sem poder iniciar. Uma tarefa importada antiga e já
     completa (gravada antes de existir ``user_edited``) volta marcada como editada: a
     busca de issues nunca sobrescreve o texto dela.
+
+    Um ``task_input_json`` antigo, sem ``connection_id``/``connection_name``/
+    ``connection_kind``, também é aceito: a tarefa volta sem conexão e só inicia depois de
+    escolher uma.
     """
     task_input = TaskInput(**row["task_input"])
     if task_input.repo_id is None and row.get("repo_id"):

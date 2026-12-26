@@ -1,8 +1,8 @@
 """Modelos de dados da esteira.
 
 Inclui o contrato de entrada (``task_input.json``, produzido pela task-01), os
-modelos dos repositórios cadastrados e os modelos de estado de execução/etapa
-usados pela UI de acompanhamento.
+modelos dos repositórios cadastrados, os corpos das conexões de LLM e os modelos de
+estado de execução/etapa usados pela UI de acompanhamento.
 
 Os contratos de handoff entre as etapas (analyst_output, plan_output, ...) também
 ficam aqui.
@@ -13,7 +13,7 @@ import uuid
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, SecretStr, model_validator
 
 
 # ──────────────────────────── enums ────────────────────────────
@@ -81,6 +81,9 @@ class TaskInputRequest(BaseModel):
     cognitive_base_url: str = ""
     agent_prompts: dict[str, str] = Field(default_factory=dict)  # skill custom por agente
     settings: TaskSettings = Field(default_factory=TaskSettings)
+    # Conexão de LLM da tarefa. Opcional: tarefas antigas continuam abrindo, mas só iniciam
+    # depois de escolher uma conexão.
+    connection_id: Optional[str] = None
 
     @model_validator(mode="after")
     def check_description(self) -> "TaskInputRequest":
@@ -96,9 +99,10 @@ class TaskInputRequest(BaseModel):
 class TaskInput(TaskInputRequest):
     """``task_input.json`` — contrato de saída da task-01.
 
-    ``issue``, ``needs_completion`` e ``user_edited`` existem só aqui, e não em
-    ``TaskInputRequest``: um POST/PUT não consegue forjar a issue de origem, a marca de
-    tarefa incompleta nem a marca de tarefa já salva pelo usuário.
+    ``issue``, ``needs_completion``, ``user_edited``, ``connection_name`` e ``connection_kind``
+    existem só aqui, e não em ``TaskInputRequest``: um POST/PUT não consegue forjar a issue de
+    origem, a marca de tarefa incompleta, a marca de tarefa já salva pelo usuário nem a cópia
+    do nome e do tipo da conexão, que o servidor preenche a partir de ``connection_id``.
     """
 
     task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -108,6 +112,10 @@ class TaskInput(TaskInputRequest):
     # Marca que o usuário já salvou a tarefa pelo PUT: a partir daí a busca de issues nunca
     # sobrescreve o texto dela (só avisa que a issue mudou no GitHub).
     user_edited: bool = False
+    # Cópia do nome e do tipo da conexão: o histórico continua legível depois que a conexão
+    # é editada ou removida, e o tipo escolhe o provedor dos agentes.
+    connection_name: str = ""
+    connection_kind: str = ""
 
     def _description_optional(self) -> bool:
         return self.issue is not None and self.needs_completion
@@ -124,6 +132,9 @@ class RepoDefaults(BaseModel):
     lint_enabled: bool = True
     retry_max: int = Field(3, ge=1, le=10)
     cognitive_base_url: str = ""
+    # Conexão padrão das tarefas novas. No cadastro, None ou '' = sem conexão padrão. Na
+    # edição, None (campo ausente) mantém a atual e '' remove o padrão.
+    connection_id: Optional[str] = None
 
 
 class RepoVerifyRequest(BaseModel):
@@ -155,6 +166,32 @@ class RepoUpdateRequest(RepoDefaults):
     # Opção "Continuar trazendo issues novas". None (campo ausente) mantém o valor atual:
     # um cliente antigo que não manda o campo não desliga a opção.
     sync_issues: Optional[bool] = None
+
+
+# ─── conexões de LLM ───
+class ConnectionCreateRequest(BaseModel):
+    """Corpo de ``POST /api/connections``.
+
+    A chave (``api_key``) só entra: ela vai para o keystore, fora do banco, e nunca é
+    devolvida (as respostas trazem só ``has_key`` e os 4 últimos caracteres).
+    """
+
+    kind: str = Field(..., min_length=1)
+    name: str = Field(..., min_length=1)
+    base_url: str = ""
+    api_key: Optional[SecretStr] = None
+
+
+class ConnectionUpdateRequest(BaseModel):
+    """Corpo de ``PUT /api/connections/{id}``. Campo ausente (None) mantém o valor atual.
+
+    O tipo não muda. A chave só entra e nunca é devolvida: ausente ou em branco mantém a
+    atual.
+    """
+
+    name: Optional[str] = None
+    base_url: Optional[str] = None
+    api_key: Optional[SecretStr] = None
 
 
 # ──────────────────── contratos de handoff (agentes) ────────────────────

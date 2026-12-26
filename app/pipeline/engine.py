@@ -228,6 +228,10 @@ class RunContext:
             "failed_step": failed.title if failed else "",
             "issue": issue.model_dump() if issue else None,
             "needs_completion": self.task_input.needs_completion,
+            # Cópia do nome e do tipo da conexão: legível mesmo depois de a conexão mudar.
+            "connection_id": self.task_input.connection_id,
+            "connection_name": self.task_input.connection_name,
+            "connection_kind": self.task_input.connection_kind,
             **database.issue_close_fields(r.outputs),
         }
 
