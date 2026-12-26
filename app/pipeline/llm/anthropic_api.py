@@ -4,11 +4,15 @@
   ``system``/``messages``/``tools``, com ``stream: true`` e ``cache_control`` ephemeral no
   nível superior, e os eventos SSE para ``TextDelta``/``ToolCall``/``StreamEnd``. O ``raw`` de
   cada resposta volta à API sem alteração (raciocínio com assinatura e ``redacted_thinking``
-  inclusive);
+  inclusive), menos os blocos de texto vazios, que a API recusa. Com ``allow_tools=False``
+  vai ``tool_choice: none``, com a lista de ferramentas igual;
 * ``AnthropicApiProvider`` (``Provider``): roda o loop do harness (``LoopProvider``) com a
   chave da conexão da tarefa (``request.connection``), testa a conexão e lista os modelos por
   ``GET /v1/models`` (sem gastar tokens) e tira de lá ``max_tokens``, a janela de contexto e
-  os níveis de esforço aceitos;
+  os níveis de esforço aceitos. Uma chave com caractere inválido vira ``AuthError`` no começo
+  de ``run``, ``test_connection`` e ``list_models``, sem nenhum pedido;
+* avisos (esforço reduzido ou não enviado, capacidades não lidas, arquivo não aceito) vão ao
+  log do servidor e, por ``request.on_warning``, ao log da etapa, uma vez por execução;
 * ``classify_http_error``/``classify_stream_error``: traduzem as falhas da API para os tipos
   de ``errors.py``, com limite temporário (``RateLimitError``) e falta de saldo
   (``NoCreditError``) sempre separados.
@@ -25,7 +29,7 @@ import json
 import logging
 import math
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
 from app.pipeline.llm import transport as transport_mod
 from app.pipeline.llm.base import (
@@ -78,6 +82,8 @@ MODELS_PATH = "/v1/models"
 
 # Marcadores (minúsculos) de uma mensagem que fala do limite de gasto definido pelo usuário.
 _SPEND_LIMIT_MARKERS = ("spend limit", "spending limit", "usage limit")
+# Marcadores (minúsculos) da mensagem documentada de falta de saldo.
+_NO_CREDIT_MARKERS = ("credit balance is too low",)
 _SPEND_LIMIT_CODE = "enforced_spend_limit_reached"
 _MESSAGE_MAX = 300
 _UNSUPPORTED_FILE_NOTE = "[arquivo não enviado: o modelo não aceita este tipo de arquivo]"
@@ -100,6 +106,8 @@ _STOP_REASONS = {
     "refusal": StopReason.REFUSAL,
     "model_context_window_exceeded": StopReason.CONTEXT_FULL,
 }
+
+WarningCallback = Callable[[str], None]
 
 
 # ──────────────────────────── utilidades ────────────────────────────
@@ -150,6 +158,26 @@ def _headers(api_key: str) -> dict[str, str]:
 def _transport(api_key: str) -> HttpTransport:
     """Transporte da API com a chave, que é limpa de toda mensagem de erro."""
     return HttpTransport(API_BASE_URL, _headers(api_key), secrets=[api_key])
+
+
+def _check_key(api_key: str) -> None:
+    """``AuthError`` com a mensagem fixa do transporte quando a chave tem caractere inválido.
+
+    Uma chave antiga ou editada à mão no arquivo não passa pelo cadastro: a checagem aqui faz
+    ela sair tipada, não repetível e sem nenhum pedido HTTP. A mensagem nunca leva a chave.
+    """
+    if not transport_mod.is_valid_secret(api_key):
+        raise AuthError(transport_mod.INVALID_KEY_MESSAGE)
+
+
+def _notify(callback: Optional[WarningCallback], message: str) -> None:
+    """Repassa o aviso ao callback da etapa; um erro no callback nunca derruba o agente."""
+    if callback is None:
+        return
+    try:
+        callback(message)
+    except Exception as exc:
+        logger.warning("falha no aviso da etapa: %s", type(exc).__name__)
 
 
 # ──────────────────────────── modelos ────────────────────────────
@@ -243,6 +271,12 @@ def _mentions_spend_limit(message: str) -> bool:
     return any(marker in low for marker in _SPEND_LIMIT_MARKERS)
 
 
+def _mentions_no_credit(message: str) -> bool:
+    """A mensagem é a de falta de saldo (``Your credit balance is too low...``)?"""
+    low = (message or "").lower()
+    return any(marker in low for marker in _NO_CREDIT_MARKERS)
+
+
 def _retry_after(headers: dict[str, str]) -> Optional[float]:
     """Cabeçalho ``retry-after`` em segundos (float >= 0), ou ``None`` se ausente ou inválido."""
     raw = (headers or {}).get("retry-after")
@@ -270,8 +304,8 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
     """Traduz uma resposta HTTP de erro da API para o tipo de ``errors.py``.
 
     * 401/403: ``AuthError``; 402: ``NoCreditError``;
-    * 400 que cita o limite de gasto: ``NoCreditError``; os demais 400/404/413/422:
-      ``PermanentError``;
+    * 400 que cita o limite de gasto ou a falta de saldo (``Your credit balance is too
+      low...``): ``NoCreditError``; os demais 400/404/413/422: ``PermanentError``;
     * 429 com ``error_code`` ``enforced_spend_limit_reached``: ``NoCreditError``; os demais
       429: ``RateLimitError`` com o ``retry-after`` (ou ``None``);
     * 5xx (500, 502, 503, 504, 529 e os demais): ``TransientError``;
@@ -296,7 +330,8 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
     elif status == 402:
         error = NoCreditError(text)
     elif status == 400:
-        error = NoCreditError(text) if _mentions_spend_limit(message) else PermanentError(text)
+        no_credit = _mentions_spend_limit(message) or _mentions_no_credit(message)
+        error = NoCreditError(text) if no_credit else PermanentError(text)
     elif status in (404, 413, 422):
         error = PermanentError(text)
     elif status == 429:
@@ -320,7 +355,8 @@ def classify_stream_error(payload: Any) -> ProviderError:
     ``RateLimitError`` sem espera, ou ``NoCreditError`` com ``enforced_spend_limit_reached``;
     billing_error: ``NoCreditError``; authentication_error/permission_error: ``AuthError``;
     invalid_request_error: ``PermanentError``, ou ``NoCreditError`` quando cita o limite de
-    gasto; tipo desconhecido: ``TransientError``.
+    gasto ou a falta de saldo (``Your credit balance is too low...``); tipo desconhecido:
+    ``TransientError``.
     """
     error_type, message, code = _error_parts(payload)
     text = _describe("a API da Anthropic falhou no meio da resposta", error_type, message)
@@ -335,13 +371,19 @@ def classify_stream_error(payload: Any) -> ProviderError:
     if error_type in _AUTH_STREAM_TYPES:
         return AuthError(text)
     if error_type == "invalid_request_error":
-        return NoCreditError(text) if _mentions_spend_limit(message) else PermanentError(text)
+        no_credit = _mentions_spend_limit(message) or _mentions_no_credit(message)
+        return NoCreditError(text) if no_credit else PermanentError(text)
     return TransientError(text)
 
 
 # ──────────────────────────── stream ────────────────────────────
 def _index(payload: dict) -> Optional[int]:
     return _int(payload.get("index"))
+
+
+def _is_empty_text(block: Any) -> bool:
+    """Bloco ``text`` com texto vazio ou ausente (a API recusa reenviar esse bloco)."""
+    return isinstance(block, dict) and block.get("type") == "text" and not _text(block.get("text"))
 
 
 class _StreamState:
@@ -468,7 +510,13 @@ class _StreamState:
         self.tool_arguments[index] = arguments
 
     def finish(self) -> list[ModelEvent]:
-        """Os ``ToolCall`` (só com ``tool_use``) e o ``StreamEnd`` com o ``raw``."""
+        """Os ``ToolCall`` (só com ``tool_use``) e o ``StreamEnd`` com o ``raw``.
+
+        O ``raw`` traz os blocos na ordem dos índices, intactos (thinking e redacted_thinking
+        inclusive, mesmo vazios), menos: os ``tool_use`` quando o motivo não é ``tool_use``
+        (incompletos, não podem ser reenviados) e os blocos ``text`` vazios, que a API recusa.
+        Sem nenhum bloco, o ``raw`` fica ``[]`` e a mensagem é omitida no histórico.
+        """
         reason = _STOP_REASONS.get(self.stop_reason or "")
         if reason is None:
             logger.warning("motivo de parada desconhecido da API da Anthropic: %s; tratado como fim",
@@ -490,6 +538,8 @@ class _StreamState:
             # Um tool_use incompleto (resposta cortada) não pode ser reenviado.
             raw = [self.blocks[index] for index in ordered
                    if self.blocks[index].get("type") != "tool_use"]
+        # Um bloco de texto vazio (ex.: corte logo depois de abrir o bloco) é recusado pela API.
+        raw = [block for block in raw if not _is_empty_text(block)]
         events.append(StreamEnd(reason, self.usage, raw))
         return events
 
@@ -499,13 +549,28 @@ class AnthropicClient(ModelClient):
     """``ModelClient`` da API Messages da Anthropic.
 
     ``caps`` são as capacidades do modelo (``None`` quando não foi possível ler a lista de
-    modelos: valem ``DEFAULT_MAX_TOKENS`` e nenhum esforço).
+    modelos: valem ``DEFAULT_MAX_TOKENS`` e nenhum esforço). O ``raw`` de cada resposta volta
+    intacto, menos os blocos de texto vazios, que a API recusa. ``on_warning`` (opcional)
+    recebe os avisos (esforço reduzido ou não enviado, arquivo não aceito), cada um uma vez
+    por cliente; o cliente é novo a cada execução, então o aviso sai uma vez por execução.
     """
 
-    def __init__(self, transport: HttpTransport, caps: Optional[ModelCapabilities]) -> None:
+    def __init__(self, transport: HttpTransport, caps: Optional[ModelCapabilities],
+                 on_warning: Optional[WarningCallback] = None) -> None:
         self.transport = transport
         self.caps = caps
+        self.on_warning = on_warning
         self._efforts: dict[tuple[str, str], Optional[str]] = {}
+        self._warned: set = set()
+
+    # ---- avisos ----
+    def _warn(self, key: Any, message: str) -> None:
+        """Aviso no log do servidor e no callback da etapa, uma vez por ``key``."""
+        if key in self._warned:
+            return
+        self._warned.add(key)
+        logger.warning("%s", message)
+        _notify(self.on_warning, message)
 
     # ---- esforço ----
     def _resolve_effort(self, model: str, effort: str) -> Optional[str]:
@@ -521,19 +586,21 @@ class AnthropicClient(ModelClient):
             return None
         caps = self.caps
         if caps is None or not caps.effort_supported:
-            logger.warning("esforço %s não enviado: o modelo %s não informa suporte a esforço",
-                           level, model)
+            self._warn(("effort", model, level),
+                       f"esforço {level} não enviado: o modelo {model} não informa suporte a "
+                       f"esforço")
             return None
         if level in caps.effort_levels:
             return level
         below = EFFORT_LEVELS[:EFFORT_LEVELS.index(level)]
         for candidate in reversed(below):
             if candidate in caps.effort_levels:
-                logger.warning("esforço %s não aceito pelo modelo %s; usando %s",
-                               level, model, candidate)
+                self._warn(("effort", model, level),
+                           f"esforço {level} não aceito pelo modelo {model}; usando {candidate}")
                 return candidate
-        logger.warning("esforço %s não aceito pelo modelo %s; nenhum nível menor aceito, "
-                       "enviando sem esforço", level, model)
+        self._warn(("effort", model, level),
+                   f"esforço {level} não aceito pelo modelo {model}; nenhum nível menor aceito, "
+                   f"enviando sem esforço")
         return None
 
     # ---- histórico ----
@@ -546,11 +613,12 @@ class AnthropicClient(ModelClient):
             return None if caps is not None and caps.pdf_input is False else "document"
         return None
 
-    def _tool_result_block(self, output: ToolOutput, last: bool) -> dict:
+    def _tool_result_block(self, output: ToolOutput) -> dict:
         """Bloco ``tool_result`` de um resultado; imagem e PDF vão em base64 no ``content``.
 
-        Um arquivo que o modelo não aceita vai só como texto, com uma nota fixa. O aviso no
-        log sai só para a mensagem mais nova (``last``), para não repetir a cada chamada.
+        Um arquivo que o modelo não aceita vai só como texto, com uma nota fixa. O aviso sai
+        uma vez por tipo de arquivo (``media_type``) neste cliente, para não repetir a cada
+        chamada.
         """
         result = output.result
         text = result.text if isinstance(result.text, str) else ""
@@ -560,9 +628,10 @@ class AnthropicClient(ModelClient):
             media_type = getattr(result, "media_type", "") or ""
             kind = self._file_kind(media_type)
             if kind is None:
-                if last:
-                    logger.warning("arquivo %s não enviado ao modelo: o modelo não aceita este "
-                                   "tipo de arquivo", media_type or "sem tipo")
+                label = media_type or "sem tipo"
+                self._warn(("file", label),
+                           f"arquivo {label} não enviado ao modelo: o modelo não aceita este "
+                           f"tipo de arquivo")
                 content = (text + "\n\n" if text else "") + _UNSUPPORTED_FILE_NOTE
             else:
                 content = [{"type": "text", "text": text}] if text else []
@@ -581,10 +650,8 @@ class AnthropicClient(ModelClient):
         * ``ToolResultsMessage``: UMA mensagem ``user`` só com os ``tool_result``, na ordem.
           Um aviso do loop logo depois vira outra mensagem ``user``, sem misturar.
         """
-        items = list(history)
         messages: list[dict] = []
-        for position, message in enumerate(items):
-            last = position == len(items) - 1
+        for message in history:
             if isinstance(message, UserMessage):
                 messages.append({"role": "user",
                                  "content": [{"type": "text", "text": message.text}]})
@@ -595,7 +662,7 @@ class AnthropicClient(ModelClient):
                     messages.append({"role": "assistant",
                                      "content": [{"type": "text", "text": message.text}]})
             elif isinstance(message, ToolResultsMessage):
-                blocks = [self._tool_result_block(output, last) for output in message.outputs]
+                blocks = [self._tool_result_block(output) for output in message.outputs]
                 if blocks:
                     messages.append({"role": "user", "content": blocks})
         return messages
@@ -605,10 +672,10 @@ class AnthropicClient(ModelClient):
                    allow_tools: bool) -> dict:
         """Corpo de ``POST /v1/messages``.
 
-        Nunca envia temperature/top_p/top_k/thinking/tool_choice. ``allow_tools=False`` não
-        muda o corpo: o anexo da API não documenta ``tool_choice: none`` e alguns modelos
-        recusam os outros valores. Se o modelo pedir uma ferramenta mesmo assim, o loop
-        decide o erro. A lista de ferramentas é sempre a mesma (omitida só quando vazia).
+        Nunca envia temperature/top_p/top_k/thinking nem ``tool_choice`` any/tool. Com
+        ``allow_tools=False`` e ferramentas, vai ``tool_choice: {"type": "none"}``, aceito por
+        todos os modelos, que mantém válidos os blocos de raciocínio. A lista de ferramentas
+        é sempre a mesma (omitida só quando vazia). Nos outros casos o campo não vai.
         """
         caps = self.caps
         body: dict[str, Any] = {
@@ -623,6 +690,8 @@ class AnthropicClient(ModelClient):
                       "input_schema": spec.parameters} for spec in tools]
         if tool_defs:
             body["tools"] = tool_defs
+            if not allow_tools:
+                body["tool_choice"] = {"type": "none"}
         body["stream"] = True
         body["cache_control"] = {"type": "ephemeral"}
         level = self._resolve_effort(model, effort)
@@ -680,11 +749,13 @@ class AnthropicApiProvider(Provider):
     """Provedor da API Messages da Anthropic, sobre o loop do harness.
 
     Contrato de ``run``: a chave vem de ``request.connection`` (a conexão da tarefa, com a
-    chave lida do keystore); sem ela, ``AuthError``. Antes de rodar, lê as capacidades do
-    modelo em ``GET /v1/models`` (``max_tokens``, janela de contexto e esforço). Se a lista
-    falhar, valem ``DEFAULT_MAX_TOKENS``, janela desconhecida e nenhum esforço. A correção de
-    formato e as novas tentativas acontecem dentro do loop. O modelo ``default`` vai como
-    veio: a API responde 400, que vira ``PermanentError``.
+    chave lida do keystore); sem ela, ou com caractere inválido, ``AuthError`` sem nenhum
+    pedido. Antes de rodar, lê as capacidades do modelo em ``GET /v1/models``
+    (``max_tokens``, janela de contexto e esforço). Se a lista falhar, valem
+    ``DEFAULT_MAX_TOKENS``, janela desconhecida e nenhum esforço, com aviso. Os avisos vão
+    também para ``request.on_warning``, uma vez por execução. A correção de formato e as
+    novas tentativas acontecem dentro do loop. O modelo ``default`` vai como veio: a API
+    responde 400, que vira ``PermanentError``.
     """
 
     kind = "anthropic_api"
@@ -696,6 +767,7 @@ class AnthropicApiProvider(Provider):
         api_key = config.api_key
         if not api_key:
             return ConnectionTestResult(False, _NO_KEY_TEST)
+        _check_key(api_key)
         try:
             await _transport(api_key).get_json(MODELS_PATH, params={"limit": MODELS_PAGE_LIMIT})
         except HttpStatusError as exc:
@@ -707,6 +779,7 @@ class AnthropicApiProvider(Provider):
         api_key = config.api_key
         if not api_key:
             raise AuthError(_NO_KEY_CONNECTION)
+        _check_key(api_key)
         try:
             models = await fetch_models(_transport(api_key))
         except HttpStatusError as exc:
@@ -714,19 +787,29 @@ class AnthropicApiProvider(Provider):
         return [ModelInfo(name=caps.id, context_window=caps.max_input_tokens,
                           max_output_tokens=caps.max_tokens) for caps in models]
 
-    async def _capabilities(self, api_key: str, model: str) -> Optional[ModelCapabilities]:
-        """Capacidades do modelo, ou ``None`` (com aviso) quando a lista falha ou não o tem."""
+    async def _capabilities(self, api_key: str, model: str,
+                            on_warning: Optional[WarningCallback] = None
+                            ) -> Optional[ModelCapabilities]:
+        """Capacidades do modelo, ou ``None`` (com aviso) quando a lista falha ou não o tem.
+
+        O aviso vai ao log do servidor e a ``on_warning``. Ele leva só o tipo do erro, nunca
+        a mensagem. Como roda uma vez por ``run``, o aviso sai uma vez por execução.
+        """
         try:
             models = await asyncio.wait_for(fetch_models(_transport(api_key)),
                                             transport_mod.SHORT_TIMEOUT_S)
         except (ProviderError, HttpStatusError, asyncio.TimeoutError, TimeoutError) as exc:
-            logger.warning("não foi possível ler as capacidades do modelo %s (%s); usando os "
-                           "padrões", model, type(exc).__name__)
+            message = (f"não foi possível ler as capacidades do modelo {model} "
+                       f"({type(exc).__name__}); usando os padrões")
+            logger.warning("%s", message)
+            _notify(on_warning, message)
             return None
         for caps in models:
             if caps.id == model:
                 return caps
-        logger.warning("modelo %s não encontrado na lista da conexão; usando os padrões", model)
+        message = f"modelo {model} não encontrado na lista da conexão; usando os padrões"
+        logger.warning("%s", message)
+        _notify(on_warning, message)
         return None
 
     async def run(self, request: AgentRequest,
@@ -735,8 +818,9 @@ class AnthropicApiProvider(Provider):
         api_key = connection.api_key if connection is not None else None
         if not api_key:
             raise AuthError(_NO_KEY)
-        caps = await self._capabilities(api_key, request.model)
-        client = AnthropicClient(_transport(api_key), caps)
+        _check_key(api_key)
+        caps = await self._capabilities(api_key, request.model, request.on_warning)
+        client = AnthropicClient(_transport(api_key), caps, on_warning=request.on_warning)
         loop_provider = LoopProvider(client, self.kind,
                                      context_window=caps.max_input_tokens if caps else None)
         return await loop_provider.run(request, on_activity)

@@ -1,5 +1,6 @@
 """Transporte HTTP comum dos provedores de API: SSE e NDJSON em pedaços, limpeza da chave,
-proxy do sistema, tempo limite só para conectar e fechamento da conexão no cancelamento.
+proxy do sistema, tempo limite só para conectar, fechamento da conexão no cancelamento e
+chave com caracteres inválidos (``AuthError`` antes do pedido).
 
 Os testes de integração usam um servidor HTTP local da stdlib (127.0.0.1, porta livre, numa
 thread daemon): nada sai da máquina.
@@ -15,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from app.pipeline.llm import transport
-from app.pipeline.llm.errors import TransientError
+from app.pipeline.llm.errors import AuthError, TransientError
 from app.pipeline.llm.transport import (
     HttpStatusError,
     HttpTransport,
@@ -26,6 +27,10 @@ from app.pipeline.llm.transport import (
 
 KEY = "sk-ant-teste-SEGREDO-1234"
 SECRET = "SEGREDO"
+NEWLINE_KEY = "sk-ant-abc\nSEGREDO-1"
+ACCENT_KEY = "sk-ant-SEGREDO-ação"
+INVALID_KEYS = [NEWLINE_KEY, "sk-ant abc-SEGREDO", ACCENT_KEY, "sk-ant-\x01-SEGREDO"]
+INVALID_IDS = ["quebra", "espaco", "acento", "controle"]
 
 
 @pytest.fixture(autouse=True)
@@ -221,6 +226,27 @@ def test_redact_troca_cada_segredo_nao_vazio():
     assert transport.redact("sem segredo", None) == "sem segredo"
 
 
+def _escaped_forms(key):
+    return [key, repr(key)[1:-1], repr(key.encode())[2:-1], json.dumps(key)[1:-1],
+            json.dumps(key, ensure_ascii=False)[1:-1]]
+
+
+def test_redact_troca_as_formas_escapadas():
+    for key in (NEWLINE_KEY, ACCENT_KEY):
+        for form in _escaped_forms(key):
+            cleaned = transport.redact(f"erro: {form}", [key])
+            assert SECRET not in cleaned, form
+            assert "****" in cleaned
+        header = transport.redact(f"Illegal header value {key.encode()!r}", [key])
+        assert SECRET not in header and "****" in header
+
+
+def test_is_valid_secret():
+    assert transport.is_valid_secret(KEY) is True
+    for bad in ("", "a b", "a\nb", "a\tb", "a\x01b", "a\x7fb", "ação", "chave\U0001F389", None, 5):
+        assert transport.is_valid_secret(bad) is False, repr(bad)
+
+
 def test_cliente_respeita_o_proxy_do_sistema_e_so_tem_tempo_para_conectar():
     assert transport._client_kwargs(transport.stream_timeout())["trust_env"] is True
     timeout = transport.stream_timeout()
@@ -303,6 +329,50 @@ def test_porta_fechada_vira_falha_passageira_sem_a_chave():
     with pytest.raises(TransientError) as err_get:
         asyncio.run(client.get_json("/v1/models"))
     assert SECRET not in str(err_get.value)
+
+
+# ── chave com caracteres inválidos ──
+def _ok_handler(request):
+    send_json(request, 200, {"ok": True})
+
+
+def _each_call(client):
+    """As três operações do transporte, cada uma como uma fábrica de corrotina."""
+    return [
+        lambda: client.get_json("/v1/models"),
+        lambda: _collect(client.stream_sse("/v1/messages", {})),
+        lambda: _collect(client.stream_ndjson("/api/chat", {})),
+    ]
+
+
+@pytest.mark.parametrize("key", INVALID_KEYS, ids=INVALID_IDS)
+def test_chave_invalida_vira_auth_error_antes_do_pedido(serve, key):
+    server = serve(_ok_handler)
+    client = HttpTransport(server.url, {"x-api-key": key}, [key])
+    for call in _each_call(client):
+        with pytest.raises(AuthError) as err:
+            asyncio.run(call())
+        assert not isinstance(err.value, TransientError)
+        assert err.value.retryable is False
+        assert str(err.value) == transport.INVALID_KEY_MESSAGE
+        assert SECRET not in str(err.value)
+    assert server.requests == []
+
+
+@pytest.mark.parametrize("key", [NEWLINE_KEY, ACCENT_KEY], ids=["quebra", "acento"])
+def test_cabecalho_ilegal_do_httpx_vira_auth_error_sem_a_chave(serve, monkeypatch, key):
+    # Sem a checagem antecipada: vale a defesa no caminho do httpx (LocalProtocolError do
+    # cabeçalho com quebra de linha e UnicodeEncodeError do cabeçalho com acento).
+    monkeypatch.setattr(HttpTransport, "_check_secrets", lambda self: None)
+    server = serve(_ok_handler)
+    client = HttpTransport(server.url, {"x-api-key": key}, [key])
+    for call in _each_call(client):
+        with pytest.raises(AuthError) as err:
+            asyncio.run(call())
+        assert not isinstance(err.value, TransientError)
+        assert err.value.retryable is False
+        assert str(err.value) == transport.INVALID_KEY_MESSAGE
+        assert SECRET not in str(err.value)
 
 
 def test_stream_sem_tempo_limite_de_leitura(serve, monkeypatch):

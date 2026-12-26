@@ -489,6 +489,10 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     repetição, para as tentativas não se multiplicarem. Sem ``handles_retries`` (Claude por
     CLI), ``provider.run`` inteiro é repetido por ``retry_agent_call``.
 
+    Avisos: os avisos do provedor (``request.on_warning``: esforço reduzido ou não enviado,
+    capacidades do modelo não lidas, arquivo não aceito) vão para o log da etapa como WARN,
+    com escape. Os provedores sem aviso (claude_cli) ignoram o callback.
+
     Tokens: soma os de todas as chamadas, inclusive correções, tentativas repetidas pelo
     retry e chamadas que falharam no meio (``ProviderError.input_tokens``/``output_tokens``).
 
@@ -530,6 +534,9 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
                 f"Limite temporário ou falha passageira do provedor — aguardando {w:.0f}s "
                 f"(tentativa {a}/{m})")
 
+    def log_warning(msg: str) -> None:
+        ctx.log(step_id, LogLevel.WARN, esc(msg))
+
     async def attempt(req: AgentRequest) -> AgentResult:
         try:
             result = await provider.run(req, on_activity=on_activity)
@@ -563,6 +570,7 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
         user_message=prompt,
         effort=ctx.task_input.effort,
         workspace=ctx.workspace,
+        on_warning=log_warning,
         connection=connection,
     )
     retry_fields = {"on_retry": log_retry} if handles_retries else {}

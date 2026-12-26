@@ -1,6 +1,7 @@
 """Conexões de LLM: API REST, teste rápido, modelos, remoção, vazamento da chave e migração."""
 import asyncio
 import logging
+import time
 import uuid
 from pathlib import Path
 
@@ -24,6 +25,10 @@ SECRET = "SEGREDO"
 NEW_RUN = {"title": "Tarefa que usa", "description": "x", "repo_url": "github.com/a/b"}
 REPO = {"slug": "acme/api", "full_name": "Acme/Api", "url": "https://github.com/Acme/Api"}
 EMPTY_TEST = {"at": None, "ok": None, "message": ""}
+# Chaves coladas errado: quebra de linha, espaço interno, acento, controle e tabulação.
+INVALID_KEYS = ["sk-ant-abc\nSEGREDO-1", "sk-ant abc-SEGREDO", "sk-ant-SEGREDO-ação",
+                "sk-ant-\x01-SEGREDO", "sk-ant-\tSEGREDO"]
+INVALID_IDS = ["quebra", "espaco", "acento", "controle", "tab"]
 
 
 @pytest.fixture
@@ -94,6 +99,34 @@ def test_criar_recusa_com_mensagem_em_portugues(client, body, fragment):
     assert SECRET not in response.text
     assert database.count_connections() == 0
     assert _key_files() == []
+
+
+@pytest.mark.parametrize("kind", ["claude_cli", "anthropic_api"])
+@pytest.mark.parametrize("bad_key", INVALID_KEYS, ids=INVALID_IDS)
+def test_criar_recusa_chave_com_caracteres_invalidos(client, kind, bad_key):
+    response = client.post("/api/connections",
+                           json={"kind": kind, "name": "Conexão", "api_key": bad_key})
+    assert response.status_code == 422
+    assert "caracteres inválidos" in response.json()["detail"]
+    assert SECRET not in response.text
+    assert database.count_connections() == 0
+    assert _key_files() == []
+
+
+@pytest.mark.parametrize("bad_key", INVALID_KEYS, ids=INVALID_IDS)
+def test_editar_recusa_chave_com_caracteres_invalidos(client, bad_key):
+    cid = _create(client, api_key=KEY)["id"]
+    database.set_connection_test(cid, time.time(), True, "ok")
+    response = client.put(f"/api/connections/{cid}", json={"name": "Outro", "api_key": bad_key})
+    assert response.status_code == 422
+    assert "caracteres inválidos" in response.json()["detail"]
+    assert SECRET not in response.text
+    assert (_keys_dir() / cid).read_text(encoding="utf-8") == KEY
+    saved = database.get_connection(cid)
+    assert saved["name"] == "Claude local"
+    assert saved["last_test_ok"] is True
+    kept = client.get(f"/api/connections/{cid}").json()
+    assert kept["last_test"]["ok"] is True and kept["key_suffix"] == "1234"
 
 
 def test_corpo_invalido_nao_devolve_a_chave(client):

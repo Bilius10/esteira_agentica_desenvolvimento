@@ -517,6 +517,48 @@ def test_pedido_com_on_retry_continua_igual():
     assert plain.on_retry is None
 
 
+def test_pedido_com_on_warning_continua_igual():
+    # Caminho fixo: o da fixture tmp_path leva o nome do teste (com "on_warning").
+    workspace = Path("/repo")
+    plain = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                  workspace=workspace)
+    with_warning = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                         workspace=workspace, on_warning=lambda message: None)
+    assert with_warning == plain
+    assert repr(with_warning) == repr(plain)
+    assert "on_warning" not in repr(with_warning)
+    assert plain.on_warning is None
+
+
+class WarningRecorder(Recorder):
+    """Gravador que manda um aviso pela etapa (``request.on_warning``) antes de responder."""
+
+    async def run(self, request, on_activity=None):
+        request.on_warning("esforço <max> reduzido")
+        return await super().run(request, on_activity)
+
+
+class SameConversationWarningRecorder(WarningRecorder):
+    """O mesmo gravador, corrigindo o formato na mesma conversa (pedido refeito por replace)."""
+
+    handles_format_correction = True
+
+
+@pytest.mark.parametrize("recorder_class", [WarningRecorder, SameConversationWarningRecorder])
+def test_call_agent_leva_os_avisos_do_provedor_ao_log_da_etapa(monkeypatch, tmp_path,
+                                                              recorder_class):
+    recorder = recorder_class(text='{"a": 1}')
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", recorder)
+    ctx = _ctx(tmp_path)
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p")) == {"a": 1}
+    (request,) = recorder.requests
+    assert callable(request.on_warning)
+    warns = [line for line in ctx.run.step("s7").logs if line.level == LogLevel.WARN]
+    assert len(warns) == 1
+    assert warns[0].msg == prompting.esc("esforço <max> reduzido")
+    assert "&lt;max&gt;" in warns[0].msg and "<max>" not in warns[0].msg
+
+
 def test_claude_cli_nao_corrige_na_mesma_conversa():
     assert claude_cli.ClaudeCliProvider.handles_format_correction is False
     assert llm_base.Provider.handles_format_correction is False

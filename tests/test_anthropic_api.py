@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -18,12 +19,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.config as app_config
+from app import database
 from app.main import app
-from app.models import RunStatus
+from app.models import LogLevel, RunStatus
 from app.pipeline import lifecycle
+from app.pipeline.agents import prompting
 from app.pipeline.engine import PipelineEngine
 from app.pipeline.llm import anthropic_api, tools
 from app.pipeline.llm import loop as loop_mod
+from app.pipeline.llm import transport as transport_mod
 from app.pipeline.llm.base import (
     AgentRequest,
     AssistantMessage,
@@ -48,8 +52,15 @@ from app.pipeline.llm.errors import (
 )
 from app.pipeline.llm.tools import ToolResult
 from app.pipeline.llm.transport import HttpStatusError
-from app.processes import connections
-from tests.conftest import analyst_answer, coder_answer, planner_answer, reviewer_answer
+from app.processes import connections, keystore
+from tests.conftest import (
+    analyst_answer,
+    coder_answer,
+    connection_fields,
+    make_ctx,
+    planner_answer,
+    reviewer_answer,
+)
 
 KEY = "sk-ant-teste-SEGREDO-ABCD1234"
 SECRET = "SEGREDO"
@@ -60,6 +71,15 @@ FORBIDDEN = ("temperature", "top_p", "top_k", "thinking", "tool_choice")
 EFFORT_CAPS = {"supported": True, "low": {"supported": True}, "medium": {"supported": True},
                "high": {"supported": False}, "xhigh": {"supported": None},
                "max": {"supported": True}}
+# Modelo que aceita esforço só até high.
+HIGH_CAPS = {"supported": True, "low": {"supported": True}, "medium": {"supported": True},
+             "high": {"supported": True}, "xhigh": {"supported": False},
+             "max": {"supported": False}}
+NO_CREDIT_MESSAGE = ("Your credit balance is too low to access the Anthropic API. Please go to "
+                     "Plans & Billing to upgrade or purchase credits.")
+NEWLINE_KEY = "sk-ant-abc\nSEGREDO-1"
+ACCENT_KEY = "sk-ant-SEGREDO-ação"
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 10
 
 
 # ── respostas roteiradas ──
@@ -176,6 +196,13 @@ def stream_response(*parts, piece=11):
 def answer_response(text, input_tokens=10, output_tokens=5):
     return stream_response(sse_start(input_tokens, 1), sse_text(0, text),
                            sse_finish("end_turn", output_tokens))
+
+
+def read_response(call_id="toolu_1", path="app/main.py"):
+    """Uma rodada em que o modelo pede um Read de ``path``."""
+    return stream_response(sse_start(), sse_tool(0, call_id, "Read",
+                                                 json.dumps({"file_path": path})),
+                           sse_finish("tool_use"))
 
 
 # ── servidor local ──
@@ -356,6 +383,27 @@ def build_body(client, effort="medium", history=None, allow_tools=True):
                              allow_tools=allow_tools)
 
 
+def anthropic_connection(key=KEY):
+    """Conexão anthropic_api gravada no banco, com a chave direto no keystore (sem cadastro)."""
+    connection = database.create_connection({"id": str(uuid.uuid4()), "kind": "anthropic_api",
+                                             "name": "Anthropic", "base_url": ""})
+    keystore.save(connection["id"], key)
+    return connection
+
+
+def task_ctx(workspace, connection, **task_fields):
+    """Run que usa ``connection``, com o workspace de teste."""
+    ctx = make_ctx(connection=False)
+    ctx.task_input = ctx.task_input.model_copy(update={**connection_fields(connection),
+                                                       **task_fields})
+    ctx.workspace = workspace
+    return ctx
+
+
+def step_lines(ctx):
+    return [line.msg for step in ctx.run.steps for line in step.logs]
+
+
 # ── critérios principais ──
 def test_resposta_simples(api, ws):
     api.messages.append(stream_response(
@@ -453,6 +501,37 @@ def test_resposta_cortada_nao_reenvia_tool_use_incompleto(api, ws):
                             "content": [{"type": "text", "text": loop_mod.CONTINUE_PROMPT}]}
 
 
+def test_resposta_cortada_depois_de_texto_vazio_nao_reenvia_o_bloco(api, ws):
+    api.messages += [
+        stream_response(sse_start(), sse_thinking(0, "pensando", signature="sig-1"),
+                        [sse_block_start(1, {"type": "text", "text": ""})],
+                        sse_finish("max_tokens")),
+        answer_response("resposta"),
+    ]
+    assert run(make_request(ws)).text == "resposta"
+    posts = api.posts()
+    assert len(posts) == 2
+    messages = posts[1]["json"]["messages"]
+    assert messages[1] == {"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "pensando", "signature": "sig-1"}]}
+    for message in messages:
+        assert {"type": "text", "text": ""} not in message["content"]
+    assert messages[-1]["role"] == "user"
+
+
+def test_corte_so_com_texto_vazio_omite_a_mensagem(api):
+    api.messages.append(stream_response(
+        sse_start(), [sse_block_start(0, {"type": "text", "text": ""})],
+        sse_finish("max_tokens")))
+    events = collect_client(new_client())
+    end = events[-1]
+    assert isinstance(end, StreamEnd) and end.reason == StopReason.MAX_TOKENS
+    assert end.raw == []
+    messages = new_client().build_messages(
+        [UserMessage("p"), AssistantMessage("", raw=[]), UserMessage("continue")])
+    assert [message["role"] for message in messages] == ["user", "user"]
+
+
 def test_erro_no_meio_do_stream_repete_e_conta_os_tokens(api, ws):
     api.messages += [
         stream_response(sse_start(input_tokens=30, output_tokens=1),
@@ -484,6 +563,30 @@ def test_402_e_sem_saldo(api, ws, caplog):
     api.messages.append(api_error(402, "billing_error", "Your credit balance is too low"))
     run_error(make_request(ws), NoCreditError, caplog)
     assert len(api.posts()) == 1
+
+
+def test_400_sem_saldo_nao_repete(api, ws, caplog):
+    caplog.set_level(logging.DEBUG)
+    api.messages.append(api_error(400, "invalid_request_error", NO_CREDIT_MESSAGE))
+    retries = []
+    request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
+    err = run_error(request, NoCreditError, caplog)
+    assert err.retryable is False
+    assert retries == [] and len(api.posts()) == 1
+
+
+def test_sem_saldo_no_meio_do_stream_conta_os_tokens(api, ws, caplog):
+    caplog.set_level(logging.DEBUG)
+    api.messages.append(stream_response(
+        sse_start(input_tokens=30, output_tokens=1),
+        [sse_block_start(0, {"type": "text", "text": ""}),
+         sse_delta(0, {"type": "text_delta", "text": "parcial"})],
+        sse_error("invalid_request_error", NO_CREDIT_MESSAGE)))
+    retries = []
+    request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
+    err = run_error(request, NoCreditError, caplog)
+    assert err.input_tokens >= 30
+    assert retries == [] and len(api.posts()) == 1
 
 
 def test_429_com_retry_after_repassa_a_espera(api, ws):
@@ -540,6 +643,50 @@ def test_400_de_limite_de_gasto_e_outro_400(api, ws, caplog):
     err = run_error(make_request(ws), PermanentError, caplog)
     assert not isinstance(err, NoCreditError)
     assert len(api.posts()) == 2
+
+
+# ── chave com caracteres inválidos ──
+@pytest.mark.parametrize("key", [NEWLINE_KEY, ACCENT_KEY], ids=["quebra", "acento"])
+def test_chave_invalida_na_conexao_e_auth_error_sem_pedido(api, ws, caplog, key):
+    caplog.set_level(logging.DEBUG)
+    config = ConnectionConfig("anthropic_api", api_key=key)
+    with pytest.raises(AuthError) as err:
+        run(make_request(ws, connection=config))
+    assert str(err.value) == transport_mod.INVALID_KEY_MESSAGE
+    assert err.value.retryable is False
+    assert api.requests == []
+    assert "capacidades" not in caplog.text
+    assert SECRET not in str(err.value) and SECRET not in caplog.text
+
+    provider = anthropic_api.AnthropicApiProvider()
+    for operation in (provider.test_connection, provider.list_models):
+        with pytest.raises(AuthError) as op_err:
+            asyncio.run(operation(config))
+        assert str(op_err.value) == transport_mod.INVALID_KEY_MESSAGE
+        assert SECRET not in str(op_err.value)
+    assert api.requests == []
+    assert SECRET not in caplog.text
+
+
+def test_chave_editada_a_mao_nao_vaza_no_log_da_tarefa(api, ws, caplog):
+    caplog.set_level(logging.DEBUG)
+    connection = anthropic_connection(NEWLINE_KEY)
+    ctx = task_ctx(ws, connection)
+    with pytest.raises(AuthError) as err:
+        asyncio.run(prompting.call_agent(ctx, "s2", "analyst", "p"))
+    assert str(err.value) == transport_mod.INVALID_KEY_MESSAGE
+    escaped = [NEWLINE_KEY, repr(NEWLINE_KEY)[1:-1], repr(NEWLINE_KEY.encode())[2:-1],
+               json.dumps(NEWLINE_KEY)[1:-1]]
+    for text in [str(err.value), caplog.text, *step_lines(ctx)]:
+        assert SECRET not in text
+        for form in escaped:
+            assert form not in text
+    assert api.requests == []
+
+    result = asyncio.run(connections.test(connection["id"]))
+    assert result["ok"] is False and result["message"] == "Chave inválida ou sem login."
+    assert api.requests == []
+    assert SECRET not in caplog.text
 
 
 # ── stream ──
@@ -743,6 +890,73 @@ def test_modelo_fora_da_lista_usa_os_padroes(api, ws, caplog):
     assert "não encontrado" in caplog.text
 
 
+# ── avisos no log da etapa ──
+def test_aviso_de_esforco_reduzido_sai_uma_vez_por_execucao(api, ws):
+    api.models = [page([model_entry(effort=HIGH_CAPS)])]
+    api.messages += [read_response(), answer_response("ok")]
+    avisos = []
+    assert run(make_request(ws, effort="max", on_warning=avisos.append)).text == "ok"
+    assert avisos == [f"esforço max não aceito pelo modelo {MODEL}; usando high"]
+    posts = api.posts()
+    assert len(posts) == 2
+    assert all(post["json"]["output_config"] == {"effort": "high"} for post in posts)
+
+
+def test_aviso_de_capacidades_sai_uma_vez(api, ws):
+    api.models = [api_error(500, "api_error", "falhou")]
+    api.messages += [read_response(), answer_response("ok")]
+    avisos = []
+    assert run(make_request(ws, effort="default", on_warning=avisos.append)).text == "ok"
+    assert len(api.posts()) == 2
+    assert len(avisos) == 1
+    assert "capacidades" in avisos[0] and "HttpStatusError" in avisos[0]
+    assert SECRET not in avisos[0]
+
+    api.models = [page([model_entry()])]
+    api.messages.append(answer_response("ok"))
+    outros = []
+    request = make_request(ws, model="outro-modelo", effort="default", on_warning=outros.append)
+    assert run(request).text == "ok"
+    assert len(outros) == 1 and "não encontrado" in outros[0]
+
+
+def test_aviso_de_arquivo_nao_aceito_sai_uma_vez(api, ws):
+    (ws / "app" / "img.png").write_bytes(PNG)
+    api.models = [page([model_entry(image=False)])]
+    api.messages += [read_response("toolu_1", "app/img.png"),
+                     read_response("toolu_2", "app/img.png"),
+                     answer_response("ok")]
+    avisos = []
+    assert run(make_request(ws, on_warning=avisos.append)).text == "ok"
+    assert len(api.posts()) == 3
+    file_warnings = [aviso for aviso in avisos if "não aceita este tipo de arquivo" in aviso]
+    assert len(file_warnings) == 1 and "image/png" in file_warnings[0]
+
+
+def test_callback_de_aviso_com_erro_nao_derruba_o_agente(api, ws, caplog):
+    caplog.set_level(logging.WARNING, logger="esteira")
+
+    def broken(message):
+        raise RuntimeError("o callback falhou")
+    api.messages.append(answer_response("ok"))
+    assert run(make_request(ws, model="outro-modelo", on_warning=broken)).text == "ok"
+    assert "falha no aviso da etapa: RuntimeError" in caplog.text
+
+
+def test_call_agent_leva_o_aviso_de_esforco_ao_log_da_etapa(api, ws, caplog):
+    caplog.set_level(logging.DEBUG)
+    connection = anthropic_connection(KEY)
+    ctx = task_ctx(ws, connection, model=MODEL, effort="max")
+    api.models = [page([model_entry(effort=HIGH_CAPS)])]
+    api.messages += [read_response(), answer_response('{"a": 1}')]
+    assert asyncio.run(prompting.call_agent(ctx, "s2", "analyst", "p")) == {"a": 1}
+    warns = [line for line in ctx.run.step("s2").logs if "esforço max não aceito" in line.msg]
+    assert len(warns) == 1 and warns[0].level == LogLevel.WARN
+    assert SECRET not in warns[0].msg
+    assert all(SECRET not in line for line in step_lines(ctx))
+    assert SECRET not in caplog.text
+
+
 # ── histórico e mídia ──
 def test_imagem_do_read_vai_em_base64_no_tool_result(api, ws):
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 10
@@ -821,9 +1035,19 @@ def test_aviso_depois_dos_resultados_vira_outra_mensagem_user():
     assert messages[1]["content"] is raw
 
 
-def test_allow_tools_false_nao_muda_o_corpo():
+def test_allow_tools_false_envia_tool_choice_none():
     client = new_client(anthropic_api.parse_model(model_entry()))
-    assert build_body(client, allow_tools=False) == build_body(client, allow_tools=True)
+    blocked = build_body(client, allow_tools=False)
+    allowed = build_body(client, allow_tools=True)
+    assert blocked["tool_choice"] == {"type": "none"}
+    assert blocked["tools"] == allowed["tools"]
+    assert {name: value for name, value in blocked.items() if name != "tool_choice"} == allowed
+    assert "tool_choice" not in allowed
+    for forbidden in ("temperature", "top_p", "top_k", "thinking"):
+        assert forbidden not in blocked
+    empty = client.build_body(instructions=SYSTEM, history=[UserMessage("oi")], tools=[],
+                              model=MODEL, effort="medium", allow_tools=False)
+    assert "tool_choice" not in empty and "tools" not in empty
 
 
 @pytest.mark.parametrize("connection", [None, ConnectionConfig("anthropic_api"),
@@ -849,6 +1073,8 @@ def _status_error(status, error_type="api_error", message="falhou", code=None, h
     (400, "invalid_request_error", "You have reached your specified API usage limits", None,
      NoCreditError),
     (400, "invalid_request_error", "Monthly Spend Limit reached", None, NoCreditError),
+    (400, "invalid_request_error", "Your credit balance is too low to access the Anthropic API",
+     None, NoCreditError),
     (400, "invalid_request_error", "max_tokens: muito grande", None, PermanentError),
     (404, "not_found_error", "modelo não existe", None, PermanentError),
     (413, "request_too_large", "grande demais", None, PermanentError),
@@ -903,6 +1129,8 @@ def test_corpo_que_nao_e_json_e_mensagem_longa():
     ("permission_error", "permissão", None, AuthError),
     ("invalid_request_error", "campo inválido", None, PermanentError),
     ("invalid_request_error", "spending limit reached", None, NoCreditError),
+    ("invalid_request_error", "Your credit balance is too low to access the Anthropic API", None,
+     NoCreditError),
     ("tipo_novo", "desconhecido", None, TransientError),
 ])
 def test_classifica_o_erro_no_meio_do_stream(error_type, message, code, kind):
