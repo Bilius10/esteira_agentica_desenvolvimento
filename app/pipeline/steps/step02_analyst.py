@@ -32,6 +32,15 @@ REWORK_INSTRUCTIONS = (
 )
 
 
+def _build(ctx: RunContext, data: dict) -> AnalystOutput:
+    """Monta a análise a partir da resposta; lança se ela não serve (o modelo corrige)."""
+    if not data.get("impacted_files"):
+        raise RuntimeError("a resposta não trouxe os arquivos impactados")
+    ti = ctx.task_input
+    return AnalystOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id,
+                            "cognitive_base": cognitive_base_path(AGENT)})
+
+
 async def _analyze(ctx: RunContext, activity: ActivityReporter) -> AnalystOutput:
     ti = ctx.task_input
     task = json.loads(ti.model_dump_json(exclude={"agent_prompts"}))
@@ -45,11 +54,9 @@ async def _analyze(ctx: RunContext, activity: ActivityReporter) -> AnalystOutput
         + await offload(pr_feedback.rework_section, ctx, REWORK_INSTRUCTIONS)
         + "\nProduza o analyst_output.json conforme sua base cognitiva.",
         activity=activity,
+        validate=lambda d: _build(ctx, d),
     )
-    if not data.get("impacted_files"):
-        raise RuntimeError("a resposta não trouxe os arquivos impactados")
-    return AnalystOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id,
-                            "cognitive_base": cognitive_base_path(AGENT)})
+    return _build(ctx, data)
 
 
 @register("s2")
@@ -88,7 +95,7 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
         activity.finish("ok", result=analyst_result(out.complexity, len(out.impacted_files)))
     except Exception as exc:
         activity.finish("erro")
-        ctx.log("s2", LogLevel.ERR, f"Falha no Analyst ({exc}) — análise não gerada")
+        ctx.log("s2", LogLevel.ERR, f"Falha no Analyst ({esc(exc)}) — análise não gerada")
         ctx.set_status("s2", StepStatus.ERROR)
         return STOP
     finally:

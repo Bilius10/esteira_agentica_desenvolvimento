@@ -1,15 +1,28 @@
 """Contrato comum dos provedores de LLM.
 
-Pedido (``AgentRequest``), resultado (``AgentResult``), atividade ao vivo (``Activity``) e a
-interface ``Provider``. Este módulo não conhece nenhum provedor específico: as etapas e o
-prompting dependem só dele.
+* Pedido (``AgentRequest``), resultado (``AgentResult``), atividade ao vivo (``Activity``) e
+  a interface ``Provider``, que as etapas e o prompting usam;
+* o cliente de modelo abstrato (``ModelClient``), com os eventos neutros do stream
+  (``TextDelta``, ``ToolCall`` e ``StreamEnd``, com ``StopReason`` e ``Usage``), usado pelo
+  loop do harness (``loop.py``);
+* as mensagens do histórico (``UserMessage``, ``AssistantMessage`` e ``ToolResultsMessage``)
+  e o ``History``, que só cresce e guarda os dados brutos do provedor sem alteração;
+* a checagem de formato (``FormatCheck`` e ``FormatRejected``), que faz a resposta recusada
+  voltar ao modelo para correção.
+
+Este módulo não conhece nenhum provedor específico: as etapas, o prompting e o loop dependem
+só dele.
 """
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Optional, Sequence, Union
+
+if TYPE_CHECKING:  # tools.py importa este módulo: aqui o import vale só para as anotações
+    from app.pipeline.llm.tools import ToolResult, ToolSpec
 
 
 @dataclass
@@ -48,12 +61,165 @@ class AgentResult:
         return self.input_tokens + self.output_tokens
 
 
+# ──────────────────────────── cliente de modelo ────────────────────────────
+class StopReason(str, Enum):
+    """Por que o modelo parou de responder."""
+
+    END = "end"                    # resposta final
+    TOOL_USE = "tool_use"          # pediu ferramentas
+    MAX_TOKENS = "max_tokens"      # cortada pelo limite de tamanho da resposta
+    REFUSAL = "refusal"            # recusa do modelo ou bloqueio do provedor
+    CONTEXT_FULL = "context_full"  # o contexto do modelo encheu
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Tokens de uma chamada. ``cache_read_tokens`` são os de entrada lidos do cache."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+
+    @property
+    def input_total(self) -> int:
+        """Entrada total: a normal mais a lida do cache."""
+        return self.input_tokens + self.cache_read_tokens
+
+
+@dataclass(frozen=True)
+class TextDelta:
+    """Trecho novo do texto da resposta."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """Pedido de ferramenta feito pelo modelo.
+
+    ``arguments`` é o objeto já decodificado pelo cliente, ou o valor bruto quando ele não
+    decodifica (o loop devolve um erro ao modelo nesse caso).
+    """
+
+    id: str
+    name: str
+    arguments: Any
+
+
+@dataclass(frozen=True)
+class StreamEnd:
+    """Fim da resposta: o motivo, os tokens e ``raw``, os dados brutos da mensagem no formato
+    do provedor (devolvidos a ele sem alteração na chamada seguinte)."""
+
+    reason: StopReason
+    usage: Usage = field(default_factory=Usage)
+    raw: Any = None
+
+
+ModelEvent = Union[TextDelta, ToolCall, StreamEnd]
+
+
+# ──────────────────────────── histórico ────────────────────────────
+@dataclass(frozen=True)
+class UserMessage:
+    """Mensagem do lado do usuário: o pedido inicial ou um aviso do loop."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class AssistantMessage:
+    """Resposta do modelo.
+
+    ``raw`` é opaco: volta ao provedor sem alteração, com os blocos de raciocínio e as
+    assinaturas inclusive.
+    """
+
+    text: str
+    tool_calls: tuple[ToolCall, ...] = ()
+    raw: Any = None
+
+
+@dataclass(frozen=True)
+class ToolOutput:
+    """Resultado de uma ferramenta, ligado ao ``id`` da chamada que o pediu."""
+
+    call_id: str
+    name: str
+    result: ToolResult
+
+
+@dataclass(frozen=True)
+class ToolResultsMessage:
+    """Resultados de todas as ferramentas de uma resposta, na ordem dos pedidos."""
+
+    outputs: tuple[ToolOutput, ...]
+
+
+Message = Union[UserMessage, AssistantMessage, ToolResultsMessage]
+
+
+class History:
+    """Histórico da conversa. Só cresce: não há como remover, inserir nem trocar mensagens."""
+
+    def __init__(self) -> None:
+        self._messages: list[Message] = []
+
+    def append(self, message: Message) -> None:
+        """Acrescenta ``message`` no fim do histórico."""
+        self._messages.append(message)
+
+    @property
+    def messages(self) -> tuple[Message, ...]:
+        """Cópia das mensagens, da mais antiga à mais nova."""
+        return tuple(self._messages)
+
+
+class ModelClient(ABC):
+    """Cliente de um modelo: cada provedor real implementa esta interface."""
+
+    @abstractmethod
+    def stream(self, *, instructions: str, history: Sequence[Message],
+               tools: Sequence[ToolSpec], model: str,
+               effort: str) -> AsyncIterator[ModelEvent]:
+        """Uma chamada ao modelo, devolvida como stream de eventos neutros.
+
+        Contrato:
+
+        * ``instructions`` são as instruções do agente, ``history`` as mensagens da conversa
+          (que o cliente traduz para o formato do provedor, devolvendo o ``raw`` de cada
+          ``AssistantMessage`` sem alteração) e ``tools`` as ferramentas oferecidas (vazio =
+          nenhuma);
+        * emite zero ou mais ``TextDelta``/``ToolCall`` e exatamente um ``StreamEnd`` no fim;
+        * falhas saem como subclasses de ``ProviderError``, de preferência com
+          ``add_usage`` do que já foi gasto na chamada;
+        * ``aclose()`` fecha o stream e a conexão na hora (também no cancelamento).
+        """
+
+
+# ──────────────────────────── checagem de formato ────────────────────────────
+class FormatRejected(ValueError):
+    """A resposta final não está no formato esperado.
+
+    A mensagem é o erro exato que é mostrado ao modelo no pedido de correção.
+    """
+
+
+# Recebe o texto final e lança ``FormatRejected`` quando o formato não serve.
+FormatCheck = Callable[[str], Any]
+
+
 @dataclass(frozen=True)
 class AgentRequest:
     """Uma chamada de agente.
 
     ``system_prompt`` são as instruções do agente (a base cognitiva), ``user_message`` o
     conteúdo montado pela etapa e ``workspace`` a pasta do repositório clonado.
+
+    ``format_check`` e ``on_format_correction`` (opcionais, fora da comparação e do repr) são
+    usados pelos provedores que fazem a correção de formato na mesma conversa
+    (``Provider.handles_format_correction``): o primeiro recusa a resposta com
+    ``FormatRejected`` e o segundo é avisado de cada correção com (número, erro).
     """
 
     model: str
@@ -61,12 +227,21 @@ class AgentRequest:
     user_message: str
     effort: str = "medium"
     workspace: Optional[Path] = None
+    format_check: Optional[FormatCheck] = field(default=None, compare=False, repr=False)
+    on_format_correction: Optional[Callable[[int, str], None]] = field(
+        default=None, compare=False, repr=False)
 
 
 class Provider(ABC):
-    """Provedor de LLM. ``kind`` é o tipo de conexão que ele atende (ex.: ``claude_cli``)."""
+    """Provedor de LLM. ``kind`` é o tipo de conexão que ele atende (ex.: ``claude_cli``).
+
+    ``handles_format_correction`` diz quem faz a correção de formato. Quando ``True``, o
+    provedor recebe ``request.format_check`` e faz as correções na mesma conversa. Quando
+    ``False`` (o padrão), quem faz é ``call_agent``, com chamadas novas.
+    """
 
     kind: str
+    handles_format_correction: bool = False
 
     @abstractmethod
     async def run(self, request: AgentRequest,
@@ -80,5 +255,8 @@ class Provider(ABC):
         * ao ser cancelado, o provedor encerra o processo ou a conexão antes de propagar
           ``asyncio.CancelledError``;
         * falhas do provedor saem como subclasses de ``ProviderError``
-          (``app/pipeline/llm/errors.py``).
+          (``app/pipeline/llm/errors.py``), de preferência com ``add_usage`` dos tokens já
+          gastos;
+        * com ``handles_format_correction``, as correções de formato pedidas por
+          ``request.format_check`` acontecem dentro desta chamada.
         """

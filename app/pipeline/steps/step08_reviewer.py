@@ -75,9 +75,9 @@ def _prompt(ctx: RunContext) -> str:
     )
 
 
-async def _review(ctx: RunContext, test_result: dict, activity: ActivityReporter) -> list[str]:
-    """Gaps da entrega; lista vazia = completa. Lança se não houve uma revisão de verdade."""
-    data = await call_agent(ctx, "s9", AGENT, await offload(_prompt, ctx), activity=activity)
+def _gaps(data: dict, test_result: dict) -> list[str]:
+    """Gaps da resposta do Reviewer; lista vazia = completa. Lança se a resposta não é uma
+    revisão de verdade (o modelo corrige)."""
     if not isinstance(data.get("complete"), bool):
         raise RuntimeError("a resposta não disse se a entrega está completa")
     tests_pass = test_result.get("status") == "pass"
@@ -90,6 +90,13 @@ async def _review(ctx: RunContext, test_result: dict, activity: ActivityReporter
     if not gaps:
         raise RuntimeError("a entrega foi reprovada sem dizer o que falta")
     return gaps
+
+
+async def _review(ctx: RunContext, test_result: dict, activity: ActivityReporter) -> list[str]:
+    """Gaps da entrega; lista vazia = completa. Lança se não houve uma revisão de verdade."""
+    data = await call_agent(ctx, "s9", AGENT, await offload(_prompt, ctx), activity=activity,
+                            validate=lambda d: _gaps(d, test_result))
+    return _gaps(data, test_result)
 
 
 def _escalate(ctx: RunContext, gaps: list[str], reason: str) -> str:
@@ -137,7 +144,7 @@ async def revisar(ctx: RunContext) -> Optional[str]:
         activity.finish("ok", result=result)
     except Exception as exc:
         activity.finish("erro")
-        ctx.log("s9", LogLevel.ERR, f"Falha no Reviewer ({exc}) — entrega não revisada")
+        ctx.log("s9", LogLevel.ERR, f"Falha no Reviewer ({esc(exc)}) — entrega não revisada")
         ctx.set_status("s9", StepStatus.ERROR)
         return STOP
     finally:

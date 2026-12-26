@@ -50,8 +50,18 @@ def _rejected_plan_section(ctx: RunContext) -> str:
     )
 
 
-async def _plan(ctx: RunContext, activity: ActivityReporter) -> PlanOutput:
+def _build(ctx: RunContext, data: dict) -> PlanOutput:
+    """Monta o plano a partir da resposta; lança se ela não serve (o modelo corrige)."""
+    if not data.get("steps"):
+        raise RuntimeError("a resposta não trouxe os passos do plano")
     ti = ctx.task_input
+    # A branch já existe (etapa s6): o plano mostra o nome real, não o que o modelo sugerir.
+    return PlanOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id,
+                         "branch_name": ctx.branch_name, "approved_by": "",
+                         "cognitive_base": cognitive_base_path(AGENT)})
+
+
+async def _plan(ctx: RunContext, activity: ActivityReporter) -> PlanOutput:
     data = await call_agent(
         ctx, "s4", AGENT,
         "## Contexto do Analyst (origem: analyst_context.md)\n\n"
@@ -64,13 +74,9 @@ async def _plan(ctx: RunContext, activity: ActivityReporter) -> PlanOutput:
         + _rejected_plan_section(ctx)
         + "\nProduza o plan_output.json conforme sua base cognitiva.",
         activity=activity,
+        validate=lambda d: _build(ctx, d),
     )
-    if not data.get("steps"):
-        raise RuntimeError("a resposta não trouxe os passos do plano")
-    # A branch já existe (etapa s6): o plano mostra o nome real, não o que o modelo sugerir.
-    return PlanOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id,
-                         "branch_name": ctx.branch_name, "approved_by": "",
-                         "cognitive_base": cognitive_base_path(AGENT)})
+    return _build(ctx, data)
 
 
 def _step_line(order: int, action: str, file: str) -> str:
@@ -105,7 +111,7 @@ async def planejar(ctx: RunContext) -> Optional[str]:
         activity.finish("ok", result=planner_result(len(plan.steps)))
     except Exception as exc:
         activity.finish("erro")
-        ctx.log("s4", LogLevel.ERR, f"Falha no Planner ({exc}) — planejamento não gerado")
+        ctx.log("s4", LogLevel.ERR, f"Falha no Planner ({esc(exc)}) — planejamento não gerado")
         ctx.set_status("s4", StepStatus.ERROR)
         return STOP
     finally:

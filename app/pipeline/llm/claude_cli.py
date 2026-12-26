@@ -11,9 +11,14 @@ repositório é conteúdo de terceiros, o CLI roda isolado (``--restricted``,
 A saída do CLI é lida em tempo real (``--output-format stream-json --verbose``, com
 ``--include-partial-messages`` quando a versão instalada aceita, o que é sondado uma vez no
 ``claude --help``). stdout e stderr são lidos ao mesmo tempo e em blocos, e cada evento vira
-``Activity`` (``StreamParser``) para o callback opcional ``on_activity``. A chamada devolve
-um ``AgentResult`` com o texto final e os tokens; as falhas saem como subclasses de
-``ProviderError`` (``classify_cli_error``).
+``Activity`` (``StreamParser``) para o callback opcional ``on_activity``. A detecção de
+"gerando a resposta" e dos caminhos citados é a peça comum ``AnswerTracker``
+(``app/pipeline/llm/activity.py``), a mesma usada pelo loop do harness.
+
+A chamada devolve um ``AgentResult`` com o texto final e os tokens (os de entrada incluem
+os lidos do cache); as falhas saem como subclasses de ``ProviderError``
+(``classify_cli_error``), com os tokens gastos (``add_usage``). A correção de formato do CLI
+é uma chamada nova, feita por ``call_agent`` (``handles_format_correction = False``).
 """
 from __future__ import annotations
 
@@ -21,11 +26,20 @@ import asyncio
 import contextlib
 import json
 import os
-import re
 import shutil
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from app.pipeline.llm.activity import _PATH_RE  # noqa: F401  (nome antigo, reexportado)
+from app.pipeline.llm.activity import (
+    ANSWER_MIN_CHARS,
+    SCAN_OVERLAP,
+    TEXT_MAX,
+    AnswerTracker,
+    decode_path,
+    looks_like_answer,
+    short,
+)
 from app.pipeline.llm.base import Activity, ActivityCallback, AgentRequest, AgentResult, Provider
 from app.pipeline.llm.errors import (
     AuthError,
@@ -37,12 +51,13 @@ from app.pipeline.llm.errors import (
 )
 
 # ──────────────────────────── leitura do stream-json ────────────────────────────
-# Caminho de arquivo na resposta do agente: só casa com as aspas fechadas.
-_PATH_RE = re.compile(r'"path"\s*:\s*"((?:[^"\\]|\\.)*)"')
-# Quanto do texto já varrido entra de novo na busca seguinte (caminho partido entre deltas).
-_SCAN_OVERLAP = 512
-_TEXT_MAX = 160
-_ANSWER_MIN_CHARS = 400
+# Nomes antigos, mantidos importáveis: são os mesmos objetos da peça comum (activity.py).
+_SCAN_OVERLAP = SCAN_OVERLAP
+_TEXT_MAX = TEXT_MAX
+_ANSWER_MIN_CHARS = ANSWER_MIN_CHARS
+_looks_like_answer = looks_like_answer
+_short = short
+_decode_path = decode_path
 
 
 def parse_line(raw: bytes | str) -> Optional[dict]:
@@ -61,25 +76,6 @@ def parse_line(raw: bytes | str) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
-def _looks_like_answer(text: str) -> bool:
-    """O texto parece a resposta final (o JSON com os arquivos), não um comentário curto."""
-    return '"files"' in text or "```json" in text or len(text) > _ANSWER_MIN_CHARS
-
-
-def _short(text: str) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= _TEXT_MAX else text[:_TEXT_MAX] + "…"
-
-
-def _decode_path(raw: str) -> str:
-    """Desfaz os escapes JSON do caminho (``\\"``, ``\\\\``, ``\\u00e9``)."""
-    try:
-        value = json.loads(f'"{raw}"')
-    except ValueError:
-        return raw
-    return value if isinstance(value, str) else raw
-
-
 def _str(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
@@ -93,14 +89,13 @@ class StreamParser:
 
     Quando a resposta passa do limite de tokens, o CLI pede ao agente que continue e o
     evento final traz só a última parte. ``answer`` devolve a resposta inteira.
+
+    A detecção de "gerando a resposta" e dos caminhos fica no ``AnswerTracker`` comum.
     """
 
     def __init__(self) -> None:
         self.result: Optional[dict] = None
-        self._buffer = ""          # texto do bloco atual, até parecer resposta (só em memória)
-        self._tail = ""            # fim do texto já varrido, para caminhos partidos entre deltas
-        self._generating = False
-        self._paths: set[str] = set()
+        self._answer = AnswerTracker()
         # Textos desde a última ferramenta, como (id da mensagem, texto).
         self._parts: list[tuple[str, str]] = []
 
@@ -152,7 +147,7 @@ class StreamParser:
                 text = _str(block.get("text"))
                 if self._parts and self._parts[-1][0] != message_id:
                     # Continuação: é código da resposta, mesmo curta, e não vai para os logs.
-                    activities += self._mark_generating() + self._new_paths(text)
+                    activities += self._answer.continuation(text)
                 else:
                     activities += self._text(text)
                 if text:
@@ -175,12 +170,7 @@ class StreamParser:
         return []
 
     def _text(self, text: Any) -> list[Activity]:
-        if not isinstance(text, str) or not text.strip():
-            return []
-        if _looks_like_answer(text):
-            # Sem mensagens parciais, a resposta inteira chega de uma vez.
-            return self._mark_generating() + self._new_paths(text)
-        return [Activity("text", _short(text))]
+        return self._answer.whole(text)
 
     # ---- mensagens parciais (--include-partial-messages) ----
     def _stream_event(self, event: dict) -> list[Activity]:
@@ -191,8 +181,7 @@ class StreamParser:
         if kind == "content_block_start":
             block = inner.get("content_block")
             if isinstance(block, dict) and block.get("type") == "text":
-                self._buffer = ""
-                self._tail = ""
+                self._answer.start_block()
             return []
         if kind == "content_block_delta":
             delta = inner.get("delta")
@@ -204,35 +193,7 @@ class StreamParser:
 
     def _text_delta(self, text: str) -> list[Activity]:
         """Varre só o trecho novo (mais uma sobreposição): o custo total fica linear."""
-        activities: list[Activity] = []
-        if not self._generating:
-            self._buffer += text
-            if not _looks_like_answer(self._buffer):
-                return activities
-            activities += self._mark_generating()
-            window = self._buffer
-            self._buffer = ""
-        else:
-            window = self._tail + text
-        activities += self._new_paths(window)
-        self._tail = window[-_SCAN_OVERLAP:]
-        return activities
-
-    # ---- comum ----
-    def _mark_generating(self) -> list[Activity]:
-        if self._generating:
-            return []
-        self._generating = True
-        return [Activity("generating")]
-
-    def _new_paths(self, text: str) -> list[Activity]:
-        found: list[Activity] = []
-        for match in _PATH_RE.finditer(text):
-            path = _decode_path(match.group(1)).strip()
-            if path and path not in self._paths:
-                self._paths.add(path)
-                found.append(Activity("file", path))
-        return found
+        return self._answer.delta(text)
 
 
 # ──────────────────────────── chamada ao CLI ────────────────────────────
@@ -383,26 +344,34 @@ def _result_from_stream(result: Optional[dict], stderr_head: str, stdout_head: s
     """Converte o evento final do stream em ``AgentResult`` (mesmas mensagens de erro de antes).
 
     ``answer`` é a resposta emendada, quando ela passou do limite de tokens e veio em partes:
-    nesse caso o evento final só tem a última. As falhas saem tipadas (``classify_cli_error``).
+    nesse caso o evento final só tem a última. As falhas saem tipadas (``classify_cli_error``)
+    e levam os tokens gastos (``add_usage``).
+
+    A entrada soma os tokens normais e os lidos do cache (``cache_read_input_tokens``). Os de
+    gravação no cache (``cache_creation_input_tokens``) ficam de fora.
     """
+    usage = result.get("usage") if isinstance(result, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+    input_tokens = _int(usage.get("input_tokens")) + _int(usage.get("cache_read_input_tokens"))
+    output_tokens = _int(usage.get("output_tokens"))
     if returncode != 0:
         # Sem stderr, o texto do evento final costuma explicar a falha (ex.: quota): a
         # classificação depende dele. O começo do stdout fica como último recurso.
         final_text = str(result.get("result") or "") if isinstance(result, dict) else ""
         err = (stderr_head or final_text or stdout_head or "").strip()[:300]
-        raise classify_cli_error(f"CLI do Claude falhou (rc={returncode}): {err}", err)
+        raise classify_cli_error(f"CLI do Claude falhou (rc={returncode}): {err}", err).add_usage(
+            input_tokens, output_tokens)
     if not isinstance(result, dict):
         raise PermanentError("resposta do CLI do Claude não é JSON válido")
     if result.get("is_error") or result.get("subtype") not in (None, "success"):
         detail = str(result.get("result", ""))
-        raise classify_cli_error(f"CLI do Claude retornou erro: {detail[:200]}", detail)
-    usage = result.get("usage")
-    usage = usage if isinstance(usage, dict) else {}
+        raise classify_cli_error(f"CLI do Claude retornou erro: {detail[:200]}", detail).add_usage(
+            input_tokens, output_tokens)
     text = answer or result.get("result", "") or ""
     return AgentResult(
         text=text if isinstance(text, str) else str(text),
-        input_tokens=_int(usage.get("input_tokens")),
-        output_tokens=_int(usage.get("output_tokens")),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
     )
 
 
@@ -534,6 +503,9 @@ class ClaudeCliProvider(Provider):
     """Provedor que roda cada agente numa sessão nova do CLI do Claude."""
 
     kind = "claude_cli"
+    # Cada chamada do CLI é uma sessão nova: a correção de formato é uma chamada nova,
+    # feita por call_agent (com a resposta anterior e o erro no prompt).
+    handles_format_correction = False
 
     async def run(self, request: AgentRequest,
                   on_activity: Optional[ActivityCallback] = None) -> AgentResult:

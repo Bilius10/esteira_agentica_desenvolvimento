@@ -9,10 +9,11 @@ import pytest
 
 import app.config as app_config
 import app.pipeline.agents.base as base
-from app.models import RunStatus
+from app.models import LogLevel, RunStatus
 from app.pipeline import lifecycle
 from app.pipeline.agents import prompting
 from app.pipeline.engine import PipelineEngine
+from app.pipeline.llm import activity as llm_activity
 from app.pipeline.llm import claude_cli
 from app.pipeline.llm.errors import PermanentError, RateLimitError
 from app.pipeline.steps import step06_coder
@@ -454,6 +455,28 @@ def test_caminhos_com_escape_e_repetidos_saem_uma_vez():
     assert [(a.kind, a.value) for a in acts] == [("event", ""), ("generating", ""), ("file", "app/café.py")]
 
 
+# ── peça comum de detecção (StreamParser e loop) ──
+def test_deteccao_comum_sem_copia():
+    assert claude_cli._looks_like_answer is llm_activity.looks_like_answer
+    assert claude_cli._PATH_RE is llm_activity._PATH_RE
+    assert claude_cli._short is llm_activity.short
+    assert claude_cli._decode_path is llm_activity.decode_path
+    assert claude_cli._SCAN_OVERLAP == llm_activity.SCAN_OVERLAP
+    assert not hasattr(claude_cli.StreamParser, "_mark_generating")
+    assert not hasattr(claude_cli.StreamParser, "_new_paths")
+
+
+def test_answer_tracker_caminho_partido_entre_deltas_sai_uma_vez():
+    tracker = llm_activity.AnswerTracker()
+    tracker.start_block()
+    acts = (tracker.delta('{"files": [{"path": "app/')
+            + tracker.delta('x.py"}, {"path": "app/x.py"}]}'))
+    assert [(a.kind, a.value) for a in acts] == [("generating", ""), ("file", "app/x.py")]
+    assert tracker.generating
+    short = llm_activity.AnswerTracker().whole("Vou   ler")
+    assert [(a.kind, a.value) for a in short] == [("text", "Vou ler")]
+
+
 # ── JSON da resposta ──
 def test_extract_json_com_bloco_de_codigo_dentro_do_conteudo():
     text = 'Pronto:\n```json\n{"files": [{"path": "README.md", "content": "```json\\n{\\"a\\": 1}\\n```"}]}\n```'
@@ -493,6 +516,26 @@ def test_resposta_invalida_para_na_etapa_com_erro(agents, agent, step, answer):
     assert ctx.run.status == RunStatus.ERROR
     assert ctx.failed_step().id == step
     assert ctx.run.outputs.get("pr_result.json") is None
+    # A resposta original e 2 correções antes da falha.
+    assert len(agents.prompts(agent)) == 3
+    logs = ctx.run.step(step).logs
+    corrections = [line for line in logs if line.msg.startswith("Resposta fora do formato")]
+    assert len(corrections) == 2 and all(line.level == LogLevel.WARN for line in corrections)
+    failure = next(line.msg for line in logs if line.msg.startswith("Falha no"))
+    assert "outro modelo" in failure
+
+
+def test_planner_sem_passos_e_corrigido_pelo_modelo(agents):
+    agents.sequence("planner", {"steps": []}, planner_answer)
+    ctx = make_ctx()
+    asyncio.run(PipelineEngine().run(ctx))
+    assert ctx.run.status == RunStatus.DONE
+    prompts = agents.prompts("planner")
+    assert len(prompts) == 2
+    assert "não trouxe os passos do plano" in prompts[1]
+    corrections = [line for line in ctx.run.step("s4").logs
+                   if line.msg.startswith("Resposta fora do formato")]
+    assert len(corrections) == 1
 
 
 # ── anexos do usuário no prompt ──
