@@ -5,16 +5,18 @@ import asyncio
 import logging
 import os
 import re
+import uuid
 from pathlib import Path
 
 import pytest
 
 import app.config as app_config
 import app.pipeline.agents.base as base
+from app import database
 from app.models import LogLevel
 from app.pipeline.agents import prompting, stream
+from app.pipeline.llm import anthropic_api, claude_cli, registry
 from app.pipeline.llm import base as llm_base
-from app.pipeline.llm import claude_cli, registry
 from app.pipeline.llm.errors import (
     AgentStuckError,
     AuthError,
@@ -29,7 +31,8 @@ from app.pipeline.llm.errors import (
     TransientError,
 )
 from app.pipeline.retry import retry_agent_call
-from tests.conftest import make_ctx
+from app.processes import connections, keystore
+from tests.conftest import connection_fields, make_ctx
 
 # Capturada no import, antes de os fixtures dublarem ``base.run_agent_async``.
 REAL_FACADE = base.run_agent_async
@@ -176,7 +179,7 @@ def test_registro_devolve_o_provedor_do_claude(monkeypatch):
 def test_registro_com_tipo_desconhecido_para_com_erro_claro(kind):
     with pytest.raises(PermanentError, match="tipo de conexão desconhecido") as err:
         registry.get_provider(kind)
-    assert "Disponíveis: claude_cli" in str(err.value)
+    assert "Disponíveis: anthropic_api, claude_cli" in str(err.value)
     assert not err.value.retryable
 
 
@@ -185,8 +188,10 @@ def test_registro_lista_so_os_tipos_com_provedor():
                                               "openai_api", "gemini_api", "ollama"}
     assert registry.CONNECTION_KINDS["ollama"] == {"label": "Ollama", "uses_base_url": True}
     assert registry.available_kinds() == [
-        {"kind": "claude_cli", "label": "Claude (CLI)", "uses_base_url": False}]
+        {"kind": "claude_cli", "label": "Claude (CLI)", "uses_base_url": False},
+        {"kind": "anthropic_api", "label": "Anthropic (API)", "uses_base_url": False}]
     assert registry.is_available("claude_cli") and registry.is_available(" claude_cli ")
+    assert registry.is_available("anthropic_api")
     assert not registry.is_available("openai_api") and not registry.is_available("xpto")
     assert not registry.is_available("") and not registry.is_available(None)
 
@@ -728,3 +733,112 @@ def test_call_agent_usa_o_provedor_do_tipo_da_conexao(monkeypatch, tmp_path):
     assert old.task_input.connection_kind == ""
     assert asyncio.run(prompting.call_agent(old, "s7", "coder", "p")) == {"b": 2}
     assert len(padrao.requests) == 1 and len(gravador.requests) == 1
+
+
+# ── provedor anthropic_api e a conexão da tarefa até Provider.run ──
+CONNECTION_KEY = "sk-ant-teste-SEGREDO-9876"
+
+
+def _anthropic_connection():
+    """Conexão anthropic_api gravada no banco, com a chave no keystore do teste."""
+    connection = database.create_connection({"id": str(uuid.uuid4()), "kind": "anthropic_api",
+                                             "name": "Anthropic", "base_url": ""})
+    keystore.save(connection["id"], CONNECTION_KEY)
+    return connection
+
+
+class LoopRecorder(Recorder):
+    """Gravador que, como o loop do harness, corrige o formato e repete por conta própria."""
+
+    kind = "anthropic_api"
+    handles_format_correction = True
+    handles_retries = True
+
+
+def test_registro_devolve_o_provedor_da_anthropic():
+    provider = registry.get_provider("anthropic_api")
+    assert isinstance(provider, anthropic_api.AnthropicApiProvider)
+    assert provider.kind == "anthropic_api"
+    assert provider.handles_retries is True and provider.handles_format_correction is True
+
+
+def test_call_agent_entrega_a_conexao_com_a_chave_ao_provedor(monkeypatch, tmp_path):
+    connection = _anthropic_connection()
+    recorder = Recorder(text='{"a": 1}')
+    monkeypatch.setitem(registry._PROVIDERS, "anthropic_api", recorder)
+    ctx = make_ctx(connection=False)
+    ctx.task_input = ctx.task_input.model_copy(update=connection_fields(connection))
+    ctx.workspace = tmp_path
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p")) == {"a": 1}
+    (request,) = recorder.requests
+    assert request.connection.kind == "anthropic_api"
+    assert request.connection.api_key == CONNECTION_KEY
+    assert CONNECTION_KEY not in repr(request) and "SEGREDO" not in repr(request)
+
+
+def test_call_agent_mantem_a_conexao_na_correcao_e_no_retry(monkeypatch, tmp_path):
+    connection = _anthropic_connection()
+    recorder = LoopRecorder(text='{"a": 1}')
+    monkeypatch.setitem(registry._PROVIDERS, "anthropic_api", recorder)
+    ctx = make_ctx(connection=False)
+    ctx.task_input = ctx.task_input.model_copy(update=connection_fields(connection))
+    ctx.workspace = tmp_path
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p")) == {"a": 1}
+    (request,) = recorder.requests
+    assert request.format_check is not None and request.on_retry is not None
+    assert request.connection.api_key == CONNECTION_KEY
+
+
+def test_call_agent_com_a_conexao_padrao_continua_rodando(tmp_path):
+    ctx = _ctx(tmp_path)
+    data = asyncio.run(prompting.call_agent(ctx, "s7", "coder", "prompt do coder"))
+    assert [item["path"] for item in data["files"]] == ["app/auth.py", "tests/test_auth.py"]
+
+
+def test_call_agent_leva_a_conexao_padrao_sem_chave(monkeypatch, tmp_path):
+    recorder = Recorder(text='{"a": 1}')
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", recorder)
+    ctx = _ctx(tmp_path)
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p")) == {"a": 1}
+    (request,) = recorder.requests
+    assert request.connection == llm_base.ConnectionConfig("claude_cli")
+    assert request.connection.api_key is None
+
+
+def test_pedido_com_e_sem_conexao_e_igual():
+    workspace = Path("/repo")
+    plain = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                  workspace=workspace)
+    with_connection = llm_base.AgentRequest(
+        model="m", system_prompt="s", user_message="u", workspace=workspace,
+        connection=llm_base.ConnectionConfig("anthropic_api", api_key=CONNECTION_KEY))
+    assert with_connection == plain
+    assert repr(with_connection) == repr(plain)
+    assert CONNECTION_KEY not in repr(with_connection)
+    assert plain.connection is None
+
+
+def test_connection_config_le_a_chave_do_keystore():
+    connection = _anthropic_connection()
+    config = connections.connection_config(connection["id"])
+    assert config == llm_base.ConnectionConfig("anthropic_api")
+    assert config.api_key == CONNECTION_KEY
+    assert connections.connection_config(None) is None
+    assert connections.connection_config("") is None
+    assert connections.connection_config("nao-e-uuid") is None
+    assert connections.connection_config(str(uuid.uuid4())) is None
+    without_key = database.create_connection({"id": str(uuid.uuid4()), "kind": "claude_cli",
+                                              "name": "Sem chave", "base_url": ""})
+    assert connections.connection_config(without_key["id"]).api_key is None
+
+
+def test_connection_config_com_falha_no_keystore_vira_auth_error(monkeypatch):
+    connection = _anthropic_connection()
+
+    def failing(connection_id):
+        raise keystore.KeyStoreError("falha")
+    monkeypatch.setattr(connections.keystore, "load", failing)
+    with pytest.raises(AuthError) as err:
+        connections.connection_config(connection["id"])
+    assert str(err.value) == "não foi possível ler a chave da conexão"
+    assert err.value.__cause__ is None

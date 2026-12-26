@@ -57,7 +57,8 @@ def test_kinds_lista_so_os_tipos_com_provedor(client):
     response = client.get("/api/connections/kinds")
     assert response.status_code == 200
     assert response.json() == {"kinds": [
-        {"kind": "claude_cli", "label": "Claude (CLI)", "uses_base_url": False}]}
+        {"kind": "claude_cli", "label": "Claude (CLI)", "uses_base_url": False},
+        {"kind": "anthropic_api", "label": "Anthropic (API)", "uses_base_url": False}]}
 
 
 def test_criar_com_chave_devolve_so_o_sufixo(client):

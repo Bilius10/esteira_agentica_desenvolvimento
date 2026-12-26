@@ -54,6 +54,7 @@ _NOT_FOUND = "Conexão não encontrada."
 _NOT_FOUND_CHOOSE = "Conexão não encontrada: escolha uma conexão da lista."
 _KEY_NOT_SAVED = "Não foi possível gravar a chave da conexão."
 _KEY_NOT_DELETED = "Não foi possível apagar a chave da conexão; a conexão foi mantida."
+_KEY_NOT_READ = "não foi possível ler a chave da conexão"
 _EMPTY_SNAPSHOT = {"connection_name": "", "connection_kind": ""}
 
 
@@ -250,6 +251,25 @@ def _config(row: dict) -> ConnectionConfig:
     """Configuração entregue ao provedor, com a chave lida do keystore."""
     return ConnectionConfig(kind=row["kind"], base_url=row.get("base_url") or "",
                             api_key=keystore.load(row["id"]))
+
+
+def connection_config(connection_id: Optional[str]) -> Optional[ConnectionConfig]:
+    """Configuração da conexão de uma tarefa, com a chave lida do keystore.
+
+    Usada pela execução das tarefas para levar a conexão até ``Provider.run``. Sem id, com id
+    fora do formato uuid ou com conexão inexistente, devolve ``None``. Sem chave cadastrada,
+    ``api_key`` fica ``None``. Uma falha ao ler a chave vira ``AuthError``. A chave nunca vai
+    para log nem para mensagem.
+    """
+    if not connection_id or not _valid_uuid(connection_id):
+        return None
+    row = database.get_connection(connection_id)
+    if row is None:
+        return None
+    try:
+        return _config(row)
+    except keystore.KeyStoreError:
+        raise AuthError(_KEY_NOT_READ) from None
 
 
 def reason_for(exc: BaseException) -> str:

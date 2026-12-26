@@ -238,6 +238,11 @@ class AgentRequest:
     ``on_retry`` (opcional, fora da comparação e do repr) é avisado de cada nova tentativa
     com (tentativa, máximo, espera em s) pelos provedores que repetem a chamada ao modelo por
     conta própria (``Provider.handles_retries``).
+
+    ``connection`` (opcional, fora da comparação e do repr) leva a conexão da tarefa (tipo,
+    endereço e chave lida do keystore) até ``Provider.run``. Os provedores que não usam chave
+    (ex.: ``claude_cli``) o ignoram. Ele fica fora do repr e da comparação para a chave nunca
+    aparecer em logs nem em comparações.
     """
 
     model: str
@@ -250,6 +255,7 @@ class AgentRequest:
         default=None, compare=False, repr=False)
     on_retry: Optional[Callable[[int, int, float], None]] = field(
         default=None, compare=False, repr=False)
+    connection: Optional[ConnectionConfig] = field(default=None, compare=False, repr=False)
 
 
 # ──────────────────────────── conexões ────────────────────────────
