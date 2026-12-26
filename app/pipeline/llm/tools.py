@@ -15,6 +15,8 @@ lança para o chamador (erros viram texto curto para o modelo) e só propaga o c
 from __future__ import annotations
 
 import fnmatch
+import functools
+import itertools
 import json
 import os
 import re
@@ -70,8 +72,11 @@ _OUTSIDE_DISPLAY = "(caminho fora do repositório)"
 _STDERR_TAIL = 2_048
 # Limite de padrões gerados pela expansão de chaves ('{a,b}').
 _MAX_BRACE_EXPANSIONS = 256
+_TOO_MANY_BRACES = "padrão com alternativas demais"
 _GREP_MORE = ("[resultado cortado: mostrando {count} ocorrências; há mais. "
               "Refine o padrão, o path ou o glob.]")
+_GREP_INCOMPLETE = ("[busca não concluída: o comando de busca falhou no meio; "
+                    "o resultado pode estar incompleto]")
 _GLOB_MORE = "[resultado cortado: mostrando {count} caminhos; há mais. Refine o padrão ou o path.]"
 
 
@@ -500,33 +505,109 @@ def _read(root_real: Path, workspace: Any, params: Any) -> ToolResult:
 
 # ── Casamento de glob e varredura segura ─────────────────────────────
 def _expand_braces(pattern: str) -> list[str]:
-    """Expande chaves sem aninhamento: '*.{js,ts}' vira ['*.js', '*.ts']."""
-    match = re.search(r"\{([^{}]*,[^{}]*)\}", pattern)
-    if not match:
+    """Expande chaves sem aninhamento: '*.{js,ts}' vira ['*.js', '*.ts'].
+
+    Os grupos são achados de uma vez só, sem recursão. Só conta como grupo de alternativas
+    o que tem ','; um '{x}' sem vírgula continua literal. O número de combinações é
+    calculado antes de expandir: são devolvidos no máximo ``_MAX_BRACE_EXPANSIONS``
+    padrões (a primeira chave varia mais devagar) e, acima disso, levanta ``_ToolError``
+    com "padrão com alternativas demais", sem descartar alternativas em silêncio.
+    """
+    groups = [match for match in re.finditer(r"\{([^{}]*)\}", pattern)
+              if "," in match.group(1)]
+    if not groups:
         return [pattern]
+    alternatives: list[list[str]] = []
+    total = 1
+    for match in groups:
+        options = match.group(1).split(",")
+        total *= len(options)
+        if total > _MAX_BRACE_EXPANSIONS:
+            raise _ToolError(_TOO_MANY_BRACES)
+        alternatives.append(options)
+    literals: list[str] = []
+    position = 0
+    for match in groups:
+        literals.append(pattern[position:match.start()])
+        position = match.end()
+    literals.append(pattern[position:])
     expanded: list[str] = []
-    for alternative in match.group(1).split(","):
-        rest = pattern[:match.start()] + alternative + pattern[match.end():]
-        for item in _expand_braces(rest):
-            if len(expanded) >= _MAX_BRACE_EXPANSIONS:
-                return expanded
-            expanded.append(item)
+    for combination in itertools.product(*alternatives):
+        pieces = [literals[0]]
+        for alternative, literal in zip(combination, literals[1:]):
+            pieces.append(alternative)
+            pieces.append(literal)
+        expanded.append("".join(pieces))
     return expanded
 
 
+@functools.lru_cache(maxsize=1024)
+def _glob_segments(pattern: str) -> tuple[str, ...]:
+    """Segmentos de um padrão com '/': sem './' no início, sem vazios e sem '**' seguidos."""
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
+    segments: list[str] = []
+    for segment in pattern.split("/"):
+        if not segment:
+            continue
+        if segment == "**" and segments and segments[-1] == "**":
+            continue
+        segments.append(segment)
+    return tuple(segments)
+
+
+def _segment_match(seg: str, name: str) -> bool:
+    """Casa um único nível de pasta: '*', '?' e '[...]' nunca atravessam '/'."""
+    return fnmatch.fnmatchcase(name, seg)
+
+
+def _segments_match(pat: tuple[str, ...], parts: list[str]) -> bool:
+    """Se os segmentos do padrão casam com os do caminho; '**' vale zero ou mais pastas.
+
+    Programação dinâmica iterativa, de baixo para cima: ``dp[i][j]`` diz se ``pat[i:]``
+    casa com ``parts[j:]``. Só duas linhas ficam na memória e o custo é O(P × N), sem
+    recursão nem retrocesso exponencial.
+    """
+    count = len(parts)
+    following = [False] * (count + 1)
+    following[count] = True
+    for index in range(len(pat) - 1, -1, -1):
+        segment = pat[index]
+        current = [False] * (count + 1)
+        if segment == "**":
+            current[count] = following[count]
+            for j in range(count - 1, -1, -1):
+                current[j] = following[j] or current[j + 1]
+        else:
+            for j in range(count - 1, -1, -1):
+                current[j] = following[j + 1] and _segment_match(segment, parts[j])
+        following = current
+    return following[0]
+
+
 def _glob_match(rel_posix: str, patterns: list[str]) -> bool:
-    """Padrão sem '/' casa com o nome do arquivo; com '/', com o caminho relativo inteiro."""
-    name = rel_posix.rsplit("/", 1)[-1]
+    """Se o caminho relativo casa com algum dos padrões.
+
+    Regras:
+
+    * padrão sem '/' (depois de tirar './') casa com o nome do arquivo, em qualquer pasta;
+    * padrão com '/' casa por segmentos: '*', '?' e '[...]' ficam dentro de um nível de
+      pasta e só '**' atravessa, valendo zero ou mais pastas em qualquer posição
+      ('**/*.py' casa 'a.py', 'src/**/*.js' casa 'src/a.js', 'src/**' casa tudo sob src e
+      'src/*.js' não casa 'src/x/b.js');
+    * padrão sem nenhum segmento não casa.
+    """
+    parts = rel_posix.split("/")
+    name = parts[-1]
     for pattern in patterns:
         while pattern.startswith("./"):
             pattern = pattern[2:]
         if "/" not in pattern:
-            if fnmatch.fnmatchcase(name, pattern):
+            if pattern and _segment_match(pattern, name):
                 return True
             continue
-        if fnmatch.fnmatchcase(rel_posix, pattern):
-            return True
-        if pattern.startswith("**/") and _glob_match(rel_posix, [pattern[3:]]):
+        segments = _glob_segments(pattern)
+        if segments and _segments_match(segments, parts):
             return True
     return False
 
@@ -773,6 +854,27 @@ def _search_target(root_real: Path, workspace: Any, raw_path: str) -> tuple[Path
     return target, rel_start, info.st_mode, shown
 
 
+def _git_path_ignored(root_real: Path, rel_start: str) -> bool:
+    """Se o path explícito da busca é ignorado pelo git (.gitignore, info/exclude, pastas acima).
+
+    Sem path, devolve False. O rc 1 (não ignorado), o 128 e o 127 também devolvem False.
+    ``rel_start`` já foi validado por ``_search_target``; nada passa por shell e o '--'
+    impede que o caminho vire opção.
+    """
+    if not rel_start:
+        return False
+    candidates = [rel_start]
+    if os.path.isdir(root_real / rel_start):
+        candidates.append(rel_start + "/")
+    for candidate in candidates:
+        rc, _stderr, _stopped = _stream_cmd(
+            ["git", "--literal-pathspecs", "check-ignore", "-q", "--", candidate], root_real,
+            lambda _line: True)
+        if rc == 0:
+            return True
+    return False
+
+
 def _parse_rg_line(line: str) -> Optional[tuple[str, str, str]]:
     """Saída do rg: 'path NUL numero:texto'."""
     rel, sep, rest = line.partition("\x00")
@@ -803,6 +905,7 @@ class _GrepSearch:
         self.globs = globs
         self.collector = _Collector()
         self.raw_lines = 0
+        self.incomplete = False
         self._inside_cache: dict[str, bool] = {}
 
     def wanted(self, rel: str) -> bool:
@@ -839,9 +942,11 @@ def _rg_grep_args(pattern: str, ignore_case: bool, rel_start: str) -> list[str]:
             *(["-i"] if ignore_case else []), "--regexp", pattern, "--", rel_start or "."]
 
 
-def _git_grep_args(pattern: str, ignore_case: bool, rel_start: str) -> list[str]:
+def _git_grep_args(pattern: str, ignore_case: bool, rel_start: str,
+                   include_ignored: bool = False) -> list[str]:
     return ["git", "-c", "core.quotepath=false", "grep", "-I", "-n", "--null", "--no-color",
-            "--untracked", "-P", *(["-i"] if ignore_case else []), "-e", pattern, "--",
+            "--untracked", *(["--no-exclude-standard"] if include_ignored else []),
+            "-P", *(["-i"] if ignore_case else []), "-e", pattern, "--",
             *([":(literal)" + rel_start] if rel_start else [])]
 
 
@@ -861,18 +966,33 @@ def _python_grep_backend(search: _GrepSearch, root_real: Path, target: Path, pat
 
 def _run_grep(search: _GrepSearch, backend: str, root_real: Path, target: Path,
               pattern: str, ignore_case: bool) -> bool:
-    """Roda o backend escolhido, caindo para Python se ele falhar sem saída."""
+    """Roda o backend escolhido, caindo para Python se ele falhar sem saída.
+
+    Se o comando falhar depois de já ter mandado saída (rc 2 no rg, rc fora de 0 e 1 no
+    git) e não por termos encerrado o comando ao bater MAX_RESULTS (``stopped``), a busca
+    é marcada como incompleta. Não refaz em Python nesse caso: a regex cairia no mesmo
+    retrocesso catastrófico e as ocorrências se repetiriam.
+    """
     if backend == "rg":
-        rc, _stderr, _stopped = _stream_cmd(
+        rc, _stderr, stopped = _stream_cmd(
             _rg_grep_args(pattern, ignore_case, search.rel_start), root_real,
             search.feeder(_parse_rg_line))
-        if search.raw_lines or rc not in (2, 127):
+        if search.raw_lines:
+            if rc == 2 and not stopped:
+                search.incomplete = True
+            return False
+        if rc not in (2, 127):
             return False
     elif backend == "git":
-        rc, _stderr, _stopped = _stream_cmd(
-            _git_grep_args(pattern, ignore_case, search.rel_start), root_real,
+        include_ignored = _git_path_ignored(root_real, search.rel_start)
+        rc, _stderr, stopped = _stream_cmd(
+            _git_grep_args(pattern, ignore_case, search.rel_start, include_ignored), root_real,
             search.feeder(_parse_nul_line))
-        if search.raw_lines or rc in (0, 1):
+        if search.raw_lines:
+            if rc not in (0, 1) and not stopped:
+                search.incomplete = True
+            return False
+        if rc in (0, 1):
             return False
     return _python_grep_backend(search, root_real, target, pattern, ignore_case)
 
@@ -906,6 +1026,8 @@ def _grep(root_real: Path, workspace: Any, params: Any) -> ToolResult:
     scan_cut = _run_grep(search, _find_backend(root_real), root_real, target, pattern,
                          ignore_case)
     extra = [f"[varredura parou em {MAX_SCANNED_FILES} arquivos]"] if scan_cut else []
+    if search.incomplete:
+        extra.append(_GREP_INCOMPLETE)
     return ToolResult(search.collector.render("nenhuma ocorrência encontrada", _GREP_MORE,
                                               extra))
 
@@ -923,7 +1045,10 @@ def _rg_files_args(rel_start: str) -> list[str]:
             "--glob", "!.git", "--", rel_start or "."]
 
 
-def _git_files_args(rel_start: str) -> list[str]:
+def _git_files_args(rel_start: str, include_ignored: bool = False) -> list[str]:
+    if include_ignored:
+        return ["git", "-c", "core.quotepath=false", "ls-files", "--cached", "--others",
+                "--", ":(literal)" + rel_start]
     return ["git", "-c", "core.quotepath=false", "ls-files", "--cached", "--others",
             "--exclude-standard", "--", *([":(literal)" + rel_start] if rel_start else [])]
 
@@ -965,7 +1090,9 @@ def _glob(root_real: Path, workspace: Any, params: Any) -> ToolResult:
         # rc 1 no rg é "nenhum arquivo": cair para Python listaria o que o .gitignore esconde.
         use_python = raw_lines == 0 and rc not in (0, 1)
     elif backend == "git":
-        rc, _stderr, _stopped = _stream_cmd(_git_files_args(rel_start), root_real, on_line)
+        include_ignored = _git_path_ignored(root_real, rel_start)
+        rc, _stderr, _stopped = _stream_cmd(_git_files_args(rel_start, include_ignored),
+                                            root_real, on_line)
         use_python = (raw_lines == 0 and rc != 0) or rc == 127
     scan_cut = False
     if use_python:
@@ -1015,6 +1142,27 @@ def _announce(name: str, params: Any, on_activity: Optional[ActivityCallback]) -
                                     path=path if isinstance(path, str) else ""))
 
 
+def _call_handler(handler: Callable[[Path, Any, Any], ToolResult], name: str,
+                  root_real: Path, workspace: Any, params: Any) -> ToolResult:
+    """Roda a ferramenta na thread do ``offload`` e converte ali as exceções esperadas.
+
+    Nunca lança ``Exception``: ``_ToolError`` vira o texto curto da mensagem,
+    ``_Interrupted`` vira "busca interrompida" e qualquer outra falha vira
+    "erro ao executar <ferramenta>", sem detalhe de caminho. O motivo: se uma exceção sair
+    do future protegido por ``asyncio.shield`` depois do cancelamento da run, o asyncio
+    registra "exception in shielded future" com o traceback no log do servidor, embora a
+    interrupção seja esperada.
+    """
+    try:
+        return handler(root_real, workspace, params)
+    except _ToolError as exc:
+        return ToolResult(str(exc), is_error=True)
+    except _Interrupted:
+        return ToolResult("busca interrompida", is_error=True)
+    except Exception:
+        return ToolResult(f"erro ao executar {name}", is_error=True)
+
+
 async def run_tool(name: str, params: Any, workspace: Optional[Path],
                    on_activity: Optional[ActivityCallback] = None) -> ToolResult:
     """Executa a ferramenta ``name`` (Read, Grep ou Glob) presa ao ``workspace``.
@@ -1023,7 +1171,9 @@ async def run_tool(name: str, params: Any, workspace: Optional[Path],
 
     * emite a ``Activity`` antes de executar (``read`` com o arquivo, ou ``search`` com o
       padrão, ``tool`` e o ``path`` como recebido); erro no callback é ignorado;
-    * o trabalho roda fora do event loop (``runner.offload``);
+    * o trabalho roda fora do event loop (``runner.offload``), e as exceções esperadas
+      viram ``ToolResult`` ainda dentro da thread (``_call_handler``), para que a
+      interrupção não deixe traceback no log;
     * nunca lança para o chamador: parâmetro inválido, caminho recusado, workspace ausente,
       interrupção ou falha inesperada viram ``ToolResult`` com ``is_error=True`` e texto curto,
       sem revelar caminho de fora do repositório;
@@ -1035,7 +1185,7 @@ async def run_tool(name: str, params: Any, workspace: Optional[Path],
     _announce(name, params, on_activity)
     try:
         root_real = _workspace_root(workspace)
-        return await runner.offload(handler, root_real, workspace, params)
+        return await runner.offload(_call_handler, handler, name, root_real, workspace, params)
     except _ToolError as exc:
         return ToolResult(str(exc), is_error=True)
     except _Interrupted:

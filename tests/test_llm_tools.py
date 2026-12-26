@@ -7,10 +7,12 @@ interrupção de uma regex catastrófica sem travar o event loop.
 """
 import asyncio
 import json
+import logging
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,6 +81,54 @@ def commit_links(ws):
 def assert_no_leak(result, ws):
     assert str(ws.outside) not in result.text
     assert "SEGREDO" not in result.text
+
+
+def run_with_deadline(fn, seconds):
+    """Roda ``fn`` numa thread e falha (em vez de travar a suíte) se passar do prazo."""
+    box = {}
+
+    def target():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 (relançada na thread do teste)
+            box["error"] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout=seconds)
+    assert not thread.is_alive(), "demorou demais"
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def make_src(ws):
+    """src/a.js, src/x/b.js e src/x/y/c.js, cada um com a linha 'ALVO_JS'."""
+    for rel in ("src/a.js", "src/x/b.js", "src/x/y/c.js"):
+        target = ws.root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("ALVO_JS\n", encoding="utf-8")
+
+
+def ignore_dir(ws):
+    """Pasta 'ignorado/' no .gitignore, com ignorado/n.md contendo 'TERMO_IGNORADO'."""
+    (ws.root / ".gitignore").write_text("ignorado/\n", encoding="utf-8")
+    (ws.root / "ignorado").mkdir()
+    (ws.root / "ignorado" / "n.md").write_text("TERMO_IGNORADO\n", encoding="utf-8")
+
+
+def attachments_dir(ws):
+    """'/.esteira/' em .git/info/exclude e o anexo .esteira/attachments/nota.txt."""
+    info = ws.root / ".git" / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    exclude = info / "exclude"
+    current = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    if current and not current.endswith("\n"):
+        current += "\n"
+    exclude.write_text(current + "/.esteira/\n", encoding="utf-8")
+    folder = ws.root / ".esteira" / "attachments"
+    folder.mkdir(parents=True)
+    (folder / "nota.txt").write_text("TERMO_ANEXO\n", encoding="utf-8")
 
 
 # ── definição das ferramentas ──
@@ -421,6 +471,198 @@ def test_glob_sem_resultado(ws, backend):
     assert result.text == "nenhum arquivo encontrado"
 
 
+# ── Casamento de glob por segmentos (itens 1 e 2) ──
+@pytest.mark.parametrize("rel, pattern, expected", [
+    ("src/a.js", "src/**/*.js", True),
+    ("src/x/y/c.js", "src/**/*.js", True),
+    ("src/x/b.js", "src/*.js", False),
+    ("src/a.js", "src/*.js", True),
+    ("src/x/b.js", "**/x/*.js", True),
+    ("src/x/y/c.js", "**/x/*.js", False),
+    ("a.py", "**/*.py", True),
+    ("fundo/a.py", "*.py", True),
+    ("src/x/y/c.js", "src/**", True),
+    ("src/ab.js", "src/?b.js", True),
+    ("src/a/b.js", "src?a/b.js", False),
+    ("src/a.js", "src/[ab].js", True),
+    ("src/a.js", "./src/*.js", True),
+    ("a/b.js", "a/**/**/b.js", True),
+])
+def test_glob_match_por_segmentos(rel, pattern, expected):
+    assert tools._glob_match(rel, [pattern]) is expected
+
+
+def test_glob_src_estrela_estrela(ws, backend):
+    make_src(ws)
+    all_js = ["src/a.js", "src/x/b.js", "src/x/y/c.js"]
+    assert run("Glob", {"pattern": "src/**/*.js"}, ws.root).text.splitlines() == all_js
+    assert run("Glob", {"pattern": "src/*.js"}, ws.root).text.splitlines() == ["src/a.js"]
+    assert run("Glob", {"pattern": "**/x/*.js"}, ws.root).text.splitlines() == ["src/x/b.js"]
+    assert run("Glob", {"pattern": "src/**"}, ws.root).text.splitlines() == all_js
+
+
+def test_grep_glob_por_segmentos(ws, backend):
+    make_src(ws)
+    deep = run("Grep", {"pattern": "ALVO_JS", "glob": "src/**/*.js"}, ws.root)
+    for prefix in ("src/a.js:1:", "src/x/b.js:1:", "src/x/y/c.js:1:"):
+        assert prefix in deep.text
+    shallow = run("Grep", {"pattern": "ALVO_JS", "glob": "src/*.js"}, ws.root)
+    lines = shallow.text.splitlines()
+    assert lines == ["src/a.js:1: ALVO_JS"]
+
+
+def test_glob_match_sem_retrocesso_exponencial(ws):
+    path = "/".join(["d"] * 200 + ["f.txt"])
+    many_stars = "**/" * 200 + "z"
+    alternating = "/".join(["**", "d"] * 150) + "/z"
+    assert run_with_deadline(lambda: tools._glob_match(path, [many_stars]), 1) is False
+    assert run_with_deadline(lambda: tools._glob_match(path, [alternating]), 1) is False
+    result = run_with_deadline(
+        lambda: run("Glob", {"pattern": "**/" * 300 + "*.py"}, ws.root), 5)
+    assert "app/main.py" in result.text.splitlines()
+
+
+# ── Expansão de chaves com custo limitado (item 3) ──
+def test_expand_braces_no_limite():
+    expanded = tools._expand_braces("x" + "{a,b}" * 8)
+    assert len(expanded) == 256
+    assert len(set(expanded)) == 256
+    assert tools._expand_braces("*.{js,ts}") == ["*.js", "*.ts"]
+    assert tools._expand_braces("a{x}b") == ["a{x}b"]
+    assert tools._expand_braces("{a,b}{c,d}") == ["ac", "ad", "bc", "bd"]
+
+
+@pytest.mark.parametrize("n", [9, 20, 200])
+def test_expand_braces_recusa_alternativas_demais(n):
+    with pytest.raises(tools._ToolError, match="alternativas demais"):
+        run_with_deadline(lambda: tools._expand_braces("{a,b}" * n), 1)
+
+
+@pytest.mark.parametrize("n", [20, 200])
+def test_glob_e_grep_com_alternativas_demais(ws, backend, n):
+    pattern = "{a,b}" * n
+    assert len(pattern) <= tools.MAX_PATTERN_CHARS
+
+    for name, params in (("Glob", {"pattern": pattern}),
+                         ("Grep", {"pattern": "TOKEN", "glob": pattern})):
+        start = time.monotonic()
+        result = run_with_deadline(lambda: run(name, params, ws.root), 5)
+        elapsed = time.monotonic() - start
+        assert result.is_error
+        assert "padrão com alternativas demais" in result.text
+        assert elapsed < 1
+
+
+# ── Busca que falha no meio (item 4) ──
+def _is_search_cmd(args):
+    return args[0] == "rg" or (args[0] == "git" and "grep" in args)
+
+
+def fail_search(monkeypatch, backend, call_original=True):
+    """Troca o rc do comando de busca por uma falha (128 no git, 2 no rg)."""
+    original = tools._stream_cmd
+    failed_rc = 128 if backend == "git" else 2
+
+    def wrapper(args, cwd, on_line):
+        if not _is_search_cmd(args):
+            return original(args, cwd, on_line)
+        if not call_original:
+            return failed_rc, "erro", False
+        _rc, stderr, stopped = original(args, cwd, on_line)
+        return failed_rc, stderr, stopped
+
+    monkeypatch.setattr(tools, "_stream_cmd", wrapper)
+
+
+def test_grep_falha_no_meio_avisa(ws, backend, monkeypatch):
+    if backend == "python":
+        pytest.skip("só git e rg rodam um comando de busca externo")
+    fail_search(monkeypatch, backend)
+    result = run("Grep", {"pattern": "TOKEN"}, ws.root)
+    assert "app/main.py:3:" in result.text
+    assert "[busca não concluída" in result.text
+
+
+def test_grep_corte_nosso_nao_avisa_falha(ws, backend, monkeypatch):
+    if backend == "python":
+        pytest.skip("só git e rg rodam um comando de busca externo")
+    monkeypatch.setattr(tools, "MAX_RESULTS", 1)
+    fail_search(monkeypatch, backend)
+    result = run("Grep", {"pattern": "TOKEN"}, ws.root)
+    assert "resultado cortado" in result.text
+    assert "busca não concluída" not in result.text
+
+
+def test_grep_falha_sem_saida_cai_para_python(ws, backend, monkeypatch):
+    if backend == "python":
+        pytest.skip("só git e rg rodam um comando de busca externo")
+    fail_search(monkeypatch, backend, call_original=False)
+    result = run("Grep", {"pattern": "TOKEN"}, ws.root)
+    assert "app/main.py:3:" in result.text
+    assert "busca não concluída" not in result.text
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git não instalado")
+def test_git_grep_limite_de_casamento_real(ws, monkeypatch):
+    monkeypatch.setattr(tools, "_find_backend", lambda root: "git")
+    (ws.root / "a_ok.txt").write_text("aaaa\n", encoding="utf-8")
+    (ws.root / "z_redos.txt").write_text("a" * 40 + "!\n", encoding="utf-8")
+    monkeypatch.setattr(tools, "_python_grep_backend", lambda *a, **k: False)
+    original = tools._stream_cmd
+    codes = []
+
+    def recording(args, cwd, on_line):
+        outcome = original(args, cwd, on_line)
+        if _is_search_cmd(args):
+            codes.append(outcome[0])
+        return outcome
+
+    monkeypatch.setattr(tools, "_stream_cmd", recording)
+    result = run_with_deadline(lambda: run("Grep", {"pattern": "^(a+)+$"}, ws.root), 30)
+    if 128 not in codes or "a_ok.txt:1:" not in result.text:
+        pytest.skip("git sem limite de casamento PCRE neste ambiente")
+    assert "[busca não concluída" in result.text
+
+
+# ── Caminhos ignorados (item 5) ──
+def test_grep_com_path_ignorado(ws, backend):
+    ignore_dir(ws)
+    by_file = run("Grep", {"pattern": "TERMO_IGNORADO", "path": "ignorado/n.md"}, ws.root)
+    assert "ignorado/n.md:1: TERMO_IGNORADO" in by_file.text.splitlines()
+    by_dir = run("Grep", {"pattern": "TERMO_IGNORADO", "path": "ignorado"}, ws.root)
+    assert "ignorado/n.md:1: TERMO_IGNORADO" in by_dir.text.splitlines()
+
+
+def test_glob_com_path_ignorado(ws, backend):
+    ignore_dir(ws)
+    star = run("Glob", {"pattern": "*", "path": "ignorado"}, ws.root)
+    assert "ignorado/n.md" in star.text.splitlines()
+    deep = run("Glob", {"pattern": "**/*", "path": "ignorado"}, ws.root)
+    assert "ignorado/n.md" in deep.text.splitlines()
+
+
+def test_ignorados_ficam_de_fora_sem_path(ws, backend):
+    if backend == "python":
+        pytest.skip("a alternativa em Python não lê o .gitignore")
+    ignore_dir(ws)
+    grep = run("Grep", {"pattern": "TERMO_IGNORADO"}, ws.root)
+    assert grep.text == "nenhuma ocorrência encontrada"
+    glob = run("Glob", {"pattern": "**/*.md"}, ws.root)
+    assert "ignorado/n.md" not in glob.text.splitlines()
+    assert "docs/readme.md" in glob.text.splitlines()
+
+
+def test_anexos_ignorados_por_info_exclude(ws, backend):
+    attachments_dir(ws)
+    grep = run("Grep", {"pattern": "TERMO_ANEXO", "path": ".esteira/attachments"}, ws.root)
+    assert ".esteira/attachments/nota.txt:1:" in grep.text
+    glob = run("Glob", {"pattern": "*", "path": ".esteira/attachments"}, ws.root)
+    assert ".esteira/attachments/nota.txt" in glob.text.splitlines()
+    if backend in ("git", "rg"):
+        no_path = run("Grep", {"pattern": "TERMO_ANEXO"}, ws.root)
+        assert no_path.text == "nenhuma ocorrência encontrada"
+
+
 # ── Activity e robustez ──
 def test_read_emite_activity(ws):
     events = []
@@ -467,6 +709,52 @@ def test_regex_catastrofica_e_interrompida_sem_travar(ws, monkeypatch):
     with pytest.raises(asyncio.TimeoutError):
         asyncio.run(main())
     assert time.monotonic() - start < 10
+
+
+# ── Interrupção sem traceback no log (item 6) ──
+def test_interrupcao_nao_loga_shielded_future(ws, monkeypatch, caplog):
+    monkeypatch.setattr(tools, "_find_backend", lambda root: "python")
+    (ws.root / "redos.txt").write_text(("a" * 40 + "b\n") * 5)
+    caplog.set_level(logging.DEBUG, logger="asyncio")
+    contexts = []
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, ctx: contexts.append(ctx))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                tools.run_tool("Grep", {"pattern": "(a+)+$"}, ws.root), 0.5)
+        await asyncio.sleep(0.2)
+
+    asyncio.run(main())
+    for ctx in contexts:
+        assert "shielded future" not in str(ctx.get("message"))
+        assert not isinstance(ctx.get("exception"), tools._Interrupted)
+    for record in caplog.records:
+        text = record.getMessage() + (record.exc_text or "")
+        if record.exc_info and record.exc_info[1] is not None:
+            text += repr(record.exc_info[1]) + type(record.exc_info[1]).__name__
+        assert "shielded future" not in text
+        assert "_Interrupted" not in text
+
+
+def test_call_handler_converte_interrupcao_na_thread(tmp_path):
+    def interrupted(*_args):
+        raise tools._Interrupted()
+
+    def tool_error(*_args):
+        raise tools._ToolError("x")
+
+    def unexpected(*_args):
+        raise RuntimeError("falha interna em /caminho/secreto")
+
+    result = tools._call_handler(interrupted, "Grep", tmp_path, tmp_path, {})
+    assert result.text == "busca interrompida" and result.is_error
+    result = tools._call_handler(tool_error, "Grep", tmp_path, tmp_path, {})
+    assert result.text == "x" and result.is_error
+    result = tools._call_handler(unexpected, "Grep", tmp_path, tmp_path, {})
+    assert result.text == "erro ao executar Grep" and result.is_error
+    assert "secreto" not in result.text
 
 
 def test_importar_o_pacote_llm_nao_carrega_as_ferramentas():
