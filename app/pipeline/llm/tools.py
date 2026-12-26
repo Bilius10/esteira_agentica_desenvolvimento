@@ -854,24 +854,53 @@ def _search_target(root_real: Path, workspace: Any, raw_path: str) -> tuple[Path
     return target, rel_start, info.st_mode, shown
 
 
+def _git_lists_ignored(root_real: Path, rel_start: str) -> bool:
+    """Se o git lista algum arquivo não rastreado e ignorado sob ``rel_start``.
+
+    Usado quando o ``check-ignore`` não responde com 0 nem 1: em vez de tratar a falha em
+    silêncio como "não ignorado", confere com ``ls-files --others --ignored`` (que aceita
+    ``:(literal)``). Para na primeira linha.
+    """
+    found = False
+
+    def on_line(line: str) -> bool:
+        nonlocal found
+        if line:
+            found = True
+            return False
+        return True
+
+    _stream_cmd(["git", "-c", "core.quotepath=false", "ls-files", "--others", "--ignored",
+                 "--exclude-standard", "--", ":(literal)" + rel_start], root_real, on_line)
+    return found
+
+
 def _git_path_ignored(root_real: Path, rel_start: str) -> bool:
     """Se o path explícito da busca é ignorado pelo git (.gitignore, info/exclude, pastas acima).
 
-    Sem path, devolve False. O rc 1 (não ignorado), o 128 e o 127 também devolvem False.
-    ``rel_start`` já foi validado por ``_search_target``; nada passa por shell e o '--'
-    impede que o caminho vire opção.
+    Sem path, devolve False. Roda ``git check-ignore -q -- <path>`` (e ``<path>/`` quando é
+    pasta): o ``check-ignore`` não aceita magia de pathspec, por isso vai sem
+    ``--literal-pathspecs`` (com ela o git sai com rc 128). rc 0 é ignorado e rc 1 é não
+    ignorado. Qualquer outro rc não vira "não ignorado" em silêncio: a resposta é conferida
+    com ``ls-files --others --ignored`` (``_git_lists_ignored``). ``rel_start`` já foi
+    validado por ``_search_target``; nada passa por shell e o '--' impede que o caminho
+    vire opção.
     """
     if not rel_start:
         return False
     candidates = [rel_start]
     if os.path.isdir(root_real / rel_start):
         candidates.append(rel_start + "/")
+    unexpected = False
     for candidate in candidates:
         rc, _stderr, _stopped = _stream_cmd(
-            ["git", "--literal-pathspecs", "check-ignore", "-q", "--", candidate], root_real,
-            lambda _line: True)
+            ["git", "check-ignore", "-q", "--", candidate], root_real, lambda _line: True)
         if rc == 0:
             return True
+        if rc not in (1, 127):
+            unexpected = True
+    if unexpected:
+        return _git_lists_ignored(root_real, rel_start)
     return False
 
 
