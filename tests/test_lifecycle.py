@@ -1,20 +1,32 @@
-"""Fila, parar, tentar de novo, reinício do servidor, exclusão e tarefas trazidas de issues."""
+"""Fila, parar, tentar de novo, reinício do servidor, exclusão, tarefas trazidas de issues e
+a conexão de LLM exigida para iniciar."""
 import asyncio
 import contextlib
 import json
 import time
+import uuid
 from types import SimpleNamespace
 
 import pytest
 
 import app.config as app_config
 import app.pipeline.engine as engine_mod
+import app.pipeline.llm.registry as llm_registry
 from app import database
 from app.events import global_bus
 from app.models import IssueInfo, RunStatus, StepStatus, TaskInput, TaskInputRequest, TaskSettings
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS
-from tests.conftest import coder_answer, make_ctx, pr_info
+from app.pipeline.llm.base import ConnectionTestResult
+from app.processes import connections
+from tests.conftest import (
+    ViaRunAgent,
+    coder_answer,
+    connection_fields,
+    make_ctx,
+    planner_answer,
+    pr_info,
+)
 
 ISSUE_URL = "https://github.com/Acme/Api/issues/12"
 IMPORTED_TITLE = "Login falha com e-mail maiúsculo"
@@ -60,9 +72,10 @@ def _imported_ctx(description="", needs_completion=True, assoc="NONE"):
     """Tarefa trazida da issue #12 no cadastro do repositório (fixture de teste).
 
     Grava repositório, run e registro da issue numa transação só, como o cadastro faz,
-    e só depois publica a run.
+    e só depois publica a run. A tarefa usa a conexão padrão do teste.
     """
     holder = []
+    fields = connection_fields()       # lida antes da transação, como o cadastro faz
 
     def build_runs(repo_id):
         ctx = engine_mod.RunContext(TaskInput(
@@ -72,6 +85,7 @@ def _imported_ctx(description="", needs_completion=True, assoc="NONE"):
             issue=IssueInfo(number=12, url=ISSUE_URL, labels=["bug"], author="fulano",
                             author_association=assoc),
             needs_completion=needs_completion,
+            **fields,
         ))
         holder.append(ctx)
         return [(ctx.run, ctx.task_input)]
@@ -95,6 +109,15 @@ def _mark_issue(ctx, **flags):
     """Liga marcas da issue (``changed``/``closed``) direto na memória da run."""
     marked = ctx.task_input.issue.model_copy(update=flags)
     ctx.task_input = ctx.task_input.model_copy(update={"issue": marked})
+
+
+def _strip_connection(run_id):
+    """Simula um registro antigo: o task_input_json sem os campos de conexão."""
+    conn = database._get_conn()
+    with database._lock, conn:
+        conn.execute(
+            "UPDATE runs SET task_input_json = json_remove(task_input_json, '$.connection_id', "
+            "'$.connection_name', '$.connection_kind') WHERE id = ?", (run_id,))
 
 
 # ── vaga e fila ──
@@ -601,3 +624,147 @@ def test_apply_issue_sync_ignora_tarefa_manual():
     ctx = make_ctx()
     assert lifecycle.apply_issue_sync(ctx, title="Outro", closed=True) is False
     assert ctx.run.title == "Adicionar auth JWT"
+
+
+# ── conexão de LLM exigida para iniciar ──
+def test_start_checked_sem_conexao_recusa_e_mantem_no_backlog():
+    ctx = make_ctx(connection=False)
+
+    async def main():
+        with pytest.raises(lifecycle.RunConflict, match="Escolha uma conexão"):
+            await lifecycle.start_checked(ctx)
+    asyncio.run(main())
+    with pytest.raises(lifecycle.RunConflict, match="Escolha uma conexão"):
+        lifecycle.start(ctx)
+    assert ctx.task is None and not ctx.active
+    assert ctx.run.status == RunStatus.IDLE
+    assert database.get_run(ctx.run.task_id)["status"] == "idle"
+
+
+def test_start_checked_com_conexao_apagada_recusa():
+    ctx = make_ctx()
+    database.delete_connection(ctx.task_input.connection_id)
+
+    async def main():
+        with pytest.raises(lifecycle.RunConflict, match="não existe mais"):
+            await lifecycle.start_checked(ctx)
+    asyncio.run(main())
+    with pytest.raises(lifecycle.RunConflict, match="não existe mais"):
+        lifecycle.start(ctx)
+    assert ctx.task is None and database.get_run(ctx.run.task_id)["status"] == "idle"
+
+
+def test_start_checked_com_teste_falhando_nao_inicia_e_grava_o_resultado(monkeypatch, agents):
+    reason = "CLI do Claude sem login. Rode claude login (ou defina ANTHROPIC_API_KEY)."
+    monkeypatch.setattr(ViaRunAgent, "test_result", ConnectionTestResult(False, reason))
+    ctx = make_ctx()
+
+    async def main():
+        with pytest.raises(lifecycle.RunConflict) as err:
+            await lifecycle.start_checked(ctx)
+        return str(err.value)
+    message = asyncio.run(main())
+    assert "Claude (CLI)" in message and "não passou no teste" in message and reason in message
+    assert ctx.task is None and ctx.run.status == RunStatus.IDLE
+    assert database.get_run(ctx.run.task_id)["status"] == "idle"
+    saved = database.get_connection(ctx.task_input.connection_id)
+    assert saved["last_test_ok"] is False and saved["last_test_message"] == reason
+    assert saved["last_test_at"]
+    assert agents.calls == []
+    assert lifecycle._STARTING == set()
+
+
+def test_start_checked_com_teste_ok_inicia_e_conclui(agents):
+    async def main():
+        ctx = make_ctx()
+        await lifecycle.start_checked(ctx)
+        await ctx.task
+        return ctx
+    ctx = asyncio.run(main())
+    assert ctx.run.status == RunStatus.DONE
+    assert agents.names() == ["analyst", "planner", "coder", "reviewer"]
+    assert database.get_connection(ctx.task_input.connection_id)["last_test_ok"] is True
+
+
+def test_duplo_clique_no_iniciar_lanca_uma_run_so(monkeypatch, agents):
+    async def slow_test(config):
+        await asyncio.sleep(0.05)
+        return ConnectionTestResult(ok=True)
+    monkeypatch.setattr(llm_registry._PROVIDERS["claude_cli"], "test_connection", slow_test)
+
+    async def main():
+        ctx = make_ctx()
+        results = await asyncio.gather(lifecycle.start_checked(ctx), lifecycle.start_checked(ctx),
+                                       return_exceptions=True)
+        conflicts = [r for r in results if isinstance(r, lifecycle.RunConflict)]
+        assert len(conflicts) == 1 and results.count(None) == 1
+        assert "sendo iniciada" in str(conflicts[0])
+        await ctx.task
+        return ctx
+    ctx = asyncio.run(main())
+    assert ctx.run.status == RunStatus.DONE
+    assert agents.names() == ["analyst", "planner", "coder", "reviewer"]
+    assert lifecycle._STARTING == set()
+
+
+def test_retry_nao_testa_a_conexao_nem_troca_conexao_e_modelo(monkeypatch, agents):
+    agents.sequence("planner", RuntimeError("caiu"), planner_answer)
+    calls = []
+
+    async def counted(config):
+        calls.append(config.kind)
+        return ConnectionTestResult(ok=True)
+    monkeypatch.setattr(llm_registry._PROVIDERS["claude_cli"], "test_connection", counted)
+
+    async def main():
+        ctx = make_ctx()
+        connection_id, model = ctx.task_input.connection_id, ctx.task_input.model
+        await lifecycle.start_checked(ctx)
+        await ctx.task
+        assert ctx.failed_step().id == "s4"
+        assert lifecycle.retry(ctx) == "s4"
+        await ctx.task
+        assert ctx.run.status == RunStatus.DONE
+        assert (ctx.task_input.connection_id, ctx.task_input.model) == (connection_id, model)
+        saved = database.get_run(ctx.run.task_id)["task_input"]
+        assert (saved["connection_id"], saved["model"]) == (connection_id, model)
+    asyncio.run(main())
+    assert calls == ["claude_cli"]
+
+
+def test_tarefa_antiga_sem_conexao_volta_no_reinicio_mas_nao_inicia():
+    run_id = make_ctx(connection=False).run.task_id
+    _strip_connection(run_id)
+    assert "connection_id" not in database.get_run(run_id)["task_input"]
+
+    restart()
+    ctx = RUNS[run_id]
+    assert ctx.run.status == RunStatus.IDLE
+    assert ctx.task_input.connection_id is None and ctx.task_input.connection_name == ""
+    assert ctx.summary()["connection_id"] is None
+
+    async def main():
+        with pytest.raises(lifecycle.RunConflict, match="Escolha uma conexão"):
+            await lifecycle.start_checked(ctx)
+    asyncio.run(main())
+    assert ctx.task is None and database.get_run(run_id)["status"] == "idle"
+
+
+def test_update_sem_conexao_mantem_a_atual_e_a_copia():
+    ctx = make_ctx()
+    before = ctx.task_input
+    body = {"title": "Outro título", "description": "Nova descrição",
+            "repo_url": "https://github.com/acme/api"}
+    new = lifecycle.update(ctx, TaskInputRequest(**body))
+    assert (new.connection_id, new.connection_name, new.connection_kind) == (
+        before.connection_id, "Claude (CLI)", "claude_cli")
+    saved = database.get_run(ctx.run.task_id)["task_input"]
+    assert (saved["connection_id"], saved["connection_name"]) == (before.connection_id, "Claude (CLI)")
+
+    other = database.create_connection({"id": str(uuid.uuid4()), "kind": "claude_cli", "name": "Outra"})
+    new = lifecycle.update(ctx, TaskInputRequest(**body, connection_id=other["id"]))
+    assert (new.connection_id, new.connection_name) == (other["id"], "Outra")
+    with pytest.raises(connections.ConnectionsError) as err:
+        lifecycle.update(ctx, TaskInputRequest(**body, connection_id=str(uuid.uuid4())))
+    assert err.value.status_code == 422
+    assert ctx.task_input.connection_id == other["id"]

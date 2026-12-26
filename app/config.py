@@ -77,6 +77,12 @@ class Settings:
     # Multi-run: caminho do banco SQLite das runs (':memory:' é aceito em testes).
     db_path: str = _env("ESTEIRA_DB_PATH", str(DATA_DIR / "esteira.db"))
 
+    # Conexões de LLM: pasta das chaves, fora do repositório e do banco. Um arquivo <uuid>
+    # por conexão (pasta 0700, arquivo 0600). No Windows fica na pasta do usuário. A pasta
+    # não é criada em ensure_dirs(): ela só nasce quando a primeira chave é gravada
+    # (app/processes/keystore.py).
+    keys_dir: str = _env("ESTEIRA_KEYS_DIR", str(Path.home() / ".config" / "esteira" / "chaves"))
+
     # Anexos: nº máximo de arquivos anexados a uma tarefa.
     attachments_max_files: int = int(_env("ESTEIRA_ATTACHMENTS_MAX_FILES", "10"))
     # Anexos: tamanho máximo de cada arquivo, em bytes (o ambiente informa em MB).

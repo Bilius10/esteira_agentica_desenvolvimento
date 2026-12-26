@@ -459,6 +459,11 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
                      validate: Optional[Callable[[dict], Any]] = None) -> dict:
     """Chama o agente (esperando a quota, se preciso) e devolve o JSON da resposta.
 
+    Provedor: vem do tipo da conexão da tarefa (``task_input.connection_kind``, a cópia
+    gravada na tarefa). O tipo de uma conexão nunca muda, por isso a cópia basta. Tarefas
+    antigas, iniciadas antes de existir conexão e que voltam pelo retry, caem em
+    ``registry.DEFAULT_CONNECTION`` (claude_cli).
+
     Com ``activity``, o stream do agente alimenta os logs e o estado ao vivo da etapa.
 
     Validação: a resposta precisa trazer um JSON e, com ``validate``, passar pela checagem da
@@ -484,7 +489,9 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     Falhas: o erro do provedor sobe tipado. Ao esgotar as correções, lança
     ``FormatNotDeliveredError``, com uma mensagem que sugere criar a tarefa com outro modelo.
     """
-    provider = registry.get_provider(registry.DEFAULT_CONNECTION)
+    # O provedor vem do tipo da conexão da tarefa; sem ele (tarefa antiga, iniciada antes de
+    # existir conexão e retomada pelo retry), vale o claude_cli.
+    provider = registry.get_provider(ctx.task_input.connection_kind or registry.DEFAULT_CONNECTION)
     on_activity = activity.on_activity if activity is not None else None
     handles_retries = bool(getattr(provider, "handles_retries", False))
 

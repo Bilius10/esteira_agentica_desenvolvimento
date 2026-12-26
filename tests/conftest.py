@@ -2,11 +2,12 @@
 
 O git é de verdade: cada teste clona, comita e faz push em um repositório remoto local.
 Só o que sai da máquina é dublado (Claude, GitHub e Docker), com respostas fixas no
-formato que cada um devolve. Banco e pastas são temporários.
+formato que cada um devolve. Banco e pastas (inclusive a pasta de chaves) são temporários.
 """
 import json
 import os
 import subprocess
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +23,7 @@ import app.processes.github as github_mod
 from app.models import IssueInfo, TaskInput, TaskSettings
 from app.pipeline import steps  # noqa: F401  (registra os handlers)
 from app.pipeline.agents.stream import Activity
-from app.pipeline.llm.base import AgentResult, Provider
+from app.pipeline.llm.base import AgentResult, ConnectionTestResult, Provider
 
 PR_URL = "https://github.com/acme/api/pull/42"
 TEST_OUTPUT = (
@@ -30,6 +31,7 @@ TEST_OUTPUT = (
     "TOTAL                      20      3    85%\n"
     "===== 2 passed in 0.12s =====\n"
 )
+DEFAULT_CONNECTION_NAME = "Claude (CLI)"
 
 
 def git(repo, *args):
@@ -38,11 +40,31 @@ def git(repo, *args):
     return done.stdout.strip()
 
 
+def default_connection():
+    """Conexão claude_cli 'Claude (CLI)' do banco do teste, criada na primeira chamada."""
+    for row in database_mod.list_connections():
+        if row["kind"] == "claude_cli" and row["name"] == DEFAULT_CONNECTION_NAME:
+            return row
+    return database_mod.create_connection({
+        "id": str(uuid.uuid4()), "kind": "claude_cli", "name": DEFAULT_CONNECTION_NAME,
+        "base_url": "",
+    })
+
+
+def connection_fields(connection=None):
+    """Campos de conexão de um ``TaskInput`` (a conexão padrão, quando nenhuma é passada)."""
+    connection = connection or default_connection()
+    return {"connection_id": connection["id"], "connection_name": connection["name"],
+            "connection_kind": connection["kind"]}
+
+
 def make_ctx(title="Adicionar auth JWT", checkpoint=False, issue=None, base_branch="main",
-             **settings):
+             connection=True, **settings):
     """Run pronta para executar, com o checkpoint desligado por padrão.
 
     ``issue`` (``IssueInfo`` ou dict) simula uma tarefa trazida de uma issue do GitHub.
+    A run usa a conexão claude_cli padrão (dublada); ``connection=False`` cria uma tarefa
+    sem conexão.
     """
     if isinstance(issue, dict):
         issue = IssueInfo(**issue)
@@ -52,6 +74,7 @@ def make_ctx(title="Adicionar auth JWT", checkpoint=False, issue=None, base_bran
         base_branch=base_branch,
         issue=issue,
         settings=TaskSettings(checkpoint_enabled=checkpoint, **settings),
+        **(connection_fields() if connection else {}),
     ))
 
 
@@ -156,9 +179,13 @@ class ViaRunAgent(Provider):
     O atributo é lido na hora da chamada: assim os testes que fazem monkeypatch em
     ``base.run_agent_async`` (com a assinatura posicional de sempre) continuam
     interceptando os agentes, e sem monkeypatch quem responde é ``Agents.run``.
+
+    ``test_result`` (atributo de classe) simula o teste rápido da conexão: ``None`` = conexão
+    válida. Os testes trocam com ``monkeypatch.setattr(ViaRunAgent, "test_result", ...)``.
     """
 
     kind = "claude_cli"
+    test_result = None
 
     async def run(self, request, on_activity=None):
         return await agent_base.run_agent_async(
@@ -166,6 +193,9 @@ class ViaRunAgent(Provider):
             effort=request.effort, workspace=request.workspace,
             **({"on_activity": on_activity} if on_activity is not None else {}),
         )
+
+    async def test_connection(self, config):
+        return self.test_result or ConnectionTestResult(ok=True)
 
 
 def pr_info(decision="", state="OPEN", reviews=(), comments=(), inline=()):
@@ -275,6 +305,8 @@ def external_world(monkeypatch, tmp_path, agents, github, origin):
     monkeypatch.setattr(app_config, "WORKSPACES_DIR", tmp_path / "workspaces")
     monkeypatch.setattr(app_config, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setattr(app_config.settings, "db_path", str(tmp_path / "test.db"))
+    # As chaves das conexões nunca vão para o ~/.config real.
+    monkeypatch.setattr(app_config.settings, "keys_dir", str(tmp_path / "chaves"))
     monkeypatch.setattr(app_config.settings, "ci_poll_interval", 0.01)
     monkeypatch.setattr(app_config.settings, "retry_git_wait_s", 0.01)
     monkeypatch.setattr(app_config.settings, "max_concurrent_runs", 3)

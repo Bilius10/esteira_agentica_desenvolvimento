@@ -2,6 +2,9 @@
 
 * Pedido (``AgentRequest``), resultado (``AgentResult``), atividade ao vivo (``Activity``) e
   a interface ``Provider``, que as etapas e o prompting usam;
+* os tipos neutros das conexões (``ConnectionConfig``, ``ConnectionTestResult`` e
+  ``ModelInfo``), usados pelas operações de testar a conexão e listar os modelos
+  (``Provider.test_connection`` e ``Provider.list_models``);
 * o cliente de modelo abstrato (``ModelClient``), com os eventos neutros do stream
   (``TextDelta``, ``ToolCall`` e ``StreamEnd``, com ``StopReason`` e ``Usage``), usado pelo
   loop do harness (``loop.py``);
@@ -249,6 +252,40 @@ class AgentRequest:
         default=None, compare=False, repr=False)
 
 
+# ──────────────────────────── conexões ────────────────────────────
+@dataclass(frozen=True)
+class ConnectionConfig:
+    """Dados de uma conexão entregues ao provedor para testar ou listar os modelos.
+
+    ``kind`` é o tipo da conexão, ``base_url`` o endereço (vazio nos tipos que não usam) e
+    ``api_key`` a chave lida do keystore, ou ``None``. A chave fica fora do repr e da
+    comparação.
+    """
+
+    kind: str
+    base_url: str = ""
+    api_key: Optional[str] = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class ConnectionTestResult:
+    """Resultado do teste rápido de uma conexão. ``message`` é o motivo, em português,
+    quando o teste falha (nunca traz a chave)."""
+
+    ok: bool
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    """Um modelo oferecido pela conexão. Os limites ficam ``None`` quando o provedor não
+    informa."""
+
+    name: str
+    context_window: Optional[int] = None
+    max_output_tokens: Optional[int] = None
+
+
 class Provider(ABC):
     """Provedor de LLM. ``kind`` é o tipo de conexão que ele atende (ex.: ``claude_cli``).
 
@@ -260,6 +297,9 @@ class Provider(ABC):
     repete por conta própria, dentro de ``run``, só a chamada ao modelo que falhou com erro
     repetível, e avisa ``request.on_retry``; nesse caso ``call_agent`` não envolve ``run`` em
     ``retry_agent_call``. Quando ``False`` (o padrão), quem repete é ``call_agent``.
+
+    ``test_connection`` e ``list_models`` têm implementações padrão (conexão válida e lista
+    vazia): um provedor sem essas operações continua funcionando.
     """
 
     kind: str
@@ -286,3 +326,21 @@ class Provider(ABC):
           repetível acontecem dentro desta chamada, com aviso em ``request.on_retry``, e os
           tokens das tentativas que falharam vão no resultado ou no erro final.
         """
+
+    async def test_connection(self, config: ConnectionConfig) -> ConnectionTestResult:
+        """Teste rápido da conexão ``config``.
+
+        Contrato: uma consulta curta, sem gastar tokens; a chave nunca aparece nas mensagens;
+        as falhas saem como ``ConnectionTestResult(ok=False, message=...)`` ou como
+        ``ProviderError``. Padrão: o provedor sem teste próprio considera a conexão válida.
+        """
+        return ConnectionTestResult(ok=True)
+
+    async def list_models(self, config: ConnectionConfig) -> list[ModelInfo]:
+        """Modelos oferecidos pela conexão ``config``.
+
+        Contrato: consulta curta, sem gastar tokens e sem a chave nas mensagens; falhas como
+        ``ProviderError``. Padrão: lista vazia, e então a tarefa aceita qualquer nome de
+        modelo.
+        """
+        return []
