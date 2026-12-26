@@ -2,6 +2,7 @@
 reexportações de compatibilidade, bases cognitivas neutras, teste da conexão e lista de
 modelos. Nada aqui chama o CLI real."""
 import asyncio
+import logging
 import os
 import re
 from pathlib import Path
@@ -526,6 +527,10 @@ def test_provedor_sem_operacoes_novas_usa_os_padroes():
 
 
 # ── teste da conexão do claude_cli (sem gastar tokens) ──
+EMAIL = "pessoa@exemplo.com"
+ORG = "Organizacao Secreta"
+
+
 def _fake_cli(tmp_path, body):
     """Script que faz as vezes do CLI: registra os argv recebidos e roda ``body``."""
     log = tmp_path / "argv.log"
@@ -533,6 +538,19 @@ def _fake_cli(tmp_path, body):
     script.write_text("#!/bin/sh\n" + f'echo "$@" >> "{log}"\n' + body + "\n", encoding="utf-8")
     script.chmod(0o755)
     return script, log
+
+
+def _case_cli(tmp_path, auth_body):
+    """CLI dublado que responde ``--version`` e roda ``auth_body`` em ``claude auth ...``."""
+    body = (
+        'case "$1" in\n'
+        '--version) echo "2.1.0 (Claude Code)";;\n'
+        "auth)\n"
+        + auth_body + "\n"
+        ";;\n"
+        "esac"
+    )
+    return _fake_cli(tmp_path, body)
 
 
 def _test_cli(monkeypatch, script, markers):
@@ -544,8 +562,12 @@ def _test_cli(monkeypatch, script, markers):
 
 def _assert_never_prompted(log):
     lines = log.read_text(encoding="utf-8").splitlines()
-    assert lines and all(line == "--version" for line in lines)
+    assert lines and all(line in {"--version", "auth status"} for line in lines)
     assert not any("-p" in line.split() for line in lines)
+
+
+def _assert_asked_auth_status(log):
+    assert "auth status" in log.read_text(encoding="utf-8").splitlines()
 
 
 def test_claude_cli_nao_instalado(monkeypatch):
@@ -556,8 +578,9 @@ def test_claude_cli_nao_instalado(monkeypatch):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="script de shell")
-def test_claude_cli_sem_login_e_com_login(monkeypatch, tmp_path):
-    script, log = _fake_cli(tmp_path, 'echo "2.1.0 (Claude Code)"')
+def test_claude_cli_antigo_sem_auth_status_usa_a_heuristica(monkeypatch, tmp_path):
+    """CLI antigo: ``auth status`` não existe (sem o JSON), então vale a heurística."""
+    script, log = _case_cli(tmp_path, "echo \"error: unknown command 'auth'\" >&2; exit 1")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     missing = tmp_path / "nao-existe.json"
     result = _test_cli(monkeypatch, script, [missing])
@@ -570,6 +593,86 @@ def test_claude_cli_sem_login_e_com_login(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-x")
     assert _test_cli(monkeypatch, script, [missing]).ok is True
     _assert_never_prompted(log)
+    _assert_asked_auth_status(log)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="script de shell")
+def test_claude_cli_logged_in_false_reprova_mesmo_com_claude_json(monkeypatch, tmp_path):
+    script, log = _case_cli(tmp_path, "echo '{\"loggedIn\": false, \"authMethod\": \"none\"}'; exit 1")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    claude_json = tmp_path / ".claude.json"
+    claude_json.write_text("{}", encoding="utf-8")
+    result = _test_cli(monkeypatch, script, [claude_json])
+    assert result == llm_base.ConnectionTestResult(False, claude_cli._NO_LOGIN)
+    _assert_never_prompted(log)
+    _assert_asked_auth_status(log)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="script de shell")
+def test_claude_cli_logged_in_false_nao_expoe_email_nem_organizacao(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    script, log = _case_cli(
+        tmp_path,
+        f"echo '{{\"loggedIn\": false, \"email\": \"{EMAIL}\", \"orgName\": \"{ORG}\"}}'; exit 1",
+    )
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-x")      # não salva: loggedIn decide
+    result = _test_cli(monkeypatch, script, [])
+    assert result == llm_base.ConnectionTestResult(False, claude_cli._NO_LOGIN)
+    for secret in (EMAIL, ORG):
+        assert secret not in result.message and secret not in repr(result)
+        assert secret not in caplog.text
+    _assert_never_prompted(log)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="script de shell")
+def test_claude_cli_logged_in_true_aprova_sem_expor_email_nem_organizacao(
+        monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    auth_body = (
+        "cat <<'EOF'\n"
+        "{\n"
+        '  "loggedIn": true,\n'
+        '  "authMethod": "claude.ai",\n'
+        f'  "email": "{EMAIL}",\n'
+        f'  "orgName": "{ORG}"\n'
+        "}\n"
+        "EOF\n"
+        'echo "aviso: versão nova disponível" >&2\n'
+        "exit 0"
+    )
+    script, log = _case_cli(tmp_path, auth_body)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    result = _test_cli(monkeypatch, script, [tmp_path / "nao-existe.json"])
+    assert result == llm_base.ConnectionTestResult(True, "")
+    for secret in (EMAIL, ORG):
+        assert secret not in repr(result) and secret not in result.message
+        assert secret not in caplog.text
+    _assert_never_prompted(log)
+    _assert_asked_auth_status(log)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="script de shell")
+def test_claude_cli_logged_in_com_tipo_errado_cai_na_heuristica(monkeypatch, tmp_path):
+    script, log = _case_cli(tmp_path, "echo '{\"loggedIn\": \"true\"}'; exit 0")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    missing = tmp_path / "nao-existe.json"
+    result = _test_cli(monkeypatch, script, [missing])
+    assert result == llm_base.ConnectionTestResult(False, claude_cli._NO_LOGIN)
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-x")
+    assert _test_cli(monkeypatch, script, [missing]) == llm_base.ConnectionTestResult(True, "")
+    _assert_never_prompted(log)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="script de shell")
+def test_claude_cli_auth_status_que_nao_responde_a_tempo(monkeypatch, tmp_path):
+    script, log = _case_cli(tmp_path, "exec sleep 30")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-x")      # a heurística não pode aprovar
+    monkeypatch.setattr(claude_cli, "_TEST_TIMEOUT_S", 0.3)
+    result = _test_cli(monkeypatch, script, [])
+    assert result == llm_base.ConnectionTestResult(False, claude_cli._NO_ANSWER)
+    _assert_never_prompted(log)
+    _assert_asked_auth_status(log)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="script de shell")
@@ -589,6 +692,17 @@ def test_claude_cli_que_nao_responde_a_tempo(monkeypatch, tmp_path):
     result = _test_cli(monkeypatch, script, [])
     assert result.ok is False and "não respondeu a tempo" in result.message
     _assert_never_prompted(log)
+
+
+def test_logged_in_le_so_o_campo_booleano():
+    assert claude_cli._logged_in(b'{"loggedIn": true}') is True
+    assert claude_cli._logged_in(b'aviso\n{"loggedIn": false}\nfim') is False
+    assert claude_cli._logged_in(b'{"loggedIn": "true"}') is None
+    assert claude_cli._logged_in(b'{"loggedIn": 1}') is None
+    assert claude_cli._logged_in(b"[true]") is None
+    assert claude_cli._logged_in(b"error: unknown command 'auth'") is None
+    assert claude_cli._logged_in(b"") is None
+    assert claude_cli._logged_in(b"\xff{") is None
 
 
 def test_claude_cli_lista_modelos_fixos():

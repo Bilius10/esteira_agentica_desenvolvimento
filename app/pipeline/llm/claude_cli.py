@@ -22,9 +22,12 @@ os lidos e os gravados no cache); as falhas saem como subclasses de ``ProviderEr
 repete as falhas repetíveis também é ``call_agent`` (``handles_retries = False``).
 
 Teste da conexão (``test_connection``): nunca chama ``claude -p`` e não gasta tokens. Confere
-o binário com ``claude --version`` (com tempo limite, ``_TEST_TIMEOUT_S``) e o login por
-heurística (``ANTHROPIC_API_KEY`` no ambiente ou um dos arquivos de ``_LOGIN_MARKERS``). A
-lista de modelos (``list_models``) é fixa: default, opus, sonnet e haiku.
+o binário com ``claude --version`` e o login com ``claude auth status``, os dois com tempo
+limite (``_TEST_TIMEOUT_S``). Do ``auth status`` só o campo booleano ``loggedIn`` é lido: o
+e-mail e a organização que vêm na saída nunca são registrados, devolvidos nem gravados. Só
+quando a saída não traz esse JSON (CLI antigo, que não conhece o comando) vale a heurística
+(``ANTHROPIC_API_KEY`` no ambiente ou um dos arquivos de ``_LOGIN_MARKERS``). A lista de
+modelos (``list_models``) é fixa: default, opus, sonnet e haiku.
 """
 from __future__ import annotations
 
@@ -517,10 +520,12 @@ async def run_agent_async(
 
 
 # ──────────────────────────── teste da conexão e modelos ────────────────────────────
-# Só a consulta curta do teste (``claude --version``) tem limite de tempo, como a sondagem
-# do ``--help``. Os dois valores ficam no nível do módulo para os testes trocarem.
+# As consultas curtas do teste (``claude --version`` e ``claude auth status``) têm limite de
+# tempo, como a sondagem do ``--help``. Os valores ficam no nível do módulo para os testes
+# trocarem.
 _TEST_TIMEOUT_S = 10
-# Arquivos que o ``claude login`` costuma deixar na pasta do usuário.
+# Arquivos que o ``claude login`` costuma deixar na pasta do usuário. Só valem na alternativa
+# para o CLI antigo, que não conhece ``claude auth status``.
 _LOGIN_MARKERS: tuple[Path, ...] = (
     Path.home() / ".claude" / ".credentials.json",
     Path.home() / ".claude.json",
@@ -538,7 +543,12 @@ def _cli_failed(code: Any) -> ConnectionTestResult:
 
 
 def _has_login() -> bool:
-    """Heurística de login: ``ANTHROPIC_API_KEY`` preenchida ou um marcador do login."""
+    """Alternativa para o CLI antigo (sem ``claude auth status``): ``ANTHROPIC_API_KEY``
+    preenchida ou um marcador do login.
+
+    É só uma heurística: o CLI cria ``~/.claude.json`` mesmo sem login. Por isso ela só vale
+    quando o ``auth status`` não devolve o JSON com ``loggedIn``.
+    """
     if os.environ.get("ANTHROPIC_API_KEY", "").strip():
         return True
     return any(Path(marker).exists() for marker in _LOGIN_MARKERS)
@@ -572,14 +582,85 @@ async def _check_version(claude: str) -> Optional[ConnectionTestResult]:
     return None
 
 
+def _json_from(text: str) -> Any:
+    """Objeto JSON do texto inteiro ou, se falhar, do trecho do primeiro '{' ao último '}'."""
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        return json.loads(text[start:end + 1])
+    except (ValueError, RecursionError):
+        return None
+
+
+def _logged_in(out: bytes) -> Optional[bool]:
+    """Campo ``loggedIn`` da saída do ``claude auth status``, ou ``None`` sem ele.
+
+    Só vale um booleano de verdade (um texto ``"true"`` dá ``None``). Lê apenas esse campo:
+    o e-mail, a organização e o resto da saída são descartados, sem log e sem retorno.
+    """
+    text = (out or b"").decode("utf-8", errors="replace").strip()
+    data = _json_from(text)
+    if isinstance(data, dict) and type(data.get("loggedIn")) is bool:
+        return data["loggedIn"]
+    return None
+
+
+async def _check_auth(claude: str) -> Optional[ConnectionTestResult]:
+    """Roda ``claude auth status`` e decide o login pelo campo ``loggedIn``.
+
+    ``loggedIn`` verdadeiro aprova; falso reprova (``_NO_LOGIN``), qualquer que seja o código
+    de saída. Sem resposta dentro de ``_TEST_TIMEOUT_S``, para o processo e devolve
+    ``_NO_ANSWER``. Devolve ``None`` (vale a alternativa do CLI antigo) quando a saída não traz
+    o JSON esperado ou o comando não pôde rodar. O stderr é descartado.
+    """
+    proc: Optional[asyncio.subprocess.Process] = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            claude, "auth", "status",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=_cli_env(claude),
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=_TEST_TIMEOUT_S)
+    except asyncio.CancelledError:
+        if proc is not None:
+            await _stop_process(proc)
+        raise
+    except asyncio.TimeoutError:
+        if proc is not None:
+            await _stop_process(proc)
+        return ConnectionTestResult(False, _NO_ANSWER)
+    except Exception:
+        if proc is not None:
+            await _stop_process(proc)
+        return None
+    logged_in = _logged_in(out)
+    if logged_in is None:
+        return None
+    return ConnectionTestResult(True, "") if logged_in else ConnectionTestResult(False, _NO_LOGIN)
+
+
 async def check_cli_connection() -> ConnectionTestResult:
     """Teste rápido do CLI do Claude, sem gastar tokens (nunca chama ``claude -p``).
 
     1. o binário precisa existir (``claude_cli_path``);
     2. ``claude --version`` precisa responder com código 0 dentro de ``_TEST_TIMEOUT_S``;
-    3. login por heurística: o CLI não oferece um comando conhecido que confira a
-       autenticação sem gastar tokens. Vale como autenticado se ``ANTHROPIC_API_KEY`` estiver
-       preenchida no ambiente ou se existir algum arquivo de ``_LOGIN_MARKERS``.
+    3. ``claude auth status`` (também com ``_TEST_TIMEOUT_S``) decide pelo campo booleano
+       ``loggedIn``: ``true`` aprova; ``false`` reprova mesmo com ``~/.claude.json`` presente
+       ou ``ANTHROPIC_API_KEY`` no ambiente (o CLI cria esse arquivo mesmo sem login);
+    4. só quando a saída não traz esse JSON (CLI antigo, que não conhece o comando) vale a
+       heurística: ``ANTHROPIC_API_KEY`` preenchida ou algum arquivo de ``_LOGIN_MARKERS``.
+
+    Decisão: o comportamento do ``auth status`` com só ``ANTHROPIC_API_KEY`` no ambiente não
+    é conhecido, então vale o que ``loggedIn`` disser; ``ANTHROPIC_API_KEY`` só conta na
+    alternativa do CLI antigo. A saída do ``auth status`` traz e-mail e organização, que
+    nunca são registrados, devolvidos nem gravados: só ``loggedIn`` é lido.
     """
     claude = claude_cli_path()
     if not claude:
@@ -587,6 +668,9 @@ async def check_cli_connection() -> ConnectionTestResult:
     failure = await _check_version(claude)
     if failure is not None:
         return failure
+    auth = await _check_auth(claude)
+    if auth is not None:
+        return auth
     if not _has_login():
         return ConnectionTestResult(False, _NO_LOGIN)
     return ConnectionTestResult(True, "")
@@ -612,7 +696,8 @@ class ClaudeCliProvider(Provider):
         )
 
     async def test_connection(self, config: ConnectionConfig) -> ConnectionTestResult:
-        """Confere o binário e o login (heurística), sem gastar tokens."""
+        """Confere o binário (``--version``) e o login (``claude auth status``, com a
+        heurística só para o CLI antigo), sem gastar tokens."""
         return await check_cli_connection()
 
     async def list_models(self, config: ConnectionConfig) -> list[ModelInfo]:

@@ -293,6 +293,28 @@ def issue_close_fields(outputs: Optional[dict]) -> dict:
     }
 
 
+# ──────────────────────── conexão gravada na tarefa ────────────────────────
+def run_connection_fields(task_input: Any) -> dict:
+    """Conexão da tarefa no formato devolvido pela API.
+
+    Devolve ``{'connection_id', 'connection_name', 'connection_kind'}``, a mesma
+    representação de ``RunContext.summary()`` nas runs vivas: ``connection_id`` é um texto
+    não vazio ou ``None``, e o nome e o tipo são textos (``''`` quando faltam). Quando
+    ``task_input`` não é dict (tarefa sem ``task_input``) ou não traz algum dos campos, o
+    campo correspondente sai vazio. Nunca lança.
+    """
+    if not isinstance(task_input, dict):
+        task_input = {}
+    connection_id = task_input.get("connection_id")
+    name = task_input.get("connection_name")
+    kind = task_input.get("connection_kind")
+    return {
+        "connection_id": connection_id if isinstance(connection_id, str) and connection_id else None,
+        "connection_name": name if isinstance(name, str) else "",
+        "connection_kind": kind if isinstance(kind, str) else "",
+    }
+
+
 # ──────────────────────────── escritas: runs ────────────────────────────
 def _write_run(
     conn: sqlite3.Connection, run: RunState, task_input: TaskInput | None, phase: str | None = None
@@ -493,13 +515,31 @@ def get_run_full(run_id: str) -> dict | None:
     return run
 
 
+def _task_input_field(field: str) -> str:
+    """Campo do ``task_input_json`` da run; NULL quando o JSON é inválido ou não tem o campo."""
+    return (
+        "CASE WHEN json_valid(task_input_json) "
+        f"THEN json_extract(task_input_json, '$.{field}') END"
+    )
+
+
+# Conexão gravada no task_input da run (protegida por json_valid: um JSON inválido vira NULL).
+_RUN_CONNECTION = _task_input_field("connection_id")
+_RUN_CONNECTION_NAME = _task_input_field("connection_name")
+_RUN_CONNECTION_KIND = _task_input_field("connection_kind")
+_RUN_CONNECTION_KEYS = ("connection_id", "connection_name", "connection_kind")
+
+
 def _list_row_to_dict(row: sqlite3.Row) -> dict:
-    """Linha do quadro: ``issue`` desserializada, ``needs_completion`` e ``issue_closed`` como ``bool``."""
+    """Linha do quadro: ``issue`` desserializada, ``needs_completion`` e ``issue_closed`` como
+    ``bool`` e a conexão normalizada por ``run_connection_fields``."""
     data = dict(row)
     issue_json = data.pop("issue_json")
     data["issue"] = json.loads(issue_json) if issue_json else None
     data["needs_completion"] = bool(data["needs_completion"])
     data["issue_closed"] = bool(data["issue_closed"])
+    connection = {key: data.pop(key, None) for key in _RUN_CONNECTION_KEYS}
+    data.update(run_connection_fields(connection))
     return data
 
 
@@ -514,9 +554,12 @@ def list_runs(
 
     Com ``repo_id``, só as runs vinculadas a esse repositório. Sem ``repo_id``, todas
     as runs, inclusive as que ainda não têm vínculo com nenhum repositório. Cada linha
-    traz também a ``issue`` de origem (ou ``None``), a marca ``needs_completion`` e
+    traz também a ``issue`` de origem (ou ``None``), a marca ``needs_completion``,
     ``issue_closed`` (verdadeiro só quando o artefato ``issue_close.json`` confirma que a
-    issue de origem foi fechada ou já estava fechada).
+    issue de origem foi fechada ou já estava fechada) e a conexão da tarefa
+    (``connection_id``, ``connection_name`` e ``connection_kind``, a cópia gravada no
+    ``task_input``), inclusive nas tarefas concluídas. Sem conexão, os campos vêm vazios
+    (``None``, ``''`` e ``''``), como em ``run_connection_fields``.
     """
     clauses: list[str] = []
     params: list[Any] = []
@@ -539,7 +582,10 @@ def list_runs(
                        AS needs_completion,
                    (COALESCE(json_extract(outputs_json, '$."issue_close.json".closed'), 0)
                     OR COALESCE(json_extract(outputs_json, '$."issue_close.json".already_closed'), 0))
-                       AS issue_closed
+                       AS issue_closed,
+                   {_RUN_CONNECTION} AS connection_id,
+                   {_RUN_CONNECTION_NAME} AS connection_name,
+                   {_RUN_CONNECTION_KIND} AS connection_kind
             FROM runs{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?""",
         [*params, limit, offset],
     )
@@ -834,11 +880,7 @@ _CONNECTION_SELECT = (
     "SELECT id, kind, name, base_url, created_at, updated_at, last_test_at, last_test_ok, "
     "last_test_message FROM connections"
 )
-# connection_id gravado no task_input da run; NULL quando o JSON é inválido ou não tem o campo.
-_RUN_CONNECTION = (
-    "CASE WHEN json_valid(task_input_json) "
-    "THEN json_extract(task_input_json, '$.connection_id') END"
-)
+# _RUN_CONNECTION (connection_id gravado no task_input da run) fica junto de list_runs.
 
 
 def _connection_row_to_dict(row: sqlite3.Row) -> dict:
@@ -880,14 +922,21 @@ def list_connections() -> list[dict]:
     return [_connection_row_to_dict(r) for r in rows]
 
 
-def update_connection(connection_id: str, data: dict) -> dict | None:
+def update_connection(connection_id: str, data: dict, reset_test: bool = False) -> dict | None:
     """Atualiza só ``name`` e ``base_url`` (o tipo nunca muda) e grava ``updated_at``.
+
+    Com ``reset_test``, limpa também o resultado do último teste (``last_test_at`` e
+    ``last_test_ok`` viram NULL e ``last_test_message`` vira ``''``), no mesmo
+    ``UPDATE ... WHERE id = ?``: só a linha desta conexão muda.
 
     Devolve o registro atualizado, ou ``None`` se o id não existir.
     """
     fields = [key for key in ("name", "base_url") if key in data]
     sets = [f"{key} = ?" for key in fields] + ["updated_at = ?"]
-    params = [data[key] for key in fields] + [time.time(), connection_id]
+    params: list[Any] = [data[key] for key in fields] + [time.time()]
+    if reset_test:
+        sets += ["last_test_at = NULL", "last_test_ok = NULL", "last_test_message = ''"]
+    params.append(connection_id)
     conn = _get_conn()
     with _lock, conn:
         cursor = conn.execute(f"UPDATE connections SET {', '.join(sets)} WHERE id = ?", params)

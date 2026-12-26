@@ -5,10 +5,14 @@ as tarefas e migração inicial.
 * A chave só entra: vai para o keystore (``app/processes/keystore.py``) e nunca volta nas
   respostas, que trazem só ``has_key`` e os 4 últimos caracteres (``public``). Editar sem
   chave (ou com chave em branco) mantém a atual.
+* O resultado do último teste é limpo quando uma chave nova é gravada ou o endereço muda
+  (a conexão nova ainda não foi testada); mudar só o nome mantém o resultado.
 * O teste rápido (``test``) chama ``Provider.test_connection`` com tempo limite e traduz as
-  falhas para português (``reason_for``); o resultado fica gravado na conexão.
+  falhas para português (``reason_for``); o resultado fica gravado na conexão. Por defesa, a
+  chave é trocada por ``****`` na mensagem antes do corte em ``_MESSAGE_MAX``.
 * A remoção é recusada (409) enquanto uma tarefa não concluída ou um repositório usa a
-  conexão; ao remover, só o arquivo de chave dela é apagado.
+  conexão. Ao remover, o arquivo de chave dela é apagado antes da linha do banco: se ele não
+  puder ser apagado, a remoção responde erro (500) e a conexão é mantida.
 * ``snapshot`` devolve a cópia do nome e do tipo gravada na tarefa.
 
 Nunca registra em log o corpo das requisições nem a chave.
@@ -49,6 +53,7 @@ _MASK = "****"
 _NOT_FOUND = "Conexão não encontrada."
 _NOT_FOUND_CHOOSE = "Conexão não encontrada: escolha uma conexão da lista."
 _KEY_NOT_SAVED = "Não foi possível gravar a chave da conexão."
+_KEY_NOT_DELETED = "Não foi possível apagar a chave da conexão; a conexão foi mantida."
 _EMPTY_SNAPSHOT = {"connection_name": "", "connection_kind": ""}
 
 
@@ -188,7 +193,12 @@ def create(req: ConnectionCreateRequest) -> dict:
 
 
 def update(connection_id: str, req: ConnectionUpdateRequest) -> dict:
-    """Edita nome, endereço e chave. Campo ausente mantém o valor; o tipo não muda."""
+    """Edita nome, endereço e chave. Campo ausente mantém o valor; o tipo não muda.
+
+    Uma chave nova (não vazia) ou um endereço diferente do atual ainda não foram testados:
+    nesses casos o resultado do último teste (``last_test_*``) é limpo. Mudar só o nome, ou
+    mandar o mesmo endereço sem chave nova, mantém o resultado.
+    """
     row = _get_row(connection_id)
     meta = registry.CONNECTION_KINDS.get(row["kind"]) or {
         "label": row["kind"], "uses_base_url": bool(row.get("base_url"))}
@@ -198,16 +208,22 @@ def update(connection_id: str, req: ConnectionUpdateRequest) -> dict:
     if req.base_url is not None:
         data["base_url"] = _clean_base_url(meta, req.base_url)
     key = _secret(req.api_key)
+    reset = bool(key) or ("base_url" in data and data["base_url"] != (row.get("base_url") or ""))
     if key:
         _save_key(connection_id, key)
-    updated = database.update_connection(connection_id, data)
+    updated = database.update_connection(connection_id, data, reset_test=reset)
     if updated is None:
         raise ConnectionsError(404, _NOT_FOUND)
     return public(updated)
 
 
 def remove(connection_id: str) -> None:
-    """Remove a conexão; recusa (409) enquanto tarefas não concluídas ou repositórios a usam."""
+    """Remove a conexão; recusa (409) enquanto tarefas não concluídas ou repositórios a usam.
+
+    O arquivo de chave é apagado antes da linha do banco. Se ele não puder ser apagado,
+    responde 500 e a conexão é mantida, sem deixar uma chave órfã em disco. Nada da chave é
+    registrado em log.
+    """
     row = _get_row(connection_id)
     usage = database.connection_usage(connection_id)
     if usage["runs"] or usage["repos"]:
@@ -222,11 +238,11 @@ def remove(connection_id: str) -> None:
             f"A conexão {row['name']} está em uso e não pode ser removida "
             f"({'; '.join(parts)}). Troque a conexão delas antes de remover.",
         )
-    database.delete_connection(connection_id)
     try:
         keystore.delete(connection_id)
     except keystore.KeyStoreError:
-        logger.warning("não foi possível apagar o arquivo de chave da conexão %s", connection_id)
+        raise ConnectionsError(500, _KEY_NOT_DELETED) from None
+    database.delete_connection(connection_id)
 
 
 # ──────────────────────────── teste e modelos ────────────────────────────
@@ -248,11 +264,15 @@ def reason_for(exc: BaseException) -> str:
 
 
 def _mask(text: str, key: Optional[str]) -> str:
-    """Por defesa, troca a chave por ``****`` se ela aparecer na mensagem."""
-    text = (text or "")[:_MESSAGE_MAX]
-    if key and key in text:
+    """Por defesa, troca a chave por ``****`` se ela aparecer na mensagem e corta o texto.
+
+    A troca é feita no texto inteiro antes do corte em ``_MESSAGE_MAX``: se a chave estivesse
+    em cima do corte, sobraria um pedaço dela que já não seria igual à chave.
+    """
+    text = text or ""
+    if key:
         text = text.replace(key, _MASK)
-    return text
+    return text[:_MESSAGE_MAX]
 
 
 def _log_unexpected(action: str, connection_id: str, exc: BaseException) -> None:

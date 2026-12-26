@@ -752,6 +752,73 @@ def test_renomear_a_conexao_nao_muda_a_copia_da_tarefa(client):
     assert database.get_run(run_id)["task_input"]["connection_name"] == "Claude (CLI)"
 
 
+# ── conexão nas tarefas concluídas (lidas do banco) ──
+CONNECTION_KEYS = ("connection_id", "connection_name", "connection_kind")
+NO_CONNECTION = (None, "", "")
+
+
+def _connection_of(data):
+    return tuple(data[key] for key in CONNECTION_KEYS)
+
+
+def _listed(client, run_id):
+    response = client.get("/api/runs")
+    assert response.status_code == 200
+    [row] = [r for r in response.json()["runs"] if r["id"] == run_id]
+    return row
+
+
+def test_tarefa_concluida_traz_a_conexao_na_lista_e_no_detalhe(client):
+    conn = default_connection()
+    run_id = client.post("/api/runs", json={**NEW_RUN, "connection_id": conn["id"]}).json()["task_id"]
+    database.update_run_status(run_id, "done")
+    RUNS.clear()
+    expected = (conn["id"], conn["name"], "claude_cli")
+
+    assert _connection_of(_listed(client, run_id)) == expected
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert "last_event_id" not in detail                  # lido do banco, não da memória
+    assert detail["status"] == "done"
+    assert _connection_of(detail) == expected
+
+    # A cópia não acompanha a edição da conexão.
+    database.update_connection(conn["id"], {"name": "Outro nome"})
+    assert _connection_of(_listed(client, run_id)) == expected
+    assert _connection_of(client.get(f"/api/runs/{run_id}").json()) == expected
+
+
+def test_tarefa_concluida_sem_conexao_traz_campos_vazios(client):
+    database.save_run(RunState(task_id="db-sem-conexao", title="x", status=RunStatus.DONE,
+                               phase="concluida"))
+    database.save_run(RunState(task_id="db-antiga", title="antiga", status=RunStatus.DONE,
+                               phase="concluida"))
+    conn = database._get_conn()
+    with database._lock, conn:
+        conn.execute("UPDATE runs SET task_input_json = ? WHERE id = ?",
+                     ('{"title": "antiga"}', "db-antiga"))
+    assert database.get_run("db-sem-conexao")["task_input"] is None
+
+    for run_id in ("db-sem-conexao", "db-antiga"):
+        assert get_run(run_id) is None
+        assert _connection_of(_listed(client, run_id)) == NO_CONNECTION
+        detail = client.get(f"/api/runs/{run_id}")
+        assert detail.status_code == 200
+        assert _connection_of(detail.json()) == NO_CONNECTION
+
+
+def test_run_viva_continua_com_a_conexao_do_card(client):
+    with_connection = make_ctx()
+    without_connection = make_ctx(connection=False)
+    conn = default_connection()
+    for ctx, expected in ((with_connection, (conn["id"], conn["name"], "claude_cli")),
+                          (without_connection, NO_CONNECTION)):
+        row = _listed(client, ctx.run.task_id)
+        card = ctx.card()
+        assert _connection_of(row) == _connection_of(card) == expected
+        assert row["task_id"] == ctx.run.task_id          # veio do card da run viva
+        assert isinstance(row["connection_name"], str) and isinstance(row["connection_kind"], str)
+
+
 def _quiet_loops(monkeypatch):
     from app.processes import issue_sync
 

@@ -16,13 +16,14 @@ from app.pipeline.engine import RUNS
 from app.pipeline.llm.base import ConnectionTestResult
 from app.pipeline.llm.claude_cli import ClaudeCliProvider
 from app.pipeline.llm.errors import AuthError, NoCreditError, RateLimitError, TransientError
-from app.processes import connections
+from app.processes import connections, keystore
 from tests.conftest import ViaRunAgent, make_ctx
 
 KEY = "sk-teste-SEGREDO-ABCD1234"
 SECRET = "SEGREDO"
 NEW_RUN = {"title": "Tarefa que usa", "description": "x", "repo_url": "github.com/a/b"}
 REPO = {"slug": "acme/api", "full_name": "Acme/Api", "url": "https://github.com/Acme/Api"}
+EMPTY_TEST = {"at": None, "ok": None, "message": ""}
 
 
 @pytest.fixture
@@ -149,6 +150,54 @@ def test_listar_ler_e_ids_invalidos(client):
             assert response.json()["detail"] == "Conexão não encontrada."
 
 
+# ── último teste: limpo com chave ou endereço novos ──
+def _saved_test(cid):
+    row = database.get_connection(cid)
+    return {"at": row["last_test_at"], "ok": row["last_test_ok"],
+            "message": row["last_test_message"]}
+
+
+def test_trocar_a_chave_limpa_o_ultimo_teste_e_trocar_o_nome_mantem(client):
+    cid = _create(client, api_key=KEY)["id"]
+    tested = client.post(f"/api/connections/{cid}/test").json()
+    last_test = tested["connection"]["last_test"]
+    assert last_test["ok"] is True and last_test["at"]
+
+    renamed = client.put(f"/api/connections/{cid}", json={"name": "Outro nome"})
+    assert renamed.status_code == 200 and renamed.json()["last_test"] == last_test
+    for blank in ("", "   "):
+        kept = client.put(f"/api/connections/{cid}", json={"api_key": blank})
+        assert kept.status_code == 200 and kept.json()["last_test"] == last_test
+    assert _saved_test(cid) == last_test
+
+    changed = client.put(f"/api/connections/{cid}", json={"api_key": "sk-nova-5678"})
+    assert changed.status_code == 200
+    assert changed.json()["last_test"] == EMPTY_TEST
+    assert changed.json()["key_suffix"] == "5678" and changed.json()["name"] == "Outro nome"
+    assert _saved_test(cid) == EMPTY_TEST
+
+
+def test_trocar_o_endereco_limpa_o_ultimo_teste(client, monkeypatch):
+    original = llm_registry.CONNECTION_KINDS["claude_cli"]
+    monkeypatch.setitem(llm_registry.CONNECTION_KINDS, "claude_cli",
+                        {**original, "uses_base_url": True})
+    created = _create(client, base_url="http://localhost:1")
+    cid = created["id"]
+    assert created["base_url"] == "http://localhost:1"
+    last_test = client.post(f"/api/connections/{cid}/test").json()["connection"]["last_test"]
+    assert last_test["ok"] is True
+
+    same = client.put(f"/api/connections/{cid}", json={"base_url": "http://localhost:1"})
+    assert same.status_code == 200 and same.json()["last_test"] == last_test
+    assert _saved_test(cid) == last_test
+
+    moved = client.put(f"/api/connections/{cid}", json={"base_url": "http://localhost:2"})
+    assert moved.status_code == 200
+    assert moved.json()["base_url"] == "http://localhost:2"
+    assert moved.json()["last_test"] == EMPTY_TEST
+    assert _saved_test(cid) == EMPTY_TEST
+
+
 # ── teste rápido ──
 def test_testar_grava_o_resultado(client, monkeypatch):
     cid = _create(client)["id"]
@@ -210,6 +259,33 @@ def test_testar_esconde_a_chave_que_aparecer_na_mensagem(client, monkeypatch):
     assert SECRET not in database.get_connection(cid)["last_test_message"]
 
 
+def test_mascara_antes_de_cortar():
+    masked = connections._mask("a" * 280 + KEY, KEY)
+    assert KEY[:20] not in masked
+    assert SECRET not in masked
+    assert masked.endswith("****")
+    assert len(masked) <= connections._MESSAGE_MAX
+
+    long_text = "b" * 500
+    assert connections._mask(long_text, KEY) == "b" * connections._MESSAGE_MAX
+    assert connections._mask(long_text, None) == "b" * connections._MESSAGE_MAX
+    assert connections._mask(None, KEY) == ""
+
+
+def test_testar_nao_deixa_pedaco_da_chave_no_corte(client, monkeypatch):
+    cid = _create(client, api_key=KEY)["id"]
+
+    async def long_echo(config):
+        return ConnectionTestResult(False, "a" * 280 + config.api_key)
+    monkeypatch.setattr(_provider(), "test_connection", long_echo)
+    response = client.post(f"/api/connections/{cid}/test")
+    assert response.status_code == 200
+    assert KEY[:20] not in response.text and SECRET not in response.text
+    assert response.json()["message"].endswith("****")
+    saved = database.get_connection(cid)["last_test_message"]
+    assert KEY[:20] not in saved and SECRET not in saved
+
+
 # ── modelos ──
 def test_modelos_do_claude_cli(client, monkeypatch):
     cid = _create(client)["id"]
@@ -257,6 +333,39 @@ def test_remover_recusa_em_uso_e_apaga_so_a_chave_dela(client):
     assert not (_keys_dir() / cid).exists()
     assert neighbor.read_text(encoding="utf-8") == "chave de outra instalação"
     assert client.delete(f"/api/connections/{cid}").status_code == 404
+
+
+def test_remover_nao_apaga_a_conexao_se_a_chave_nao_puder_ser_apagada(client, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    cid = _create(client, api_key=KEY)["id"]
+    original_delete = keystore.delete
+
+    def failing_delete(connection_id):
+        raise keystore.KeyStoreError("falha")
+    monkeypatch.setattr(connections.keystore, "delete", failing_delete)
+    response = client.delete(f"/api/connections/{cid}")
+    assert response.status_code == 500
+    assert "a conexão foi mantida" in response.json()["detail"]
+    assert SECRET not in response.text
+    kept = client.get(f"/api/connections/{cid}")
+    assert kept.status_code == 200 and kept.json()["has_key"] is True
+    assert database.get_connection(cid) is not None
+    assert (_keys_dir() / cid).read_text(encoding="utf-8") == KEY
+    assert SECRET not in caplog.text
+
+    # Sem a falha, a remoção funciona, e a chave sai antes da linha do banco.
+    row_present_when_key_deleted = []
+
+    def spy_delete(connection_id):
+        row_present_when_key_deleted.append(database.get_connection(connection_id) is not None)
+        original_delete(connection_id)
+    monkeypatch.setattr(connections.keystore, "delete", spy_delete)
+    removed = client.delete(f"/api/connections/{cid}")
+    assert removed.status_code == 200 and removed.json() == {"ok": True}
+    assert row_present_when_key_deleted == [True]
+    assert database.get_connection(cid) is None
+    assert not (_keys_dir() / cid).exists()
+    assert SECRET not in caplog.text
 
 
 # ── a chave não vaza ──

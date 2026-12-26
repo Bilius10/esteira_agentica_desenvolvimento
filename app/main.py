@@ -310,6 +310,9 @@ async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
 
 @app.get("/api/runs/{task_id}")
 async def get_run_endpoint(task_id: str) -> JSONResponse:
+    """Detalhe da run. Fora da memória (tarefa concluída), lido do banco com a issue, a
+    marca de incompleta, o fechamento da issue e a conexão (``connection_id``,
+    ``connection_name`` e ``connection_kind``), no mesmo formato das runs vivas."""
     ctx = get_run(task_id)
     if ctx:
         data = json.loads(ctx.run.model_dump_json())
@@ -321,6 +324,7 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
     row["issue"] = task_input.get("issue")
     row["needs_completion"] = bool(task_input.get("needs_completion"))
     row.update(database.issue_close_fields(row.get("outputs")))
+    row.update(database.run_connection_fields(row.get("task_input")))
     return JSONResponse(row)
 
 
