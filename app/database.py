@@ -32,6 +32,11 @@ em ``repos.connection_id``, criada pela migração aditiva. A conexão de cada t
 ``task_input_json`` (``connection_id`` e a cópia ``connection_name``/``connection_kind``),
 consultada com ``json_extract``. ``migrate_initial_connection`` cria, uma única vez, a conexão
 inicial das instalações antigas e vincula a ela as tarefas e os repositórios existentes.
+
+A tabela ``meta`` (``key``/``value``, ``CREATE TABLE IF NOT EXISTS``) guarda marcas internas
+do banco. A marca ``INITIAL_CONNECTION_MARK`` registra que a migração da conexão inicial já foi
+decidida (criando a conexão ou não): ela é gravada na primeira subida com o schema novo e, a
+partir daí, a migração nunca é reavaliada.
 """
 from __future__ import annotations
 
@@ -62,6 +67,12 @@ ISSUE_DELETED = "deleted"
 
 # Artefato com o resultado do fechamento da issue de origem depois do merge do PR.
 ISSUE_CLOSE_OUTPUT = "issue_close.json"
+
+# Marca (tabela meta) de que a migração da conexão inicial já foi decidida. Valores:
+# MIGRATION_CREATED (a conexão inicial foi criada) ou MIGRATION_SKIPPED (nada a migrar).
+INITIAL_CONNECTION_MARK = "initial_connection"
+MIGRATION_CREATED = "created"
+MIGRATION_SKIPPED = "skipped"
 
 # Padrões das tarefas de um repositório (colunas editáveis de ``repos``).
 _REPO_DEFAULTS: dict[str, Any] = {
@@ -165,6 +176,12 @@ CREATE TABLE IF NOT EXISTS connections (
     last_test_message TEXT NOT NULL DEFAULT ''
 );
 
+-- Marcas internas do banco (ex.: migração da conexão inicial já decidida).
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
 CREATE INDEX IF NOT EXISTS idx_runs_phase ON runs(phase);
 CREATE INDEX IF NOT EXISTS idx_steps_run ON steps(run_id);
@@ -191,8 +208,9 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     conexão já aberta é fechada antes, permitindo reinicializar o banco.
     Bancos antigos ganham a coluna ``runs.repo_id``, a tabela ``repo_issues``, as
     colunas da busca de issues (``repos.sync_issues``, ``repos.last_sync_at``,
-    ``repos.last_sync_error`` e ``repo_issues.seen_hash``), a tabela ``connections`` e a
-    coluna ``repos.connection_id`` sem perder dados.
+    ``repos.last_sync_error`` e ``repo_issues.seen_hash``), a tabela ``connections``, a
+    coluna ``repos.connection_id`` e a tabela ``meta`` sem perder dados. As marcas já
+    gravadas em ``meta`` são preservadas.
     """
     global _conn
     path = db_path or settings.db_path
@@ -249,6 +267,13 @@ def _fetchall(sql: str, params: Any = ()) -> list[sqlite3.Row]:
     conn = _get_conn()
     with _lock:
         return conn.execute(sql, params).fetchall()
+
+
+# ──────────────────────────── marcas internas ────────────────────────────
+def get_meta(key: str) -> str | None:
+    """Valor da marca ``key`` da tabela ``meta``, ou ``None`` quando ela não foi gravada."""
+    rows = _fetchall("SELECT value FROM meta WHERE key = ?", (key,))
+    return rows[0][0] if rows else None
 
 
 # ──────────────────────── fechamento da issue de origem ────────────────────────
@@ -912,22 +937,40 @@ def connection_usage(connection_id: str) -> dict:
     return {"runs": [dict(r) for r in runs], "repos": [dict(r) for r in repos]}
 
 
-def migrate_initial_connection(connection_id: str, name: str, kind: str) -> dict | None:
-    """Cria a conexão inicial de uma instalação antiga e vincula tudo a ela. Idempotente.
+def _mark_initial_connection(conn: sqlite3.Connection, value: str) -> None:
+    """Grava, na transação de quem chama, que a migração da conexão inicial foi decidida."""
+    conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (INITIAL_CONNECTION_MARK, value))
 
-    Numa única transação, sob o lock: devolve ``None`` se já existir alguma conexão ou se
-    não houver nenhuma run nem repositório (instalação nova). Senão, grava a conexão, copia
-    ``connection_id``, ``connection_name`` e ``connection_kind`` para o ``task_input_json`` das
-    runs que ainda não têm conexão e a torna padrão dos repositórios sem conexão. Devolve a
-    conexão criada.
+
+def migrate_initial_connection(connection_id: str, name: str, kind: str) -> dict | None:
+    """Cria a conexão inicial de uma instalação antiga e vincula tudo a ela, uma única vez.
+
+    Numa única transação, sob o lock:
+
+    * se a marca ``INITIAL_CONNECTION_MARK`` já existe em ``meta``, a migração já foi
+      decidida numa subida anterior: devolve ``None`` sem reavaliar nada. Assim, uma
+      instalação nova que depois ganha tarefas ou repositórios sem conexão, ou uma
+      instalação migrada cujas conexões foram removidas, nunca ganha uma conexão que o
+      usuário não pediu;
+    * senão, se já existe alguma conexão ou se não há nenhuma run nem repositório
+      (instalação nova), grava a marca ``MIGRATION_SKIPPED`` e devolve ``None``;
+    * senão, grava a conexão, copia ``connection_id``, ``connection_name`` e
+      ``connection_kind`` para o ``task_input_json`` das runs que ainda não têm conexão, a
+      torna padrão dos repositórios sem conexão, grava a marca ``MIGRATION_CREATED`` e
+      devolve a conexão criada.
     """
     conn = _get_conn()
     with _lock, conn:
-        if conn.execute("SELECT 1 FROM connections LIMIT 1").fetchone():
+        decided = conn.execute(
+            "SELECT 1 FROM meta WHERE key = ?", (INITIAL_CONNECTION_MARK,)
+        ).fetchone()
+        if decided:
             return None
+        has_connections = conn.execute("SELECT 1 FROM connections LIMIT 1").fetchone()
         has_runs = conn.execute("SELECT 1 FROM runs LIMIT 1").fetchone()
         has_repos = conn.execute("SELECT 1 FROM repos LIMIT 1").fetchone()
-        if not has_runs and not has_repos:
+        if has_connections or (not has_runs and not has_repos):
+            _mark_initial_connection(conn, MIGRATION_SKIPPED)
             return None
         _insert_connection(conn, connection_id, kind, name, "", time.time())
         conn.execute(
@@ -939,4 +982,5 @@ def migrate_initial_connection(connection_id: str, name: str, kind: str) -> dict
         )
         conn.execute("UPDATE repos SET connection_id = ? WHERE connection_id IS NULL",
                      (connection_id,))
+        _mark_initial_connection(conn, MIGRATION_CREATED)
     return get_connection(connection_id)

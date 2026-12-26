@@ -704,6 +704,11 @@ def _connection_input(task_id, connection_id):
                      repo_url="https://github.com/test/repo", connection_id=connection_id)
 
 
+def _migrate(name="Claude (CLI)", connection_id=None):
+    return database.migrate_initial_connection(connection_id or str(uuid.uuid4()), name,
+                                               "claude_cli")
+
+
 def test_init_db_cria_connections_sem_coluna_de_chave():
     columns = {r["name"] for r in database._fetchall("PRAGMA table_info(connections)")}
     assert columns == {"id", "kind", "name", "base_url", "created_at", "updated_at",
@@ -743,10 +748,26 @@ def test_banco_antigo_ganha_connections_e_repos_connection_id(tmp_path):
     database.init_db(str(path))
     database.init_db(str(path))       # idempotente
     assert "connections" in _table_names()
+    assert "meta" in _table_names()
     columns = [r["name"] for r in database._fetchall("PRAGMA table_info(repos)")]
     assert columns.count("connection_id") == 1
     repo = database.get_repo(1)
     assert repo["full_name"] == "Acme/Api" and repo["connection_id"] is None
+    assert database.get_meta(database.INITIAL_CONNECTION_MARK) is None
+
+
+def test_init_db_cria_meta_e_preserva_a_marca(tmp_path):
+    columns = {r["name"] for r in database._fetchall("PRAGMA table_info(meta)")}
+    assert columns == {"key", "value"}
+    assert database.get_meta(database.INITIAL_CONNECTION_MARK) is None
+
+    path = str(tmp_path / "esteira.db")
+    database.init_db(path)
+    assert _migrate() is None
+    database.init_db(path)            # reabrir o banco não apaga a marca
+    assert database.get_meta(database.INITIAL_CONNECTION_MARK) == database.MIGRATION_SKIPPED
+    database.save_run(_make_run(), _make_task_input())
+    assert _migrate() is None and database.count_connections() == 0
 
 
 def test_conexao_ida_e_volta():
@@ -794,21 +815,61 @@ def test_connection_usage_ignora_runs_concluidas():
     assert database.connection_usage(str(uuid.uuid4())) == {"runs": [], "repos": []}
 
 
-def test_migrate_initial_connection_e_idempotente():
-    assert database.migrate_initial_connection(str(uuid.uuid4()), "Claude (CLI)", "claude_cli") is None
-    assert database.count_connections() == 0
-
+def test_migrate_initial_connection_em_instalacao_antiga_cria_e_vincula_uma_vez():
     database.save_run(_make_run(), _make_task_input())
     database.save_run(_make_run(task_id="sem-input"))
     repo = database.create_repo(_repo_data())
     cid = str(uuid.uuid4())
-    created = database.migrate_initial_connection(cid, "Claude (CLI)", "claude_cli")
+    created = _migrate(connection_id=cid)
     assert (created["id"], created["name"], created["kind"]) == (cid, "Claude (CLI)", "claude_cli")
     task_input = database.get_run("run-1")["task_input"]
     assert (task_input["connection_id"], task_input["connection_name"],
             task_input["connection_kind"]) == (cid, "Claude (CLI)", "claude_cli")
     assert database.get_run("sem-input")["task_input"] is None
     assert database.get_repo(repo["id"])["connection_id"] == cid
+    assert database.get_meta(database.INITIAL_CONNECTION_MARK) == database.MIGRATION_CREATED
 
-    assert database.migrate_initial_connection(str(uuid.uuid4()), "Outra", "claude_cli") is None
+    assert _migrate("Outra") is None
     assert database.count_connections() == 1
+
+
+def test_migrate_initial_connection_em_instalacao_nova_decide_uma_vez():
+    assert _migrate() is None
+    assert database.count_connections() == 0
+    assert database.get_meta(database.INITIAL_CONNECTION_MARK) == database.MIGRATION_SKIPPED
+
+    # Tarefa e repositório criados sem conexão depois da primeira subida.
+    database.save_run(_make_run(), _make_task_input())
+    repo = database.create_repo(_repo_data())
+    assert _migrate() is None
+    assert database.count_connections() == 0
+    assert database.get_run("run-1")["task_input"]["connection_id"] is None
+    assert database.get_repo(repo["id"])["connection_id"] is None
+
+
+def test_migrate_initial_connection_nao_recria_a_conexao_removida():
+    database.save_run(_make_run(), _make_task_input())
+    repo = database.create_repo(_repo_data())
+    created = _migrate()
+    assert created is not None
+
+    database.update_run_status("run-1", "done")
+    database.update_repo_defaults(repo["id"], {"connection_id": None})
+    database.delete_connection(created["id"])
+    assert database.count_connections() == 0
+
+    assert _migrate() is None
+    assert database.count_connections() == 0
+    assert database.get_repo(repo["id"])["connection_id"] is None
+
+
+def test_migrate_initial_connection_com_conexao_ja_cadastrada_so_grava_a_marca():
+    existing = _connection("Minha conexão")
+    database.save_run(_make_run(), _make_task_input())
+    assert _migrate() is None
+    assert [c["id"] for c in database.list_connections()] == [existing["id"]]
+    assert database.get_run("run-1")["task_input"]["connection_id"] is None
+    assert database.get_meta(database.INITIAL_CONNECTION_MARK) == database.MIGRATION_SKIPPED
+
+    database.delete_connection(existing["id"])
+    assert _migrate() is None and database.count_connections() == 0

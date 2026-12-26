@@ -11,6 +11,8 @@ import app.config as app_config
 import app.pipeline.llm.registry as llm_registry
 from app import database
 from app.main import app
+from app.pipeline import lifecycle
+from app.pipeline.engine import RUNS
 from app.pipeline.llm.base import ConnectionTestResult
 from app.pipeline.llm.claude_cli import ClaudeCliProvider
 from app.pipeline.llm.errors import AuthError, NoCreditError, RateLimitError, TransientError
@@ -297,7 +299,24 @@ def _strip_connection(run_id):
             "'$.connection_name', '$.connection_kind') WHERE id = ?", (run_id,))
 
 
+def _quiet_loops(monkeypatch):
+    """Laços periódicos do servidor parados: o teste só exercita a subida (lifespan)."""
+    from app.processes import issue_sync
+
+    async def idle():
+        await asyncio.Event().wait()
+    monkeypatch.setattr(lifecycle, "retention_loop", idle)
+    monkeypatch.setattr(issue_sync, "sync_loop", idle)
+
+
 def test_migracao_em_instalacao_nova_nao_cria_conexao():
+    assert connections.migrate_initial() is None
+    assert database.count_connections() == 0
+    assert database.get_meta(database.INITIAL_CONNECTION_MARK) == database.MIGRATION_SKIPPED
+
+    # Depois de decidida, a migração não volta a ser avaliada.
+    database.create_repo(REPO)
+    make_ctx(connection=False)
     assert connections.migrate_initial() is None
     assert database.count_connections() == 0
 
@@ -313,6 +332,7 @@ def test_migracao_cria_uma_conexao_e_vincula_tudo():
     created = connections.migrate_initial()
     assert (created["name"], created["kind"]) == ("Claude (CLI)", "claude_cli")
     assert database.count_connections() == 1
+    assert database.get_meta(database.INITIAL_CONNECTION_MARK) == database.MIGRATION_CREATED
     for run_id in (idle, done):
         task_input = database.get_run(run_id)["task_input"]
         assert (task_input["connection_id"], task_input["connection_name"],
@@ -331,3 +351,54 @@ def test_migracao_so_com_repositorio_tambem_cria():
     created = connections.migrate_initial()
     assert created is not None and database.count_connections() == 1
     assert database.get_repo(repo["id"])["connection_id"] == created["id"]
+
+
+def test_servidor_novo_nao_cria_conexao_ao_reiniciar_com_repositorio_e_tarefa(monkeypatch):
+    _quiet_loops(monkeypatch)
+    RUNS.clear()
+    with TestClient(app) as running:              # primeira subida: instalação nova
+        assert running.get("/api/health").json()["has_connection"] is False
+        response = running.post("/api/runs", json=NEW_RUN)
+        assert response.status_code == 200
+        run_id = response.json()["task_id"]
+        repo = database.create_repo(REPO)
+    assert database.count_connections() == 0
+
+    RUNS.clear()
+    with TestClient(app) as running:              # reinício com tarefa e repositório sem conexão
+        assert running.get("/api/health").json()["has_connection"] is False
+        assert running.get("/api/connections").json() == {"connections": []}
+        assert RUNS[run_id].task_input.connection_id is None
+    assert database.count_connections() == 0
+    assert database.get_run(run_id)["task_input"]["connection_id"] is None
+    assert database.get_repo(repo["id"])["connection_id"] is None
+    assert database.get_meta(database.INITIAL_CONNECTION_MARK) == database.MIGRATION_SKIPPED
+
+
+def test_conexao_inicial_removida_nao_volta_ao_reiniciar(monkeypatch):
+    _quiet_loops(monkeypatch)
+    run_id = make_ctx(connection=False).run.task_id
+    _strip_connection(run_id)
+    repo = database.create_repo(REPO)
+
+    RUNS.clear()
+    with TestClient(app) as running:              # instalação antiga: a migração cria a conexão
+        [created] = running.get("/api/connections").json()["connections"]
+        assert (created["name"], created["kind"]) == ("Claude (CLI)", "claude_cli")
+        assert database.get_repo(repo["id"])["connection_id"] == created["id"]
+        # O usuário conclui a tarefa, desvincula o repositório e remove a conexão.
+        database.update_run_status(run_id, "done")
+        database.update_repo_defaults(repo["id"], {"connection_id": None})
+        removed = running.delete(f"/api/connections/{created['id']}")
+        assert removed.status_code == 200, removed.text
+    assert database.count_connections() == 0
+
+    RUNS.clear()
+    with TestClient(app) as running:              # reinício: a conexão não volta
+        assert running.get("/api/health").json()["has_connection"] is False
+        assert running.get("/api/connections").json() == {"connections": []}
+    assert database.count_connections() == 0
+    assert database.get_repo(repo["id"])["connection_id"] is None
+    # A tarefa concluída guarda só a cópia antiga da conexão removida.
+    assert database.get_run(run_id)["task_input"]["connection_id"] == created["id"]
+    assert database.get_meta(database.INITIAL_CONNECTION_MARK) == database.MIGRATION_CREATED
