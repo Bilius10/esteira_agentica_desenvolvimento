@@ -2,6 +2,7 @@
 reexportações de compatibilidade e bases cognitivas neutras. Nada aqui chama o CLI real."""
 import asyncio
 import re
+from pathlib import Path
 
 import pytest
 
@@ -484,12 +485,15 @@ def test_pedido_com_checagem_de_formato_continua_igual(tmp_path):
     assert "format_check" not in repr(checked) and "on_format_correction" not in repr(checked)
 
 
-def test_pedido_com_on_retry_continua_igual(tmp_path):
+def test_pedido_com_on_retry_continua_igual():
+    # Caminho fixo: o da fixture tmp_path leva o nome do teste (com "on_retry") e sujaria o repr.
+    workspace = Path("/repo")
     plain = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
-                                  workspace=tmp_path)
+                                  workspace=workspace)
     with_retry = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
-                                       workspace=tmp_path, on_retry=lambda a, m, w: None)
+                                       workspace=workspace, on_retry=lambda a, m, w: None)
     assert with_retry == plain
+    assert repr(with_retry) == repr(plain)
     assert "on_retry" not in repr(with_retry)
     assert plain.on_retry is None
 
