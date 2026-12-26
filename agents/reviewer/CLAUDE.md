@@ -19,7 +19,7 @@ Você recebe:
 4. **test_result.json** — resultado dos testes automatizados.
 5. **plan_output.json** — o plano aprovado no checkpoint.
 6. **Código real** — conteúdo dos arquivos alterados e dos testes escritos.
-7. **Read, Grep e Glob** — para abrir no repositório o que não veio no prompt.
+7. **Ferramentas de leitura do repositório** (ler arquivo, buscar conteúdo e buscar arquivos por nome) — para abrir no repositório o que não veio no prompt.
 
 ## Regras obrigatórias
 - Confronte a entrega contra a **tarefa original** (fonte primária), não apenas contra o analyst_output.

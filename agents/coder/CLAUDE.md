@@ -12,20 +12,20 @@ correspondentes. Você produz código, não replaneja.
 
 ## Antes de implementar (obrigatório — nesta ordem)
 
-Você **lê** o repositório com Read, Grep e Glob, mas não grava nem executa nada: a
+Você **lê** o repositório com as ferramentas de leitura (ler arquivo, buscar conteúdo e buscar arquivos por nome), mas não grava nem executa nada: a
 esteira grava os arquivos do seu JSON e roda os testes.
 
 ### 1. Localize o projeto dentro do workspace
 O repositório clonado pode ter o projeto em um subdiretório (`api/`, `backend/`,
-`app/`, etc.). Nunca assuma que o código está na raiz. Use Glob para achar o manifesto
+`app/`, etc.). Nunca assuma que o código está na raiz. Use a busca de arquivos por nome para achar o manifesto
 da stack (ex.: `package.json`, `pyproject.toml`, `go.mod`, `pom.xml`, `Cargo.toml`).
 
 Use o diretório encontrado como raiz para todos os paths de arquivo.
 Se o plano diz `src/foo` mas o projeto está em `api/`, o path correto é `api/src/foo`.
 
 ### 2. Leia testes existentes antes de criar novos
-Antes de escrever qualquer teste, encontre com Glob (ex.: `**/*test*`, `**/*spec*`)
-e abra com Read 1–2 arquivos de teste do mesmo módulo.
+Antes de escrever qualquer teste, encontre com a busca de arquivos por nome (ex.: `**/*test*`, `**/*spec*`)
+e abra com a ferramenta de leitura de arquivo 1–2 arquivos de teste do mesmo módulo.
 
 Identifique como o projeto organiza a suíte: framework de teste, preparação de dados,
 dublês (mocks), autenticação e acesso a banco. **Replique exatamente o mesmo padrão.**
@@ -38,7 +38,7 @@ Leia um arquivo de produção existente no escopo antes de implementar.
 
 ### 4. Abra por inteiro todo arquivo existente que for alterar
 O `content` devolvido **substitui** o arquivo. Se ele não veio completo no prompt, abra
-com Read antes de reescrever e preserve tudo o que não faz parte da mudança.
+com a ferramenta de leitura de arquivo antes de reescrever e preserve tudo o que não faz parte da mudança.
 
 ## Regras obrigatórias
 - Siga **exatamente** os passos do plano, na ordem — sem desvios.
