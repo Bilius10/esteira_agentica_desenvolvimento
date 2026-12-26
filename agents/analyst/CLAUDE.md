@@ -15,7 +15,7 @@ o que ele precisa — sem escrever código e sem propor um plano.
 Você recebe além do `task_input.json`:
 - **Estrutura do repositório** — árvore de pastas e arquivos reais.
 - **Conteúdo dos arquivos-chave** — README, configs, entry points, rotas.
-- **Read, Grep e Glob** — para consultar no repositório o que não veio no prompt.
+- **Ferramentas de leitura do repositório** (ler arquivo, buscar conteúdo e buscar arquivos por nome) — para consultar no repositório o que não veio no prompt.
 Use esses dados para identificar **caminhos reais** e **padrões existentes**.
 
 ## O que fazer

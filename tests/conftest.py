@@ -15,12 +15,14 @@ import app.config as app_config
 import app.database as database_mod
 import app.pipeline.agents.base as agent_base
 import app.pipeline.engine as engine_mod
+import app.pipeline.llm.registry as llm_registry
 import app.processes.docker_ops as docker_ops_mod
 import app.processes.git_ops as git_ops_mod
 import app.processes.github as github_mod
 from app.models import IssueInfo, TaskInput, TaskSettings
 from app.pipeline import steps  # noqa: F401  (registra os handlers)
 from app.pipeline.agents.stream import Activity
+from app.pipeline.llm.base import AgentResult, Provider
 
 PR_URL = "https://github.com/acme/api/pull/42"
 TEST_OUTPUT = (
@@ -94,7 +96,8 @@ def reviewer_answer(prompt):
 
 
 class Agents:
-    """Dublê do CLI do Claude. ``answers[agente]`` recebe o prompt e devolve dict ou texto.
+    """Dublê do provedor de LLM (CLI do Claude). ``answers[agente]`` recebe o prompt e
+    devolve dict ou texto.
 
     ``activity[agente]`` (lista de ``Activity`` ou função que recebe o workspace e devolve a
     lista) simula o stream: cada item vai para ``on_activity`` antes da resposta, quando a
@@ -144,7 +147,25 @@ class Agents:
                 on_activity(event)
         answer = self.answers[name](user)
         text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
-        return agent_base.AgentResult(text=text, input_tokens=100, output_tokens=200)
+        return AgentResult(text=text, input_tokens=100, output_tokens=200)
+
+
+class ViaRunAgent(Provider):
+    """Provedor dublado no registro que delega para ``agent_base.run_agent_async``.
+
+    O atributo é lido na hora da chamada: assim os testes que fazem monkeypatch em
+    ``base.run_agent_async`` (com a assinatura posicional de sempre) continuam
+    interceptando os agentes, e sem monkeypatch quem responde é ``Agents.run``.
+    """
+
+    kind = "claude_cli"
+
+    async def run(self, request, on_activity=None):
+        return await agent_base.run_agent_async(
+            request.model, request.system_prompt, request.user_message,
+            effort=request.effort, workspace=request.workspace,
+            **({"on_activity": on_activity} if on_activity is not None else {}),
+        )
 
 
 def pr_info(decision="", state="OPEN", reviews=(), comments=(), inline=()):
@@ -233,6 +254,7 @@ def origin(tmp_path):
 def external_world(monkeypatch, tmp_path, agents, github, origin):
     coder_answer.calls = 0
     monkeypatch.setattr(agent_base, "run_agent_async", agents.run)
+    monkeypatch.setitem(llm_registry._PROVIDERS, "claude_cli", ViaRunAgent())
     monkeypatch.setattr(git_ops_mod, "normalize_repo_url", lambda url: f"file://{origin}")
     monkeypatch.setattr(github_mod, "create_pr", github.create)
     monkeypatch.setattr(github_mod, "checks_status", lambda repo, number: github.checks)

@@ -13,8 +13,9 @@ from typing import Any, Callable, Iterable, Optional
 from app.config import settings
 from app.models import LogLevel
 from app.pipeline.agents import base
-from app.pipeline.agents.stream import Activity
 from app.pipeline.engine import RunContext
+from app.pipeline.llm import registry
+from app.pipeline.llm.base import Activity, AgentRequest
 from app.pipeline.retry import retry_agent_call
 from app.processes import attachments, git_ops
 from app.processes.git_ops import read_key_files, workspace_tree
@@ -62,7 +63,8 @@ def attachments_section(ctx: RunContext) -> str:
 
     Copia os anexos para ``.esteira/attachments/`` a cada chamada. A cópia é idempotente
     e por isso vale depois de reclone, retry, restauração ou rodada de ajuste de PR.
-    Binários (imagem, PDF etc.) vão só como caminho, para o agente abrir com ``Read``.
+    Binários (imagem, PDF etc.) vão só como caminho, para o agente abrir com a ferramenta de
+    leitura de arquivo.
     """
     names = list(ctx.task_input.attachments)
     if not names:
@@ -80,11 +82,11 @@ def attachments_section(ctx: RunContext) -> str:
         label = f"{path} ({_size_kb(task_id, name)} KB)" if workspace else name
         is_text = Path(name).suffix.lower() in attachments.TEXT_EXTENSIONS
         if is_text and budget <= 0:
-            items.append(f"- {label} — não incluído por tamanho: abra com Read")
+            items.append(f"- {label} — não incluído por tamanho: abra com a ferramenta de leitura de arquivo")
             continue
         content = attachments.read_text(task_id, name, budget)
         if content is None:
-            items.append(f"- {label} — arquivo binário (imagem, PDF etc.): abra com a ferramenta Read")
+            items.append(f"- {label} — arquivo binário (imagem, PDF etc.): abra com a ferramenta de leitura de arquivo")
             continue
         budget -= len(content)
         fence = _fence(content)
@@ -254,7 +256,7 @@ class ActivityReporter:
 
     # ---- eventos do stream ----
     def on_activity(self, act: Activity) -> None:
-        """Callback para ``base.run_agent_async``: nunca lança."""
+        """Callback para ``Provider.run``: nunca lança."""
         try:
             self._handle(act)
         except Exception:
@@ -427,20 +429,26 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     """Chama o agente (esperando a quota, se preciso) e devolve o JSON da resposta.
 
     Com ``activity``, o stream do agente alimenta os logs e o estado ao vivo da etapa.
-    Lança RuntimeError se o CLI falhar ou se a resposta não for um JSON: a etapa para com
-    erro e pode ser refeita, em vez de seguir como se o agente tivesse respondido.
+    Lança RuntimeError se o provedor falhar ou se a resposta não for um JSON: a etapa para
+    com erro e pode ser refeita, em vez de seguir como se o agente tivesse respondido.
     """
-    live = {"on_activity": activity.on_activity} if activity is not None else {}
+    provider = registry.get_provider(registry.DEFAULT_CONNECTION)
+    request = AgentRequest(
+        model=ctx.task_input.model,
+        system_prompt=base.resolve_system_prompt(agent, ctx.task_input.agent_prompts),
+        user_message=prompt,
+        effort=ctx.task_input.effort,
+        workspace=ctx.workspace,
+    )
+    on_activity = activity.on_activity if activity is not None else None
     result = await retry_agent_call(
-        lambda: base.run_agent_async(
-            ctx.task_input.model, base.resolve_system_prompt(agent, ctx.task_input.agent_prompts),
-            prompt, effort=ctx.task_input.effort, workspace=ctx.workspace, **live,
-        ),
+        lambda: provider.run(request, on_activity=on_activity),
         max_attempts=settings.max_retries,
         wait_s=settings.retry_wait_s,
         on_retry=lambda a, m, w: ctx.log(
             step_id, LogLevel.WARN,
-            f"Rate limit/quota — aguardando {w:.0f}s (tentativa {a}/{m})"),
+            f"Limite temporário ou falha passageira do provedor — aguardando {w:.0f}s "
+            f"(tentativa {a}/{m})"),
     )
     ctx.add_tokens(result.total_tokens)
     if activity is not None:

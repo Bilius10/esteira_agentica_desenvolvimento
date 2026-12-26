@@ -25,8 +25,8 @@ from app.models import (
     TaskInputRequest,
 )
 from app.pipeline import lifecycle, steps  # noqa: F401  (steps registra os handlers)
-from app.pipeline.agents.base import claude_cli_path
 from app.pipeline.engine import RUNS, RunContext, create_run, get_run, init_semaphore
+from app.pipeline.llm.claude_cli import claude_cli_path
 from app.processes import attachments, issue_sync, repos
 from app.processes.runner import offload
 

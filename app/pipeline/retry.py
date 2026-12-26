@@ -1,6 +1,7 @@
-"""Retry para falhas transientes: quota/rate-limit do LLM e rede/git.
+"""Retry para falhas transientes: limite temporário/falha passageira do LLM e rede/git.
 
-- ``retry_agent_call``: reexecuta a chamada de um agente enquanto aguarda a quota.
+- ``retry_agent_call``: reexecuta a chamada de um agente quando o provedor lança um erro
+  tipado repetível (limite temporário ou falha passageira).
 - ``retry_git``: reexecuta uma operação git/gh (em uma thread) após erro de rede.
 
 Nenhum dos dois bloqueia o event loop.
@@ -10,22 +11,10 @@ from __future__ import annotations
 import asyncio
 from typing import Awaitable, Callable, Optional, TypeVar
 
+from app.pipeline.llm.errors import ProviderError
 from app.processes.runner import offload
 
 T = TypeVar("T")
-
-# Padrões que indicam rate-limit ou quota esgotada no CLI do Claude.
-_QUOTA_PATTERNS = (
-    "rate_limit_error",
-    "overloaded_error",
-    "overloaded",
-    "529",
-    "too many requests",
-    "quota",
-    "rate limit",
-    "usage limit",
-    "exceeded",
-)
 
 # Padrões que indicam falha transiente de rede em operações git/gh.
 _GIT_NET_PATTERNS = (
@@ -45,11 +34,6 @@ _GIT_NET_PATTERNS = (
 )
 
 
-def is_quota_error(msg: str) -> bool:
-    low = msg.lower()
-    return any(p in low for p in _QUOTA_PATTERNS)
-
-
 def is_git_transient_error(output: str) -> bool:
     low = output.lower()
     return any(p in low for p in _GIT_NET_PATTERNS)
@@ -62,23 +46,25 @@ async def retry_agent_call(
     wait_s: float,
     on_retry: Optional[Callable[[int, int, float], None]] = None,
 ) -> T:
-    """Reexecuta ``coro_factory()`` em caso de erro de quota/rate-limit do LLM.
+    """Reexecuta ``coro_factory()`` quando o provedor lança um erro repetível.
 
-    Usa ``asyncio.sleep`` entre tentativas — o event loop não é bloqueado.
-    Lança a última exceção se todas as tentativas falharem.
-    Erros não retryáveis (JSON inválido, parâmetro errado) são relançados imediatamente.
+    Repete só o limite temporário e a falha passageira (``retryable``). A espera é o
+    ``retry_after`` do erro, quando ele informa, e ``wait_s`` quando não informa. Usa
+    ``asyncio.sleep`` entre tentativas — o event loop não é bloqueado. Lança a última
+    exceção se todas as tentativas falharem. Sem saldo, autenticação, erro definitivo e
+    erros sem tipo (ex.: JSON inválido) são relançados na hora.
     """
     for attempt in range(1, max_attempts + 1):
         try:
             return await coro_factory()
-        except RuntimeError as exc:
-            msg = str(exc)
-            if attempt < max_attempts and is_quota_error(msg):
-                if on_retry:
-                    on_retry(attempt, max_attempts, wait_s)
-                await asyncio.sleep(wait_s)
-            else:
+        except ProviderError as exc:
+            if not exc.retryable or attempt >= max_attempts:
                 raise
+            retry_after = getattr(exc, "retry_after", None)
+            wait = retry_after if retry_after is not None and retry_after >= 0 else wait_s
+            if on_retry:
+                on_retry(attempt, max_attempts, wait)
+            await asyncio.sleep(wait)
 
 
 async def retry_git(
