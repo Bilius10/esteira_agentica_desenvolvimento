@@ -5,6 +5,7 @@ ferramentas e o ``allow_tools`` que recebeu. As ferramentas são as de verdade
 (``tools.run_tool``) num workspace temporário com arquivos reais: nada sai da máquina.
 """
 import asyncio
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -366,6 +367,36 @@ def _big_reads(monkeypatch):
     return [read(f"r{i}", f"app/grande_{i}.py") for i in range(6)]
 
 
+# Imagem de cerca de 150 KB: a estimativa não depende do tamanho em bytes.
+IMG = b"\x89PNG" + b"\0" * 150_000
+
+
+def _pdf(pages: int) -> bytes:
+    """PDF sintético com ``pages`` objetos de página e o ``/Count`` na árvore de páginas."""
+    kids = " ".join(f"{3 + i} 0 R" for i in range(pages))
+    parts = [
+        b"%PDF-1.4\n",
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        f"2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {pages} >>\nendobj\n".encode(),
+    ]
+    for i in range(pages):
+        parts.append(f"{3 + i} 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n".encode())
+    parts.append(b"%%EOF")
+    return b"".join(parts)
+
+
+def _binary_tool(monkeypatch, files, text="x" * 300):
+    """Troca ``run_tool``: os caminhos de ``files`` devolvem o binário; os outros, ``text``."""
+    async def fake(name, params, workspace, on_activity=None):
+        path = params.get("file_path")
+        if path in files:
+            data, media_type = files[path]
+            return tools.ToolResult(f"{path} ({media_type}, {len(data)} bytes)", data=data,
+                                    media_type=media_type)
+        return tools.ToolResult(text)
+    monkeypatch.setattr(tools, "run_tool", fake)
+
+
 def test_resultados_grandes_sao_cortados_e_avisam_na_mesma_rodada(ws, monkeypatch):
     reads = _big_reads(monkeypatch)
     client = FakeClient(tool_round(*reads, input_tokens=20_000), answer("fim"))
@@ -405,11 +436,119 @@ def test_binario_que_nao_cabe_e_descartado(ws, monkeypatch):
         return tools.ToolResult("foto.png (image/png, 9000 bytes)", data=b"\x89" * 9000,
                                 media_type="image/png")
     monkeypatch.setattr(tools, "run_tool", image_tool)
+    # Sobram 1.000 tokens (8.000 - 5.000 - 2.000 de reserva), menos que IMAGE_TOKENS.
     client = FakeClient(tool_round(read("i1", "foto.png"), input_tokens=5_000), answer("fim"))
     harness, _ = run_loop(client, ws, context_window=8_000)
     (output,) = harness.history.messages[2].outputs
     assert output.result.data is None and output.result.media_type == ""
-    assert output.result.text.endswith(loop_mod.TRUNCATED_RESULT_NOTICE)
+    assert output.result.text.startswith("foto.png (image/png, 9000 bytes)")
+    assert output.result.text.endswith(loop_mod.OMITTED_FILE_NOTICE)
+    assert loop_mod.TRUNCATED_RESULT_NOTICE not in output.result.text
+
+
+def test_tres_imagens_em_rodadas_seguidas_chegam_ao_modelo(ws, monkeypatch):
+    _binary_tool(monkeypatch, {path: (IMG, "image/png") for path in ("a.png", "b.png", "c.png")})
+    client = FakeClient(tool_round(read("i1", "a.png"), input_tokens=20_000),
+                        tool_round(read("i2", "b.png"), input_tokens=20_000),
+                        tool_round(read("i3", "c.png"), input_tokens=20_000),
+                        answer("fim"))
+    harness, result = run_loop(client, ws, context_window=64_000)
+
+    assert result.text == "fim"
+    assert [c.allow_tools for c in client.calls] == [True] * 4
+    assert all(UserMessage(loop_mod.CONTEXT_NEAR_PROMPT) not in c.history
+               for c in client.calls)
+    rounds = [m for m in harness.history.messages if isinstance(m, ToolResultsMessage)]
+    assert len(rounds) == 3
+    for results in rounds:
+        (output,) = results.outputs
+        assert output.result.data == IMG
+        assert output.result.media_type == "image/png"
+        assert loop_mod.OMITTED_FILE_NOTICE not in output.result.text
+        assert loop_mod.TRUNCATED_RESULT_NOTICE not in output.result.text
+
+
+def test_imagem_que_nao_cabe_e_omitida_com_aviso_proprio(ws, monkeypatch):
+    _binary_tool(monkeypatch, {"a.png": (IMG, "image/png")})
+    # Sobram 3.904 tokens (64.000 - 56.000 - 4.096), menos que os 5.000 da imagem.
+    client = FakeClient(tool_round(read("i1", "a.png"), read("t1", "app/x.py"),
+                                   input_tokens=56_000),
+                        answer("fim"))
+    harness, result = run_loop(client, ws, context_window=64_000)
+    assert result.text == "fim"
+    image, text = harness.history.messages[2].outputs
+    assert image.result.data is None and image.result.media_type == ""
+    assert image.result.text.startswith("a.png (image/png,")
+    assert image.result.text.endswith(loop_mod.OMITTED_FILE_NOTICE)
+    assert loop_mod.TRUNCATED_RESULT_NOTICE not in image.result.text
+    # A omissão não zera o espaço: o texto pequeno seguinte chega intacto.
+    assert text.result.text == "x" * 300
+
+    # A constante é trocável: com uma estimativa maior, a imagem é omitida com folga ampla.
+    monkeypatch.setattr(loop_mod, "IMAGE_TOKENS", 50_000)
+    client = FakeClient(tool_round(read("i2", "a.png"), input_tokens=20_000), answer("fim"))
+    harness, _ = run_loop(client, ws, context_window=64_000)
+    (output,) = harness.history.messages[2].outputs
+    assert output.result.data is None and output.result.media_type == ""
+    assert output.result.text.endswith(loop_mod.OMITTED_FILE_NOTICE)
+
+
+def test_pdf_pequeno_chega_ao_modelo(ws, monkeypatch):
+    small = _pdf(2)
+    assert loop_mod._pdf_pages(small) == 2
+    assert loop_mod._pdf_pages(b"<< /Type/Page >> << /Type/Page >> /Count -5") == 2
+    _binary_tool(monkeypatch, {"doc.pdf": (small, "application/pdf")})
+    client = FakeClient(tool_round(read("p1", "doc.pdf"), input_tokens=20_000), answer("fim"))
+    harness, result = run_loop(client, ws, context_window=64_000)
+    assert result.text == "fim"
+    (output,) = harness.history.messages[2].outputs
+    assert output.result.data == small
+    assert output.result.media_type == "application/pdf"
+    assert client.calls[1].allow_tools is True
+
+    # Fallback: sem marcadores de página (ex.: objetos comprimidos), valem PDF_FALLBACK_PAGES.
+    packed = b"%PDF-1.5\n" + b"\x78\x9c" * 5000 + b"%%EOF"
+    assert loop_mod._pdf_pages(packed) == 0
+    sample = tools.ToolResult("doc.pdf", data=packed, media_type="application/pdf")
+    expected = (loop_mod.PDF_TOKENS_PER_PAGE * loop_mod.PDF_FALLBACK_PAGES
+                + math.ceil(len("doc.pdf") / loop_mod.CHARS_PER_TOKEN))
+    assert loop_mod._result_tokens(sample) == expected
+
+    _binary_tool(monkeypatch, {"comprimido.pdf": (packed, "application/pdf")})
+    client = FakeClient(tool_round(read("p2", "comprimido.pdf"), input_tokens=20_000),
+                        answer("fim"))
+    harness, result = run_loop(client, ws, context_window=64_000)
+    assert result.text == "fim"
+    (output,) = harness.history.messages[2].outputs
+    assert output.result.data == packed
+    assert output.result.media_type == "application/pdf"
+    assert client.calls[1].allow_tools is True
+    assert UserMessage(loop_mod.CONTEXT_NEAR_PROMPT) not in client.calls[1].history
+
+
+def test_pdf_com_muitas_paginas_e_omitido_com_aviso_proprio(ws, monkeypatch):
+    big = _pdf(60)
+    assert loop_mod._pdf_pages(big) == 60
+    _binary_tool(monkeypatch, {"livro.pdf": (big, "application/pdf")})
+    client = FakeClient(tool_round(read("p1", "livro.pdf"), input_tokens=20_000), answer("fim"))
+    harness, result = run_loop(client, ws, context_window=64_000)
+    assert result.text == "fim"
+    (output,) = harness.history.messages[2].outputs
+    assert output.result.data is None and output.result.media_type == ""
+    assert output.result.text.endswith(loop_mod.OMITTED_FILE_NOTICE)
+    assert loop_mod.TRUNCATED_RESULT_NOTICE not in output.result.text
+
+
+def test_estimativa_de_imagem_nao_depende_do_tamanho():
+    small = tools.ToolResult("a.png", data=b"\x89PNG" + b"\0" * 1_000, media_type="image/png")
+    big = tools.ToolResult("b.png", data=IMG, media_type="image/png")
+    assert loop_mod._binary_tokens(small) == loop_mod.IMAGE_TOKENS
+    assert loop_mod._binary_tokens(big) == loop_mod.IMAGE_TOKENS
+
+    text = tools.ToolResult("y" * 1_000)
+    assert loop_mod._binary_tokens(text) == 0
+    assert loop_mod._result_tokens(text) == math.ceil(1_000 / loop_mod.CHARS_PER_TOKEN)
+    assert loop_mod._result_chars(big) == len("b.png")
 
 
 # ── recusa ──

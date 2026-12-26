@@ -20,14 +20,19 @@ instruções, o histórico e as ferramentas, consome os eventos neutros (``TextD
   resposta final. Leituras novas que falham têm um limite próprio e maior
   (``MAX_FAILED_CALLS`` falhas novas seguidas, sem nenhuma leitura nova bem-sucedida), com o
   mesmo desfecho;
-* contexto: com a janela conhecida, soma ao uso informado uma estimativa do tamanho dos
-  resultados novos (``CHARS_PER_TOKEN``, conservadora). Um resultado que não cabe no espaço
-  restante vai cortado, com aviso ao modelo (``TRUNCATED_RESULT_NOTICE``), deixando
-  ``RESPONSE_RESERVE_TOKENS`` para a resposta; o histórico antigo nunca muda. Perto do limite
-  (``CONTEXT_WARN_FRACTION`` da janela), bloqueia as leituras e pede a resposta. Uma resposta
-  final completa e válida é entregue mesmo acima da janela informada (que pode estar
-  cadastrada menor que a real): ``ContextFullError`` só sai quando ainda seria preciso outra
-  chamada;
+* contexto: com a janela conhecida, soma ao uso informado uma estimativa, em tokens, dos
+  resultados novos. O texto conta por ``CHARS_PER_TOKEN`` (conservadora); a imagem conta
+  ``IMAGE_TOKENS``, fixo e sem depender do tamanho em bytes; o PDF conta
+  ``PDF_TOKENS_PER_PAGE`` vezes as páginas contadas nos bytes (ou ``PDF_FALLBACK_PAGES``,
+  quando não dá para contar). A mesma estimativa decide o corte dos resultados e o aviso de
+  contexto. Um arquivo (imagem ou PDF) que não cabe no espaço restante é omitido, com aviso
+  ao modelo (``OMITTED_FILE_NOTICE``), sem tirar o espaço dos resultados seguintes; um texto
+  que não cabe vai cortado, com aviso (``TRUNCATED_RESULT_NOTICE``). Sempre fica
+  ``RESPONSE_RESERVE_TOKENS`` para a resposta, e o histórico antigo nunca muda. Perto do
+  limite (``CONTEXT_WARN_FRACTION`` da janela), bloqueia as leituras e pede a resposta. Uma
+  resposta final completa e válida é entregue mesmo acima da janela informada (que pode
+  estar cadastrada menor que a real): ``ContextFullError`` só sai quando ainda seria preciso
+  outra chamada;
 * formato: com ``format_check``, a resposta recusada volta ao modelo na mesma conversa, até
   ``MAX_FORMAT_CORRECTIONS``;
 * retry por chamada: ``RateLimitError`` e ``TransientError`` repetem só a chamada ao modelo
@@ -51,6 +56,7 @@ import contextlib
 import dataclasses
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -109,6 +115,15 @@ CHARS_PER_TOKEN = 3
 # Tokens guardados para a resposta do modelo ao cortar resultados que não cabem (no máximo
 # um quarto da janela).
 RESPONSE_RESERVE_TOKENS = 4096
+# Tokens estimados por imagem, com folga. É fixo e não depende do tamanho em bytes: a imagem
+# é cobrada pela resolução, em geral poucos milhares de tokens. Valor próprio da esteira.
+IMAGE_TOKENS = 5000
+# Tokens estimados por página de PDF, com folga.
+PDF_TOKENS_PER_PAGE = 3000
+# Páginas assumidas quando não dá para contar as páginas do PDF nos bytes (ex.: objetos
+# comprimidos). Conservador, mas não descarta um PDF pequeno: com janela de 64 mil e 20 mil
+# usados, 30 mil tokens cabem e não disparam o aviso de contexto.
+PDF_FALLBACK_PAGES = 10
 
 # ── Textos enviados ao modelo (sempre como mensagem nova no fim do histórico) ──
 CONTINUE_PROMPT = (
@@ -127,8 +142,14 @@ CONTEXT_NEAR_PROMPT = (
     "O contexto está perto do limite. Responda agora com o que você já leu, sem novas "
     "leituras."
 )
+# Aviso no fim de um resultado de TEXTO cortado para caber no contexto.
 TRUNCATED_RESULT_NOTICE = (
     "[Resultado cortado para caber no contexto do modelo: o restante não foi enviado. "
+    "Responda com o que já tem.]"
+)
+# Aviso no lugar de um arquivo (imagem, PDF ou outro binário) que não coube no contexto.
+OMITTED_FILE_NOTICE = (
+    "[Arquivo não enviado: não há espaço suficiente no contexto do modelo para ele. "
     "Responda com o que já tem.]"
 )
 
@@ -149,6 +170,12 @@ _PATH_KEYS = ("file_path", "path")
 _CALL_NEW = "new"
 _CALL_REPEAT = "repeat"
 _CALL_FAILED = "failed"
+
+# Objeto de página do PDF (``/Type /Page`` ou ``/Type/Page``), sem casar ``/Pages``.
+_PDF_PAGE_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
+# Total de páginas de uma árvore de páginas. Só pega valores não negativos: o ``/Count``
+# negativo dos sumários fica de fora.
+_PDF_COUNT_RE = re.compile(rb"/Count\s+(\d+)")
 
 
 def format_correction_prompt(error: Any) -> str:
@@ -202,22 +229,63 @@ def _call_key(name: Any, arguments: Any) -> str:
 
 
 def _result_chars(result: Any) -> int:
-    """Tamanho de um resultado em caracteres: o texto mais o binário, quando há.
+    """Tamanho do texto de um resultado, em caracteres.
 
-    Cada byte binário conta como um caractere: é uma estimativa por cima e sem valores de
-    nenhum provedor.
+    Conta só o texto. O binário (imagem, PDF) é estimado à parte, direto em tokens
+    (``_binary_tokens``).
     """
     text = getattr(result, "text", "")
-    chars = len(text) if isinstance(text, str) else 0
-    data = getattr(result, "data", None)
-    if data:
-        chars += len(data)
-    return chars
+    return len(text) if isinstance(text, str) else 0
 
 
 def _estimated_tokens(chars: int) -> int:
     """Tokens estimados para ``chars`` caracteres (``CHARS_PER_TOKEN``, arredondado para cima)."""
     return math.ceil(max(0, chars) / CHARS_PER_TOKEN)
+
+
+def _pdf_pages(data: bytes) -> int:
+    """Páginas de um PDF contadas nos bytes, sem dependência nova.
+
+    Heurística: o maior valor entre a quantidade de objetos ``/Type /Page`` e o maior
+    ``/Count`` (não negativo) das árvores de páginas. Devolve 0 quando nenhum dos dois
+    aparece, o que acontece com objetos comprimidos em object streams. O resultado é
+    aproximado e, quando erra, erra para cima: um ``/Count`` alto só deixa a estimativa
+    maior.
+    """
+    raw = bytes(data or b"")
+    pages = len(_PDF_PAGE_RE.findall(raw))
+    count = max((int(value) for value in _PDF_COUNT_RE.findall(raw)), default=0)
+    return max(pages, count)
+
+
+def _binary_tokens(result: Any) -> int:
+    """Tokens estimados do binário de um resultado (0 quando não há ``data``).
+
+    * imagem (``media_type`` ``image/...``): ``IMAGE_TOKENS``, fixo, sem depender do tamanho;
+    * PDF (``application/pdf``): ``PDF_TOKENS_PER_PAGE`` vezes as páginas contadas nos bytes
+      (``_pdf_pages``), ou ``PDF_FALLBACK_PAGES`` quando não dá para contar;
+    * outro binário: cada byte conta como um caractere (estimativa por cima).
+    """
+    data = getattr(result, "data", None)
+    if not data:
+        return 0
+    media_type = getattr(result, "media_type", "")
+    if not isinstance(media_type, str):
+        media_type = ""
+    if media_type.startswith("image/"):
+        return IMAGE_TOKENS
+    if media_type == "application/pdf":
+        return PDF_TOKENS_PER_PAGE * (_pdf_pages(data) or PDF_FALLBACK_PAGES)
+    return _estimated_tokens(len(data))
+
+
+def _result_tokens(result: Any) -> int:
+    """Tokens estimados de um resultado: o texto mais o binário.
+
+    É a mesma conta para o corte dos resultados (``_fit_outputs``) e para o aviso de
+    contexto (``_watch_context``).
+    """
+    return _estimated_tokens(_result_chars(result)) + _binary_tokens(result)
 
 
 def _closing(stream: Any) -> Any:
@@ -410,9 +478,10 @@ class HarnessLoop:
     async def _tool_round(self, calls: list[ToolCall], used: int) -> int:
         """Executa as chamadas em sequência e devolve os resultados numa única mensagem.
 
-        Os resultados novos que não cabem no contexto são cortados antes de entrar no
-        histórico (o histórico antigo nunca muda). Devolve o uso estimado: ``used`` mais a
-        estimativa dos resultados acrescentados.
+        Os resultados novos que não cabem no contexto são cortados (texto) ou omitidos
+        (arquivo) antes de entrar no histórico (o histórico antigo nunca muda). Devolve o uso
+        estimado em tokens: ``used`` mais a estimativa, em tokens, dos resultados
+        acrescentados (a mesma conta do corte).
         """
         if not self._offer_tools:
             if self._stop_reason == _STOP_CONTEXT:
@@ -434,7 +503,7 @@ class HarnessLoop:
         self._parts.clear()
         self._continuations = 0
         self._track_progress(kinds)
-        return used + _estimated_tokens(added)
+        return used + added
 
     def _track_progress(self, kinds: list[str]) -> None:
         """Conta rodadas sem nada novo e falhas novas seguidas; no limite, pede a resposta."""
@@ -482,35 +551,57 @@ class HarnessLoop:
     # ---- contexto ----
     def _fit_outputs(self, outputs: list[ToolOutput],
                      used: int) -> tuple[list[ToolOutput], int]:
-        """Corta os resultados novos que não cabem no espaço restante da janela.
+        """Ajusta os resultados novos ao espaço restante da janela, em tokens.
 
         Sem janela conhecida, devolve os resultados sem mudança e 0. Com a janela, guarda
         espaço para a resposta (``RESPONSE_RESERVE_TOKENS``, no máximo um quarto da janela)
-        e percorre os resultados na ordem: o que cabe fica como está; o primeiro que não
-        cabe é cortado com ``TRUNCATED_RESULT_NOTICE`` (o binário é descartado) e os
-        seguintes ficam só com o aviso. Devolve os resultados e o total de caracteres
+        e percorre os resultados na ordem, estimando cada um por ``_result_tokens``: o texto
+        por ``CHARS_PER_TOKEN``, a imagem por ``IMAGE_TOKENS`` (fixo) e o PDF por
+        ``PDF_TOKENS_PER_PAGE`` vezes as páginas (com ``PDF_FALLBACK_PAGES`` quando não dá
+        para contar).
+
+        * o que cabe fica como está, com o binário preservado;
+        * um arquivo (com ``data``) que não cabe é omitido: o binário sai e o texto curto
+          ganha ``OMITTED_FILE_NOTICE``. O espaço NÃO é zerado: os resultados seguintes são
+          avaliados pelo que sobrou;
+        * um texto que não cabe é cortado (pela regra em caracteres) com
+          ``TRUNCATED_RESULT_NOTICE``, e o espaço é zerado: os textos seguintes ficam só com
+          o aviso.
+
+        O histórico antigo nunca muda. Devolve os resultados e o total estimado de tokens
         acrescentados.
         """
         if not self.context_window:
             return outputs, 0
         reserve = min(RESPONSE_RESERVE_TOKENS, self.context_window // 4)
-        room = max(0, int((self.context_window - used - reserve) * CHARS_PER_TOKEN))
+        room = max(0, int(self.context_window - used - reserve))
         fitted: list[ToolOutput] = []
         added = 0
         for output in outputs:
-            size = _result_chars(output.result)
-            if size <= room:
+            result = output.result
+            tokens = _result_tokens(result)
+            if tokens <= room:
                 fitted.append(output)
-                room -= size
-                added += size
+                room -= tokens
+                added += tokens
                 continue
-            keep = max(0, room - len(TRUNCATED_RESULT_NOTICE) - 2)
-            text = output.result.text if isinstance(output.result.text, str) else ""
-            cut = dataclasses.replace(output.result,
+            text = result.text if isinstance(result.text, str) else ""
+            if getattr(result, "data", None):
+                omitted = dataclasses.replace(result,
+                                              text=text + "\n\n" + OMITTED_FILE_NOTICE,
+                                              data=None, media_type="")
+                fitted.append(ToolOutput(output.call_id, output.name, omitted))
+                spent = _result_tokens(omitted)
+                added += spent
+                room = max(0, room - spent)
+                continue
+            room_chars = int(room * CHARS_PER_TOKEN)
+            keep = max(0, room_chars - len(TRUNCATED_RESULT_NOTICE) - 2)
+            cut = dataclasses.replace(result,
                                       text=text[:keep] + "\n\n" + TRUNCATED_RESULT_NOTICE,
                                       data=None, media_type="")
             fitted.append(ToolOutput(output.call_id, output.name, cut))
-            added += _result_chars(cut)
+            added += _result_tokens(cut)
             room = 0
         return fitted, added
 
@@ -529,7 +620,11 @@ class HarnessLoop:
         return f"{message}. {_BIGGER_MODEL}"
 
     def _watch_context(self, used: int) -> None:
-        """Perto do limite, bloqueia as leituras e pede a resposta (uma vez)."""
+        """Perto do limite, bloqueia as leituras e pede a resposta (uma vez).
+
+        ``used`` é o uso estimado em tokens, já com os resultados novos (a mesma estimativa
+        de ``_fit_outputs``).
+        """
         if not self.context_window or not self._offer_tools or self._context_warned:
             return
         if used >= CONTEXT_WARN_FRACTION * self.context_window:
@@ -594,8 +689,10 @@ class LoopProvider(Provider):
     a chamada ao modelo que falhou com erro repetível (``handles_retries``), com a política
     de ``settings`` e o aviso em ``request.on_retry``: ``call_agent`` não repete de novo. A
     lista de ferramentas é estável (bloqueio por ``allow_tools``), os resultados novos são
-    estimados e cortados para caber na janela, a resposta final válida é entregue mesmo
-    acima da janela e as falhas novas seguidas têm limite próprio (``MAX_FAILED_CALLS``).
+    estimados em tokens (texto, imagem e PDF cada um com a sua regra) e, quando não cabem na
+    janela, o texto é cortado e o arquivo é omitido com aviso próprio. A resposta final
+    válida é entregue mesmo acima da janela e as falhas novas seguidas têm limite próprio
+    (``MAX_FAILED_CALLS``).
     """
 
     handles_format_correction = True
